@@ -2293,7 +2293,9 @@ fn draw_pane(
     // else the cursor's entry.
     let status_kind = if pane.marked_summary().is_some() {
         StatusKind::Marked
-    } else if git.is_some() {
+    } else if git.is_some() || (show_git && pane.git.awaiting_repo()) {
+        // Waiting on git for what looks like a repo: blank, not the
+        // totals flashing up before the branch replaces them.
         StatusKind::Git
     } else {
         StatusKind::Entry

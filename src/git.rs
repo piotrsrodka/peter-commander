@@ -544,6 +544,12 @@ pub fn query(dir: &Path) -> Option<PaneGit> {
     })
 }
 
+/// Whether `dir` or a directory above it holds a `.git` (a directory, or
+/// the file a worktree or submodule has) — only a guess; git decides.
+fn has_dot_git(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
 /// Whether a pane moving to `cwd` stays in the work tree at `root`, as far
 /// as the file system says, without asking git: both sides resolved
 /// (symlinks), and an answer of no whenever that fails.
@@ -578,6 +584,9 @@ fn in_same_work_tree(root: &Path, cwd: &Path, has_git: impl Fn(&Path) -> bool) -
 #[derive(Debug)]
 struct Pending {
     dir: PathBuf,
+    /// A `.git` in `dir` or above it: most likely a repo, so the status
+    /// row waits blank for git's answer instead of flashing the totals.
+    looks_like_repo: bool,
     started: Instant,
     handle: JoinHandle<Option<PaneGit>>,
 }
@@ -605,6 +614,11 @@ impl GitState {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// No status yet, but one is on its way for what looks like a repo.
+    pub fn awaiting_repo(&self) -> bool {
+        self.view.is_none() && self.pending.as_ref().is_some_and(|p| p.looks_like_repo)
     }
 
     /// Takes in a finished status and starts another when one's due — for
@@ -648,6 +662,7 @@ impl GitState {
             let handle = thread::spawn(move || query(&dir));
             self.pending = Some(Pending {
                 dir: cwd.to_path_buf(),
+                looks_like_repo: has_dot_git(cwd),
                 started: Instant::now(),
                 handle,
             });
@@ -931,6 +946,26 @@ u UU N... 1 1 1 1 a b c d/y/conflict\0";
         assert!(!inside("/home/u/repo/.git/refs"));
         assert!(!inside("/home/u/repo/vendor/lib"));
         assert!(!inside("/home/u/repo/vendor/lib/src"));
+    }
+
+    #[test]
+    fn a_dot_git_above_makes_the_pane_wait_for_git() {
+        let base = std::env::temp_dir().join("pc_git_awaiting");
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: /nowhere").unwrap();
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(has_dot_git(&repo.join("src")));
+        assert!(!has_dot_git(&plain));
+        let mut state = GitState::default();
+        state.poll(&repo.join("src"), true);
+        assert!(state.awaiting_repo());
+        let mut state = GitState::default();
+        state.poll(&plain, true);
+        assert!(!state.awaiting_repo());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
