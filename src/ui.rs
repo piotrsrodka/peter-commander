@@ -13,6 +13,7 @@ use ratatui::widgets::{
 use crate::app::{App, Dialog, DialogKind, SettingItem, Side};
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
+use crate::git;
 use crate::image_preview::{ImagePreview, ImageState};
 use crate::job::Job;
 use crate::logging;
@@ -423,6 +424,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Home/End  Jump to the top/bottom of the listing",
             "PgUp/PgDn Move by one screenful",
             "Insert    Mark/unmark the entry and move down",
+            "",
+            "In a git repo: M/A/R/?/U by changed names (a dir: under it),",
+            "ignored dimmed; branch and changes below. Settings: Git status.",
         ],
     ),
     (
@@ -1994,6 +1998,9 @@ mod classic {
     pub const FILE_FG: Color = Color::Rgb(0x50, 0xFF, 0xFF);
     pub const ACTIVE_BORDER_FG: Color = FILE_FG;
     pub const INACTIVE_BORDER_FG: Color = Color::Rgb(0, 170, 170);
+    /// Git-ignored entries: the inactive border's darker turquoise, a step
+    /// back from the file text.
+    pub const GIT_IGNORED_FG: Color = INACTIVE_BORDER_FG;
     pub const HIGHLIGHT_BG: Color = Color::Rgb(0, 170, 170);
     pub const HIGHLIGHT_FG: Color = Color::Rgb(0, 0, 0);
 
@@ -2048,6 +2055,8 @@ struct PaneLook {
     show_totals: bool,
     /// The Name/Size/Date/Time column headers.
     show_headers: bool,
+    /// Git markers, branch and change counts, in a work tree.
+    show_git: bool,
 }
 
 impl PaneLook {
@@ -2056,6 +2065,42 @@ impl PaneLook {
             classic_style: app.classic_style,
             show_totals: app.pane_totals,
             show_headers: app.column_headers,
+            show_git: app.git_status,
+        }
+    }
+}
+
+/// What a pane's bottom status row is showing.
+#[derive(Clone, Copy)]
+enum StatusKind {
+    /// The marked files' total size.
+    Marked,
+    /// The repo's change counts.
+    Git,
+    /// The cursor's entry, or the totals on `..`.
+    Entry,
+}
+
+/// The cells the git marker takes at the end of the name column: a space
+/// after the name, then the letter.
+const GIT_MARKER_WIDTH: usize = 2;
+
+/// A git marker's color: muted, from the pane's own palette, with nothing
+/// that reads as an alarm — not even for a conflict.
+fn git_marker_fg(kind: git::Kind, classic_style: bool) -> Color {
+    use git::Kind;
+    if classic_style {
+        match kind {
+            Kind::Conflict | Kind::Modified | Kind::Deleted => classic::DIR_FG,
+            Kind::Added | Kind::Renamed => classic::FN_KEY_NUM_FG,
+            Kind::Untracked => classic::GIT_IGNORED_FG,
+        }
+    } else {
+        match kind {
+            Kind::Conflict => Color::Magenta,
+            Kind::Modified | Kind::Deleted => Color::Yellow,
+            Kind::Added | Kind::Renamed => Color::Green,
+            Kind::Untracked => Color::DarkGray,
         }
     }
 }
@@ -2072,7 +2117,12 @@ fn draw_pane(
         classic_style,
         show_totals,
         show_headers,
+        show_git,
     } = look;
+    // `App::poll_git` keeps no status with the setting off; checked here
+    // too so the setting takes effect in the same frame.
+    let git = pane.git.view.as_ref().filter(|_| show_git);
+    let marks = git.and(pane.git.marks(&pane.cwd));
     let border_style = if classic_style {
         let fg = if is_active {
             classic::ACTIVE_BORDER_FG
@@ -2097,6 +2147,14 @@ fn draw_pane(
     // -2 for the pane's own left/right border.
     let pad = column_pad(area.width.saturating_sub(2));
     let name_width = name_column_width(area.width.saturating_sub(2), pad);
+    // In a work tree the name column ends in a space and the git marker,
+    // kept while the pane moves between directories so the layout doesn't
+    // jump each time; outside one, it's all name.
+    let name_text_width = if git.is_some() {
+        name_width.saturating_sub(GIT_MARKER_WIDTH)
+    } else {
+        name_width
+    };
 
     let items: Vec<ListItem> = pane
         .entries
@@ -2104,8 +2162,15 @@ fn draw_pane(
         .enumerate()
         .map(|(idx, entry)| {
             let is_marked = pane.marked.contains(&entry.name);
+            let ignored = marks.is_some_and(|m| m.is_ignored(&entry.name));
             let fg = if is_marked {
                 MARKED_FG
+            } else if ignored {
+                if classic_style {
+                    classic::GIT_IGNORED_FG
+                } else {
+                    Color::DarkGray
+                }
             } else if entry.is_dir {
                 if classic_style {
                     classic::DIR_FG
@@ -2138,7 +2203,8 @@ fn draw_pane(
             // fixed fg to every row) so a marked entry keeps its yellow text
             // instead of being swallowed by the highlight's own fg when
             // it's also under the cursor.
-            let style = if is_active && idx == pane.selected {
+            let is_cursor = is_active && idx == pane.selected;
+            let style = if is_cursor {
                 let bg = if classic_style {
                     classic::HIGHLIGHT_BG
                 } else {
@@ -2171,11 +2237,28 @@ fn draw_pane(
             } else {
                 format_size(entry.size)
             };
-            let name = fit_name(&entry.name, name_width);
+            let name = fit_name(&entry.name, name_text_width);
             // Padded even when empty (".." has no date), so every row — and
             // the cursor bar on it — spans the full width.
-            let label = listing_cells(&name, &size_label, &date, pad);
-            ListItem::new(Line::from(Span::styled(label, style)))
+            if git.is_none() {
+                let label = listing_cells(&name, &size_label, &date, pad);
+                return ListItem::new(Line::from(Span::styled(label, style)));
+            }
+            let kind = marks.and_then(|m| m.kind_of(&entry.name));
+            // The cursor bar and a marked entry look as they always do,
+            // marker included; elsewhere it gets its own muted color.
+            let marker_style = match kind {
+                Some(kind) if !is_cursor && !is_marked => {
+                    Style::default().fg(git_marker_fg(kind, classic_style))
+                }
+                _ => style,
+            };
+            let marker = kind.map_or(' ', git::Kind::marker);
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{name} "), style),
+                Span::styled(marker.to_string(), marker_style),
+                Span::styled(listing_cells("", &size_label, &date, pad), style),
+            ]))
         })
         .collect();
 
@@ -2205,12 +2288,29 @@ fn draw_pane(
         block = block.style(Style::default().bg(classic::BG));
     }
 
+    // The marked files, else the repo's changes (in a work tree: what
+    // there is to commit matters more than the entry under the cursor),
+    // else the cursor's entry.
+    let status_kind = if pane.marked_summary().is_some() {
+        StatusKind::Marked
+    } else if git.is_some() {
+        StatusKind::Git
+    } else {
+        StatusKind::Entry
+    };
     let status_text = show_totals.then(|| match pane.marked_summary() {
         Some((count, bytes)) => format!(
             "{} bytes in {count} selected file{}",
             with_thousands_separators(bytes),
             if count == 1 { "" } else { "s" }
         ),
+        // The branch and the repo's change counts, fitted to the row.
+        None if matches!(status_kind, StatusKind::Git) => git
+            .map(|git| {
+                git.status
+                    .status_line(area.width.saturating_sub(2) as usize)
+            })
+            .unwrap_or_default(),
         // Nothing marked: show the cursor's entry — name, size, date —
         // instead, now that the title above no longer does. Falls back to
         // plain totals for "..", which has none of those to show.
@@ -2297,21 +2397,21 @@ fn draw_pane(
                 height: 1,
             },
         );
-        let is_marked_summary = pane.marked_summary().is_some();
-        let status_style = if is_marked_summary {
-            Style::default().fg(MARKED_FG).add_modifier(Modifier::BOLD)
-        } else {
-            border_style
+        let status_style = match status_kind {
+            StatusKind::Marked => Style::default().fg(MARKED_FG).add_modifier(Modifier::BOLD),
+            // Plain text: the repo's state is worth a look, not an alarm.
+            StatusKind::Git if classic_style => Style::default().fg(classic::FILE_FG),
+            StatusKind::Git => Style::default().fg(Color::Reset),
+            StatusKind::Entry => border_style,
         };
-        // Centered for the marked-files summary (a standalone sentence);
-        // the per-entry line stays left-aligned so it lines up with the
-        // listing's own Name/Size/Date columns above it.
+        // Centered for the marked-files summary and the repo's changes
+        // (standalone sentences); the per-entry line stays left-aligned so
+        // it lines up with the listing's own Name/Size/Date columns above it.
         let status_paragraph = Paragraph::new(status_text.unwrap_or_default())
             .style(status_style)
-            .alignment(if is_marked_summary {
-                Alignment::Center
-            } else {
-                Alignment::Left
+            .alignment(match status_kind {
+                StatusKind::Marked | StatusKind::Git => Alignment::Center,
+                StatusKind::Entry => Alignment::Left,
             });
         frame.render_widget(
             status_paragraph,
@@ -4681,5 +4781,190 @@ mod tests {
         }
         println!("find: {:?} per letter typed", started.elapsed() / 4);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pane on a scratch directory with `git status` as given, drawn
+    /// `width` wide (no column headers, so the sort sits on the border).
+    fn draw_git_pane(
+        name: &str,
+        status: &[u8],
+        width: u16,
+        marked: &[&str],
+        classic_style: bool,
+    ) -> (Buffer, PathBuf) {
+        use ratatui::backend::TestBackend;
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        for file in ["a.rs", "new.txt", "same.rs", "x.log"] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        let mut pane = Pane::new(dir.clone(), false).unwrap();
+        pane.git
+            .set_view(&dir, crate::git::parse_status(status), "");
+        for name in marked {
+            pane.marked.insert(name.to_string());
+        }
+        let look = PaneLook {
+            classic_style,
+            show_totals: true,
+            show_headers: false,
+            show_git: true,
+        };
+        // 0: wide enough for the path and the branch wherever the temp
+        // directory is (long on macOS and Windows).
+        let width = if width == 0 {
+            dir.to_string_lossy().chars().count() as u16 + 50
+        } else {
+            width
+        };
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 10)).unwrap();
+        let mut state = ListState::default();
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), &pane, true, &mut state, look))
+            .unwrap();
+        (terminal.backend().buffer().clone(), dir)
+    }
+
+    const GIT_SAMPLE: &[u8] = b"# branch.oid abc\0# branch.head master\0# branch.ab +2 -0\0\
+1 .M N... 1 1 1 a a a.rs\0? new.txt\0! target/\0! x.log\0";
+
+    /// The row (as text) holding `name`, and its cells.
+    fn row_with(buf: &Buffer, name: &str) -> (String, u16) {
+        let text = buffer_text(buf);
+        let (y, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(name))
+            .unwrap();
+        (line.to_string(), y as u16)
+    }
+
+    #[test]
+    fn git_markers_end_the_name_column_and_ignored_entries_dim() {
+        let (buf, dir) = draw_git_pane("pc_ui_git_markers", GIT_SAMPLE, 0, &[], false);
+        let text = buffer_text(&buf);
+        // Rows are `..`, target, a.rs, new.txt, same.rs, x.log.
+        let (a, a_y) = row_with(&buf, "a.rs ");
+        let (plain, _) = row_with(&buf, "same.rs");
+        let (new, new_y) = row_with(&buf, "new.txt");
+        // The marker sits in the same cell on every row, just before the
+        // size column, which hasn't moved for it.
+        let marker_x = a.chars().position(|c| c == 'M').unwrap();
+        assert_eq!(new.chars().nth(marker_x), Some('?'));
+        assert_eq!(plain.chars().nth(marker_x), Some(' '));
+        let inner = buf.area.width - 2;
+        let name_width = name_column_width(inner, column_pad(inner));
+        assert_eq!(marker_x, name_width, "{a}");
+        assert_eq!(buf[(marker_x as u16, a_y)].fg, Color::Yellow);
+        assert_eq!(buf[(marker_x as u16, new_y)].fg, Color::DarkGray);
+        let (_, target_y) = row_with(&buf, "target");
+        assert_eq!(buf[(1, target_y)].fg, Color::DarkGray);
+        let (_, log_y) = row_with(&buf, "x.log");
+        assert_eq!(buf[(1, log_y)].fg, Color::DarkGray);
+        // The path alone on top; the branch and the repo's counts below.
+        assert!(!text.lines().next().unwrap().contains("master"), "{text}");
+        let status = "master \u{2191}2 \u{b7} 1 modified \u{b7} 1 untracked";
+        assert!(text.contains(status), "{text}");
+        // Plain text there, not the marked files' bold yellow.
+        let (row, counts_y) = row_with(&buf, status);
+        let x = row.chars().position(|c| c == 'm').unwrap() as u16;
+        assert_eq!(buf[(x, counts_y)].fg, Color::Reset);
+        assert!(!buf[(x, counts_y)].modifier.contains(Modifier::BOLD));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cursor_row_and_marked_entries_keep_their_look() {
+        // The cursor starts on `..`; marked a.rs stays yellow, marker too.
+        let (buf, dir) = draw_git_pane("pc_ui_git_marked", GIT_SAMPLE, 0, &["a.rs", "x.log"], true);
+        let (a, a_y) = row_with(&buf, "a.rs ");
+        let marker_x = a.chars().position(|c| c == 'M').unwrap() as u16;
+        assert_eq!(buf[(marker_x, a_y)].fg, MARKED_FG);
+        assert_eq!(buf[(1, a_y)].fg, MARKED_FG);
+        let (_, log_y) = row_with(&buf, "x.log");
+        assert_eq!(buf[(1, log_y)].fg, MARKED_FG);
+        let (_, dotdot_y) = row_with(&buf, "..");
+        assert_eq!(buf[(1, dotdot_y)].bg, classic::HIGHLIGHT_BG);
+        // Marked files: their size, not the repo's counts.
+        assert!(buffer_text(&buf).contains("selected files"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_narrow_pane_shortens_the_status_row() {
+        // The status row is the pane's last but one row.
+        let status_row = |width: u16| {
+            let (buf, dir) = draw_git_pane("pc_ui_git_narrow", GIT_SAMPLE, width, &[], false);
+            let text = buffer_text(&buf);
+            assert!(!text.lines().next().unwrap().contains("[master"), "{text}");
+            let row = text.lines().nth(8).unwrap().to_string();
+            (
+                row.trim_matches(|c| c == '\u{2502}' || c == ' ')
+                    .to_string(),
+                dir,
+            )
+        };
+        let (row, dir) = status_row(38);
+        assert_eq!(row, "master \u{2191}2 \u{b7} 1 modified \u{b7} 1 untracked");
+        assert_eq!(
+            status_row(43).0,
+            "git: master \u{2191}2 \u{b7} 1 modified \u{b7} 1 untracked"
+        );
+        assert_eq!(status_row(30).0, "master \u{2191}2 \u{b7} 1 M \u{b7} 1 ?");
+        assert_eq!(status_row(20).0, "master \u{b7} 1 M \u{b7} 1 ?");
+        assert_eq!(status_row(18).0, "mas\u{2026} \u{b7} 1 M \u{b7} 1 ?");
+        assert_eq!(status_row(12).0, "1 M \u{b7} 1 ?");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_clean_repo_says_so_and_no_repo_changes_nothing() {
+        let (buf, dir) = draw_git_pane(
+            "pc_ui_git_clean",
+            b"# branch.oid 8c6c90568e2642\0# branch.head (detached)\0",
+            0,
+            &[],
+            false,
+        );
+        let text = buffer_text(&buf);
+        assert!(text.contains("git: 8c6c905 \u{b7} No changes"), "{text}");
+        assert!(!text.lines().next().unwrap().contains("8c6c905"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Without a status: rows exactly as listing_cells makes them.
+        let mut pane = Pane::new(dir_with_file("pc_ui_git_none"), false).unwrap();
+        pane.selected = 1;
+        let look = PaneLook {
+            classic_style: false,
+            show_totals: true,
+            show_headers: false,
+            show_git: true,
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 8)).unwrap();
+        let mut state = ListState::default();
+        terminal
+            .draw(|frame| draw_pane(frame, frame.area(), &pane, true, &mut state, look))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        let entry = &pane.entries[1];
+        let row = listing_cells(
+            &fit_name(&entry.name, name_column_width(68, column_pad(68))),
+            &format_size(entry.size),
+            &format_modified(entry.modified),
+            column_pad(68),
+        );
+        assert!(text.contains(&row), "{text}");
+        assert!(!text.contains("No changes"));
+        std::fs::remove_dir_all(&pane.cwd).unwrap();
+    }
+
+    fn dir_with_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        dir
     }
 }

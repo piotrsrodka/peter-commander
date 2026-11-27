@@ -157,6 +157,7 @@ pub enum SettingItem {
     UseTrash,
     ColumnHeaders,
     PaneTotals,
+    GitStatus,
 }
 
 impl SettingItem {
@@ -172,6 +173,7 @@ impl SettingItem {
         SettingItem::UseTrash,
         SettingItem::ColumnHeaders,
         SettingItem::PaneTotals,
+        SettingItem::GitStatus,
     ];
 
     /// The two sides of this setting's switch, left then right: each
@@ -210,6 +212,7 @@ impl SettingItem {
             ],
             SettingItem::ColumnHeaders => [("Show column headers", true), ("No headers", false)],
             SettingItem::PaneTotals => [("Show status bar", true), ("Plain panes", false)],
+            SettingItem::GitStatus => [("Show git status", true), ("No git status", false)],
         }
     }
 
@@ -228,6 +231,7 @@ impl SettingItem {
             SettingItem::PaneTotals => "pane_totals",
             SettingItem::UseTrash => "use_trash",
             SettingItem::ColumnHeaders => "column_headers",
+            SettingItem::GitStatus => "git_status",
         }
     }
 }
@@ -491,6 +495,9 @@ pub struct App {
     /// NC), which then also carries the sort arrow; otherwise the sort is
     /// shown on the pane's top border.
     pub column_headers: bool,
+    /// Whether panes in a git work tree show each entry's git state, and
+    /// the branch and the repo's change counts in the status row.
+    pub git_status: bool,
     /// Height (in text rows) of the preview pane in the last drawn frame,
     /// so scrolling can stop once the last line reaches the bottom of the
     /// visible area instead of scrolling it away entirely.
@@ -643,6 +650,10 @@ impl App {
             .get(SettingItem::ColumnHeaders.key())
             .copied()
             .unwrap_or(true);
+        let git_status = saved_settings
+            .get(SettingItem::GitStatus.key())
+            .copied()
+            .unwrap_or(true);
         let mut app = App {
             left: if editor_only {
                 Pane::unlisted(left_dir)
@@ -703,6 +714,7 @@ impl App {
             pane_totals,
             use_trash,
             column_headers,
+            git_status,
             preview_visible_lines: 0,
             preview_visible_width: 0,
             pane_visible_lines: 0,
@@ -1343,6 +1355,31 @@ impl App {
         }
     }
 
+    /// Called every loop iteration: takes in each pane's finished `git
+    /// status` and asks for a new one where the pane was reloaded or moved
+    /// — never for `pce`, which may be git's own editor and has no panes.
+    pub fn poll_git(&mut self) {
+        if self.editor_only {
+            return;
+        }
+        let enabled = self.git_status;
+        for pane in [&mut self.left, &mut self.right] {
+            pane.git.poll(&pane.cwd, enabled);
+        }
+    }
+
+    /// Whether a `git status` is still running for either pane.
+    pub fn git_pending(&self) -> bool {
+        self.left.git.is_pending() || self.right.git.is_pending()
+    }
+
+    /// Both panes ask git again (after something outside the app, like
+    /// the terminal under Ctrl+O, may have changed the repo).
+    pub fn refresh_git(&mut self) {
+        self.left.git.mark_dirty();
+        self.right.git.mark_dirty();
+    }
+
     /// Called every loop iteration: once the worker has finished, reports
     /// the outcome (an error popup only for real failures) and refreshes
     /// both panes.
@@ -1867,6 +1904,7 @@ impl App {
             SettingItem::PaneTotals => self.pane_totals,
             SettingItem::UseTrash => self.use_trash,
             SettingItem::ColumnHeaders => self.column_headers,
+            SettingItem::GitStatus => self.git_status,
         }
     }
 
@@ -1879,6 +1917,8 @@ impl App {
             SettingItem::PaneTotals => self.pane_totals = value,
             SettingItem::UseTrash => self.use_trash = value,
             SettingItem::ColumnHeaders => self.column_headers = value,
+            // `poll_git` drops or asks for the status from here on.
+            SettingItem::GitStatus => self.git_status = value,
             SettingItem::HideHiddenFiles => {
                 self.left.hide_hidden = value;
                 self.right.hide_hidden = value;

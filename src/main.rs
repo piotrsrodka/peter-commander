@@ -5,6 +5,7 @@ mod editor;
 #[cfg(test)]
 mod editor_spec_tests;
 mod fs_ops;
+mod git;
 mod image_preview;
 mod job;
 mod linux_console;
@@ -426,6 +427,9 @@ fn run(
             30
         } else if app.job.is_some() {
             100
+        } else if app.git_pending() {
+            // Markers show up as soon as git is done.
+            50
         } else {
             200
         };
@@ -442,6 +446,7 @@ fn run(
         app.sync_preview_scroll();
         app.reap_finished_children();
         app.poll_job()?;
+        app.poll_git();
         app.auto_refresh(std::time::Instant::now());
 
         if let Some(request) = app.external_request.take() {
@@ -509,7 +514,12 @@ fn run_external(
             Ok(())
         }
         ExternalRequest::Shell { command, cwd } => run_shell_command(terminal, &command, &cwd, app),
-        ExternalRequest::RevealTerminal => reveal_terminal(terminal, app),
+        ExternalRequest::RevealTerminal => {
+            reveal_terminal(terminal, app)?;
+            // Whatever was run there may have changed the repo.
+            app.refresh_git();
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
         ExternalRequest::ShowImage(path) => show_tty_image(terminal, &path, app, should_exit),
     }

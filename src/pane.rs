@@ -176,6 +176,9 @@ pub struct Pane {
     listed_as: Option<DirStamp>,
     /// See `Pane::unlisted`.
     unlisted: bool,
+    /// What git says about this directory, if it's in a work tree; looked
+    /// at again after each reload (see `App::poll_git`).
+    pub git: crate::git::GitState,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -215,6 +218,7 @@ impl Pane {
             sort_reversed: false,
             listed_as: None,
             unlisted: false,
+            git: Default::default(),
         };
         pane.reload()?;
         Ok(pane)
@@ -233,6 +237,7 @@ impl Pane {
             sort_reversed: false,
             listed_as: None,
             unlisted: true,
+            git: Default::default(),
         }
     }
 
@@ -299,6 +304,7 @@ impl Pane {
         entries.extend(files);
 
         self.entries = entries;
+        self.git.mark_dirty();
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }

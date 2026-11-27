@@ -64,6 +64,11 @@ cargo install peter-commander
 - Built-in command-line prompt, with `cd` support; pasting into it never
   runs anything (only the first line goes in)
 - Ctrl+O shows previous command output
+- Git status in a repository: a marker beside each changed name (M modified,
+  A added, R renamed, ? untracked, U conflict; a directory shows what changed
+  under it), ignored files dimmed, and in the pane's status row the branch
+  with ahead/behind counts and the repo's changes (`git: master ↑2 · 5 modified ·
+  2 untracked`) (Settings, on by default; needs `git` in `PATH`)
 - Configurable settings: hidden files, F3 preview mode, F4 editor and its
   focus mode, trash
 
