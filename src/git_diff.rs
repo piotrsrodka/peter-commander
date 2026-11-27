@@ -179,6 +179,160 @@ pub fn diff_args(kind: DiffKind, path: &str, orig_path: Option<&str>) -> Option<
     Some(args)
 }
 
+/// What F2 or F8 does to a row of the Changes view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    /// F2 on a work-tree change or an untracked file: into the index
+    /// (`git add`; a deleted file's removal, a conflict marked resolved).
+    Stage,
+    /// F2 on a staged one: out of the index, the file on disk as it is.
+    Unstage,
+    /// F8 on a work-tree change: undone, the file as the index has it (a
+    /// deleted one comes back).
+    Discard,
+    /// F8 on a staged change to a file HEAD has: the file back as in HEAD,
+    /// in the index and on disk.
+    DiscardStaged,
+    /// F8 on a staged file HEAD doesn't have (added, copied, a rename's new
+    /// name): it goes to the trash (or for good), then out of the index; a
+    /// rename's old file comes back as in HEAD. `git restore --source=HEAD`
+    /// would delete such a file outright, never to the trash.
+    DropNew,
+    /// F8 on an untracked file or directory: to the trash (or for good).
+    DeleteUntracked,
+}
+
+impl RowAction {
+    /// The F-key tile's and the confirm button's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            RowAction::Stage => "Stage",
+            RowAction::Unstage => "Unstage",
+            RowAction::Discard | RowAction::DiscardStaged => "Discard",
+            RowAction::DropNew | RowAction::DeleteUntracked => "Delete",
+        }
+    }
+
+    /// It deletes a file (as F8 does elsewhere, per the trash setting).
+    pub fn deletes_file(self) -> bool {
+        matches!(self, RowAction::DropNew | RowAction::DeleteUntracked)
+    }
+
+    /// The group the row's file is most likely in afterwards, for the
+    /// cursor to follow it there: F2 moves it between groups.
+    pub fn lands_in(self, row: &ChangeRow) -> Option<Group> {
+        match self {
+            RowAction::Stage => Some(Group::Staged),
+            RowAction::Unstage if row.letter == 'A' => Some(Group::Untracked),
+            RowAction::Unstage => Some(Group::Changes),
+            _ => None,
+        }
+    }
+}
+
+/// What F2 does to `row`: staged, out of the index; else into it.
+pub fn stage_action(row: &ChangeRow) -> RowAction {
+    match row.group {
+        Group::Staged => RowAction::Unstage,
+        Group::Changes | Group::Untracked => RowAction::Stage,
+    }
+}
+
+/// What F8 does to `row`, or why it does nothing — the note to show. A
+/// work-tree change is only undone where `git restore` does just that: a
+/// modified or deleted file. A file added with `git add -N` would come out
+/// empty, a rename in the work tree is two paths, and a conflict has no
+/// version in the index to go back to.
+pub fn discard_action(row: &ChangeRow) -> Result<RowAction, String> {
+    let path = row.bare_path();
+    match (row.group, row.letter) {
+        (Group::Untracked, _) => Ok(RowAction::DeleteUntracked),
+        (Group::Staged, 'A' | 'C' | 'R') => Ok(RowAction::DropNew),
+        (Group::Staged, _) => Ok(RowAction::DiscardStaged),
+        (Group::Changes, 'M' | 'D') => Ok(RowAction::Discard),
+        (Group::Changes, 'U') => Err(format!(
+            "{path} has a merge conflict: resolve it in the file (F2 then stages it), \
+             or in a terminal with git checkout --ours (or --theirs) -- {path}"
+        )),
+        (Group::Changes, 'A') => Err(format!(
+            "{path} was added with git add -N: discarding would empty it. \
+             F2 stages it; git rm --cached -- {path} makes it untracked again"
+        )),
+        (Group::Changes, _) => Err(format!(
+            "{path} is renamed in the work tree: F2 stages the rename, \
+             or git restore in a terminal undoes it"
+        )),
+    }
+}
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| word.to_string()).collect()
+}
+
+/// The `git -C <root>` commands, one after another, that do `action` to
+/// `row` (for `DropNew`, once its file is in the trash); none for an
+/// untracked one, which only the trash is needed for.
+///
+/// A file HEAD doesn't have leaves the index by `git rm --cached`, which
+/// also works before the first commit (`git restore --staged` needs a
+/// HEAD); `-f` because it refuses a file changed since it was added,
+/// though only the index is touched. A rename's both paths go together,
+/// or its old one would stay staged as deleted.
+pub fn action_commands(row: &ChangeRow, action: RowAction) -> Vec<Vec<String>> {
+    let path = row.bare_path().to_string();
+    let orig = row.orig_path.clone().filter(|_| row.letter == 'R');
+    let with_paths = |mut args: Vec<String>, paths: &[Option<String>]| {
+        args.extend(paths.iter().flatten().cloned());
+        args
+    };
+    let back_to_head = words(&["restore", "--staged", "--worktree", "--source=HEAD", "--"]);
+    let rm_cached = words(&["rm", "--cached", "-f", "-q", "--"]);
+    match action {
+        RowAction::DeleteUntracked => Vec::new(),
+        RowAction::Stage => vec![with_paths(words(&["add", "--"]), &[Some(path), orig])],
+        RowAction::Unstage if row.letter == 'A' => vec![with_paths(rm_cached, &[Some(path)])],
+        RowAction::Unstage => vec![with_paths(
+            words(&["restore", "--staged", "--"]),
+            &[Some(path), orig],
+        )],
+        RowAction::Discard => vec![with_paths(
+            words(&["restore", "--worktree", "--"]),
+            &[Some(path)],
+        )],
+        RowAction::DiscardStaged => vec![with_paths(back_to_head, &[Some(path)])],
+        RowAction::DropNew => {
+            let mut commands = vec![with_paths(rm_cached, &[Some(path)])];
+            if orig.is_some() {
+                commands.push(with_paths(back_to_head, &[orig]));
+            }
+            commands
+        }
+    }
+}
+
+/// Runs `git -C <root> <args>` to change the repo, paths taken literally;
+/// git's own message (its stderr, trimmed) if it fails.
+pub fn run_action(root: &Path, args: &[String]) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim();
+    Err(if message.is_empty() {
+        format!("git failed ({})", output.status)
+    } else {
+        message.to_string()
+    })
+}
+
 /// What a diff's line is, for its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineClass {
@@ -315,6 +469,25 @@ pub fn untracked_diff(path: &str, bytes: &[u8], truncated: bool) -> DiffText {
         diff.push(CUT_NOTE, LineClass::Note);
     }
     diff
+}
+
+/// `file` (its first `DIFF_LIMIT` bytes) still has a line a merge
+/// conflict starts or ends with: `<<<<<<<` or `>>>>>>>`. A file that can't
+/// be read, or isn't a regular one, has none.
+pub fn has_conflict_markers(file: &Path) -> bool {
+    if !std::fs::metadata(file).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok((bytes, _)) = std::fs::File::open(file).and_then(|f| read_capped(f, DIFF_LIMIT)) else {
+        return false;
+    };
+    has_marker_line(&bytes)
+}
+
+fn has_marker_line(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<<") || line.starts_with(b">>>>>>>"))
 }
 
 /// At most `limit` bytes from `read`, and whether there was more.
@@ -571,6 +744,129 @@ index 1,2..0
     }
 
     #[test]
+    fn f2_and_f8_pick_the_command_for_each_kind_of_row() {
+        let mut status = parse_status(STATUS);
+        // Added with `git add -N`: a work-tree A.
+        status.changes.insert(
+            "ita.rs".into(),
+            crate::git::Change {
+                kind: Kind::Added,
+                index: '.',
+                worktree: 'A',
+                orig_path: None,
+                index_oid: String::new(),
+            },
+        );
+        let rows = change_rows(&status);
+        let row = |group: Group, path: &str| {
+            rows.iter()
+                .find(|row| row.group == group && row.path == path)
+                .unwrap()
+        };
+        let cmds = |row: &ChangeRow, action| {
+            action_commands(row, action)
+                .iter()
+                .map(|args| args.join(" "))
+                .collect::<Vec<_>>()
+        };
+        let one = |text: &str| vec![text.to_string()];
+
+        // F2: staged rows out of the index, the rest into it.
+        let staged = row(Group::Staged, "staged.rs");
+        assert_eq!(stage_action(staged), RowAction::Unstage);
+        assert_eq!(
+            cmds(staged, RowAction::Unstage),
+            one("restore --staged -- staged.rs")
+        );
+        let added = row(Group::Staged, "added.rs");
+        assert_eq!(
+            cmds(added, RowAction::Unstage),
+            one("rm --cached -f -q -- added.rs"),
+            "works with no commit yet too"
+        );
+        assert_eq!(RowAction::Unstage.lands_in(added), Some(Group::Untracked));
+        assert_eq!(RowAction::Unstage.lands_in(staged), Some(Group::Changes));
+        let renamed = row(Group::Staged, "src/new.rs");
+        assert_eq!(
+            cmds(renamed, RowAction::Unstage),
+            one("restore --staged -- src/new.rs src/old.rs")
+        );
+        for (group, path) in [
+            (Group::Changes, "gone.rs"),
+            (Group::Changes, "fight.rs"),
+            (Group::Untracked, "notes.txt"),
+        ] {
+            let row = row(group, path);
+            assert_eq!(stage_action(row), RowAction::Stage, "{path}");
+            assert_eq!(cmds(row, RowAction::Stage), one(&format!("add -- {path}")));
+            assert_eq!(RowAction::Stage.lands_in(row), Some(Group::Staged));
+        }
+        assert_eq!(
+            cmds(row(Group::Untracked, "newdir/"), RowAction::Stage),
+            one("add -- newdir")
+        );
+
+        // F8: work-tree changes back as staged; refused where that's wrong.
+        for path in ["src/unstaged.rs", "gone.rs", "both.rs"] {
+            let row = row(Group::Changes, path);
+            assert_eq!(discard_action(row), Ok(RowAction::Discard), "{path}");
+            assert_eq!(
+                cmds(row, RowAction::Discard),
+                one(&format!("restore --worktree -- {path}"))
+            );
+        }
+        for path in ["fight.rs", "ita.rs"] {
+            let note = discard_action(row(Group::Changes, path)).unwrap_err();
+            assert!(note.contains(path), "{note}");
+        }
+        // Staged: everything back to HEAD, but what HEAD doesn't have goes
+        // to the trash first rather than being deleted by git.
+        for path in ["staged.rs", "both.rs", "removed.rs"] {
+            let row = row(Group::Staged, path);
+            assert_eq!(discard_action(row), Ok(RowAction::DiscardStaged), "{path}");
+            assert_eq!(
+                cmds(row, RowAction::DiscardStaged),
+                one(&format!(
+                    "restore --staged --worktree --source=HEAD -- {path}"
+                ))
+            );
+        }
+        assert_eq!(discard_action(added), Ok(RowAction::DropNew));
+        assert_eq!(
+            cmds(added, RowAction::DropNew),
+            one("rm --cached -f -q -- added.rs")
+        );
+        assert_eq!(discard_action(renamed), Ok(RowAction::DropNew));
+        assert_eq!(
+            cmds(renamed, RowAction::DropNew),
+            vec![
+                "rm --cached -f -q -- src/new.rs".to_string(),
+                "restore --staged --worktree --source=HEAD -- src/old.rs".to_string(),
+            ]
+        );
+        let untracked = row(Group::Untracked, "newdir/");
+        assert_eq!(discard_action(untracked), Ok(RowAction::DeleteUntracked));
+        assert!(cmds(untracked, RowAction::DeleteUntracked).is_empty());
+        assert!(RowAction::DropNew.deletes_file() && !RowAction::Discard.deletes_file());
+
+        // The F-key bar's words.
+        let labels: Vec<_> = [
+            RowAction::Stage,
+            RowAction::Unstage,
+            RowAction::Discard,
+            RowAction::DiscardStaged,
+            RowAction::DropNew,
+            RowAction::DeleteUntracked,
+        ]
+        .map(RowAction::label)
+        .to_vec();
+        assert_eq!(
+            labels,
+            ["Stage", "Unstage", "Discard", "Discard", "Delete", "Delete"]
+        );
+    }
+
+    #[test]
     fn reading_is_capped() {
         let (bytes, cut) = read_capped(&b"abcdef"[..], 4).unwrap();
         assert_eq!((bytes.as_slice(), cut), (&b"abcd"[..], true));
@@ -587,5 +883,21 @@ index 1,2..0
             orig_path: None,
         };
         assert_eq!(request.file(), Path::new("/r").join("newdir"));
+    }
+
+    #[test]
+    fn conflict_markers_are_lines_that_start_or_end_a_conflict() {
+        assert!(has_marker_line(b"a\n<<<<<<< HEAD\nb\n"));
+        assert!(has_marker_line(b"a\n>>>>>>> other"));
+        assert!(!has_marker_line(b"a\n=======\nb\n"));
+        assert!(!has_marker_line(b"text <<<<<<< inside\n"));
+        let dir = std::env::temp_dir().join("pc_test_conflict_markers");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.txt"), "<<<<<<< HEAD\nx\n").unwrap();
+        assert!(has_conflict_markers(&dir.join("c.txt")));
+        assert!(!has_conflict_markers(&dir.join("missing.txt")));
+        assert!(!has_conflict_markers(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

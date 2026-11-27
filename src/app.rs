@@ -15,6 +15,7 @@ use crate::bulk_rename::{self, Plan};
 use crate::clipboard::Clipboard;
 use crate::editor::{self, Command as EditorCommand, Editor};
 use crate::fs_ops;
+use crate::git_diff;
 use crate::image_preview::ImagePreview;
 use crate::job::Job;
 use crate::logging;
@@ -134,6 +135,22 @@ impl TextInputKind {
     }
 }
 
+/// What F8 in the Changes view is about to do (or F2, staging a conflict
+/// whose file still has its markers): to the row as it was when the key
+/// was pressed, whatever the view (refreshed meanwhile) shows now.
+#[derive(Debug, Clone)]
+pub struct ChangeConfirm {
+    pub action: git_diff::RowAction,
+    pub row: git_diff::ChangeRow,
+    /// The work tree's top, which the row's paths are from.
+    pub root: PathBuf,
+    /// How a file it deletes goes: to the trash, or for good (Shift+F8, or
+    /// with the trash setting off).
+    pub delete_kind: DialogKind,
+    /// The row's file is on disk (a staged new file may be gone from it).
+    pub on_disk: bool,
+}
+
 pub enum Dialog {
     None,
     Confirm {
@@ -183,6 +200,9 @@ pub enum Dialog {
         /// The focused button: 0 Save, 1 Don't Save, 2 Cancel.
         focused: usize,
     },
+    /// F8 in the Changes view: discard a change, or delete an untracked
+    /// (or newly staged) file. Cancel is the default.
+    ConfirmChange(ChangeConfirm),
     Settings {
         selected: usize,
         /// Values as they were when the dialog opened, so Esc can revert
@@ -836,8 +856,13 @@ impl App {
     }
 
     /// The menu text for `action`: the Sort item matching the active
-    /// pane's current sort gets its direction arrow appended.
+    /// pane's current sort gets its direction arrow appended, and in the
+    /// Changes view Rename and Delete say what F2 and F8 do to the row, as
+    /// the F-key bar does.
     pub fn menu_label(&self, action: Action) -> String {
+        if let Some(label) = self.changes_fn_key_label(action) {
+            return label.to_string();
+        }
         let key = match action {
             Action::SortByName => SortKey::Name,
             Action::SortByExtension => SortKey::Extension,
@@ -989,7 +1014,15 @@ impl App {
         // edits it while it's there.
         if let Some(changes) = &self.active_pane_ref().changes {
             match action {
-                Action::Open | Action::View => return changes.selected_row().is_some(),
+                Action::Open | Action::View | Action::Rename | Action::Delete => {
+                    return changes.selected_row().is_some();
+                }
+                // Only where it does more than F8: deletes a file for good.
+                Action::DeletePermanently => {
+                    return changes.selected_row().is_some_and(|row| {
+                        git_diff::discard_action(row).is_ok_and(|a| a.deletes_file())
+                    });
+                }
                 Action::Edit => {
                     return self
                         .active_pane_ref()
@@ -2042,8 +2075,13 @@ impl App {
                     | Action::SortBySize
                     | Action::SortByDate
             );
-        // F4 edits the file a row is of, while it's there.
-        if self.active_pane_ref().in_changes() && on_listing && action != Action::Edit {
+        // F4 edits the file a row is of, while it's there; F2 stages or
+        // unstages it and F8 discards it (see `stage_change`).
+        let on_rows = matches!(
+            action,
+            Action::Edit | Action::Rename | Action::Delete | Action::DeletePermanently
+        );
+        if self.active_pane_ref().in_changes() && on_listing && !on_rows {
             return Some(format!(
                 "{verb} works on the file list: Esc or Ctrl+G goes back to it"
             ));
@@ -2222,19 +2260,17 @@ impl App {
             Action::View if self.editor.is_some() => self.quick_view_from_list(),
             Action::Edit if self.editor.is_some() => self.edit_from_list(),
             _ if let Some(note) = self.ruled_out(action) => self.set_notice(note),
+            Action::Rename if self.active_pane_ref().in_changes() => self.stage_change(),
+            Action::Delete | Action::DeletePermanently if self.active_pane_ref().in_changes() => {
+                self.request_discard(action == Action::DeletePermanently)
+            }
             Action::Rename => self.request_rename(),
             Action::Copy => self.request_copy(),
             Action::Move => self.request_move(),
             Action::Extract => self.request_extract(),
             Action::Pack => self.request_pack(),
             Action::Delete => {
-                let kind = if !self.use_trash {
-                    DialogKind::Delete
-                } else if fs_ops::trash_needs_copy(self.active_pane_ref().real_dir()) {
-                    DialogKind::TrashByCopy
-                } else {
-                    DialogKind::Trash
-                };
+                let kind = self.delete_kind_in(self.active_pane_ref().real_dir(), false);
                 self.request_delete(kind);
             }
             Action::DeletePermanently => self.request_delete(DialogKind::Delete),
@@ -3693,6 +3729,217 @@ impl App {
         }
     }
 
+    /// How F8 deletes in `dir`: to the trash (copying into the home one
+    /// where it must), or for good with the trash setting off or when
+    /// `permanent` (Shift+F8).
+    fn delete_kind_in(&self, dir: &Path, permanent: bool) -> DialogKind {
+        if permanent || !self.use_trash {
+            DialogKind::Delete
+        } else if fs_ops::trash_needs_copy(dir) {
+            DialogKind::TrashByCopy
+        } else {
+            DialogKind::Trash
+        }
+    }
+
+    /// The Changes view's row under the cursor and the repo's top.
+    fn selected_change_in_repo(&self) -> Option<(git_diff::ChangeRow, PathBuf)> {
+        let pane = self.active_pane_ref();
+        Some((
+            pane.selected_change()?.clone(),
+            pane.repo_root()?.to_path_buf(),
+        ))
+    }
+
+    /// The F-key bar's (and the File menu's) word for F2, F3 and F8 in the
+    /// Changes view: what they do to the row under the cursor. Shift+F8
+    /// discards as F8 does; only a file it deletes goes for good.
+    pub fn changes_fn_key_label(&self, action: Action) -> Option<&'static str> {
+        if self.editor_has_focus() {
+            return None;
+        }
+        // F3 shows a row's diff there, not the file.
+        if action == Action::View && self.active_pane_ref().in_changes() {
+            return Some("Diff");
+        }
+        let row = self.active_pane_ref().selected_change()?;
+        let discard = git_diff::discard_action(row);
+        match action {
+            Action::Rename => Some(git_diff::stage_action(row).label()),
+            Action::Delete => Some(discard.map_or("Discard", git_diff::RowAction::label)),
+            Action::DeletePermanently => Some(match discard {
+                Ok(action) if action.deletes_file() => "Delete Permanently",
+                _ => "Discard",
+            }),
+            _ => None,
+        }
+    }
+
+    /// F2 in the Changes view: the row's file staged, or unstaged if it is,
+    /// at once — nothing is lost either way. A conflict whose file still
+    /// has conflict markers asks first: staging marks it resolved.
+    fn stage_change(&mut self) {
+        let Some((row, root)) = self.selected_change_in_repo() else {
+            return;
+        };
+        let file = root.join(row.bare_path());
+        if row.letter == 'U' && git_diff::has_conflict_markers(&file) {
+            self.dialog = Dialog::ConfirmChange(ChangeConfirm {
+                action: git_diff::RowAction::Stage,
+                row,
+                root,
+                delete_kind: DialogKind::Delete,
+                on_disk: true,
+            });
+            self.dialog_cancel_focused = true;
+            return;
+        }
+        self.run_stage(row, &root);
+    }
+
+    /// F2's git commands for `row`; the cursor follows its file to the row
+    /// in the group it goes to, once git says where that is.
+    fn run_stage(&mut self, row: git_diff::ChangeRow, root: &Path) {
+        let action = git_diff::stage_action(&row);
+        if self.run_change_commands(root, &row, action) {
+            let verb = match action {
+                git_diff::RowAction::Unstage => "Unstaged",
+                _ => "Staged",
+            };
+            self.set_status(format!("{verb} {}", row.path));
+            if let Some(changes) = &mut self.active_pane().changes {
+                changes.follow = Some(crate::pane::Follow {
+                    path: row.path.clone(),
+                    group: action.lands_in(&row),
+                    since: Instant::now(),
+                });
+            }
+        }
+        self.after_change();
+    }
+
+    /// F8 (Shift+F8: `permanent`) in the Changes view: asks first what
+    /// would be lost, or says why the row can't be discarded.
+    fn request_discard(&mut self, permanent: bool) {
+        let Some((row, root)) = self.selected_change_in_repo() else {
+            return;
+        };
+        let action = match git_diff::discard_action(&row) {
+            Ok(action) => action,
+            Err(note) => {
+                self.set_notice(note);
+                return;
+            }
+        };
+        let file = root.join(row.bare_path());
+        let delete_kind = self.delete_kind_in(file.parent().unwrap_or(&root), permanent);
+        // Copying into the home trash runs as a job, which can't then go
+        // on to take the file out of the index.
+        if action == git_diff::RowAction::DropNew && delete_kind == DialogKind::TrashByCopy {
+            self.set_notice(format!(
+                "{}: no usable trash on this drive. Shift+F8 deletes it permanently",
+                row.path
+            ));
+            return;
+        }
+        let on_disk = std::fs::symlink_metadata(&file).is_ok();
+        self.dialog = Dialog::ConfirmChange(ChangeConfirm {
+            action,
+            row,
+            root,
+            delete_kind,
+            on_disk,
+        });
+        self.dialog_cancel_focused = true;
+    }
+
+    /// Runs `action`'s git commands for `row` one after another; the first
+    /// that fails stops it with git's message. Whether they all worked.
+    fn run_change_commands(
+        &mut self,
+        root: &Path,
+        row: &git_diff::ChangeRow,
+        action: git_diff::RowAction,
+    ) -> bool {
+        for args in git_diff::action_commands(row, action) {
+            if let Err(message) = git_diff::run_action(root, &args) {
+                self.set_error(format!("{} {} failed: {message}", action.label(), row.path));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A confirmed F8 (or F2 on a conflict still marked) in the Changes
+    /// view. A file to delete goes first, so that if it can't, git has
+    /// changed nothing.
+    fn run_change(&mut self, confirm: ChangeConfirm) {
+        let ChangeConfirm {
+            action,
+            row,
+            root,
+            delete_kind,
+            on_disk,
+        } = confirm;
+        if action == git_diff::RowAction::Stage {
+            self.run_stage(row, &root);
+            return;
+        }
+        let file = root.join(row.bare_path());
+        if action == git_diff::RowAction::DeleteUntracked && delete_kind == DialogKind::TrashByCopy
+        {
+            // A job with its progress window, as F8 elsewhere.
+            let _ = self.run_delete(delete_kind, vec![(row.path.clone(), file)]);
+            return;
+        }
+        let trashing = delete_kind != DialogKind::Delete;
+        if action.deletes_file() && on_disk {
+            let deleted = if trashing {
+                trash::delete(&file).map_err(anyhow::Error::from)
+            } else {
+                fs_ops::delete_recursive(&file)
+            };
+            if let Err(err) = deleted {
+                let hint = if trashing {
+                    " (Shift+F8 deletes permanently instead)"
+                } else {
+                    ""
+                };
+                self.set_error(format!(
+                    "{} {} failed: {err}{hint}",
+                    delete_kind.verb(),
+                    row.path
+                ));
+                self.after_change();
+                return;
+            }
+        }
+        if self.run_change_commands(&root, &row, action) {
+            let message = if !action.deletes_file() {
+                format!("Discarded the changes to {}", row.path)
+            } else if on_disk && trashing {
+                format!("Moved to trash {}", row.path)
+            } else {
+                format!("Deleted {}", row.path)
+            };
+            self.set_status(message);
+        }
+        self.after_change();
+    }
+
+    /// After git or a delete changed the repo: both panes listed again,
+    /// which asks git for a fresh status too, and the edited file looked
+    /// at (a discard may have put another one in its place).
+    fn after_change(&mut self) {
+        // Not `?`: the editor may be open beside the list, with changes.
+        for side in [Side::Left, Side::Right] {
+            if let Err(err) = self.pane_mut(side).reload() {
+                self.set_error(format!("Cannot reload pane: {err}"));
+            }
+        }
+        self.check_edited_file(true);
+    }
+
     /// F8 (`Trash` or `Delete`, per the setting) and Shift+F8 (always
     /// `Delete`).
     fn request_delete(&mut self, kind: DialogKind) {
@@ -3878,6 +4125,11 @@ impl App {
                 self.finish_save_as(&target);
             }
             Dialog::UnsavedChanges { .. } => self.activate_unsaved_button(),
+            Dialog::ConfirmChange(confirm) => {
+                let confirm = confirm.clone();
+                self.dialog = Dialog::None;
+                self.run_change(confirm);
+            }
             Dialog::Settings { .. } | Dialog::None => {}
         }
         Ok(())
@@ -6697,8 +6949,6 @@ mod tests {
             Action::Copy,
             Action::Move,
             Action::Pack,
-            Action::Delete,
-            Action::Rename,
             Action::MkDir,
             Action::QuickSearch,
             Action::SortBySize,
@@ -6708,7 +6958,10 @@ mod tests {
         }
         assert!(app.action_enabled(Action::View));
         assert!(app.action_enabled(Action::Edit), "new.txt is there");
-        app.run_action(Action::Delete).unwrap();
+        // F2 stages and F8 discards the row instead.
+        assert!(app.action_enabled(Action::Rename));
+        assert!(app.action_enabled(Action::Delete));
+        app.run_action(Action::MkDir).unwrap();
         assert!(matches!(app.dialog, Dialog::None));
         assert!(app.error_dialog.take().unwrap().contains("Ctrl+G"));
         // The other pane can't copy into the directory it hides either.
@@ -6883,5 +7136,399 @@ mod tests {
             _ => panic!("not a diff"),
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Runs git in `dir` for a test, which fails if git does.
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A real repo for F2/F8 in the Changes view, with `committed` (path,
+    /// text) in its first commit (none: no commit yet), and an app whose
+    /// left pane has its status open as Git Changes. `None`, and the test
+    /// skips, without git in `PATH`.
+    fn real_repo(name: &str, committed: &[(&str, &str)]) -> Option<(App, PathBuf)> {
+        let has_git = Command::new("git")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_git {
+            eprintln!("skipped: no git in PATH");
+            return None;
+        }
+        let base = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        git_in(&base, &["init", "-q"]);
+        // Byte for byte as written, on Windows too.
+        git_in(&base, &["config", "core.autocrlf", "false"]);
+        for (path, text) in committed {
+            std::fs::write(base.join(path), text).unwrap();
+        }
+        if !committed.is_empty() {
+            git_in(&base, &["add", "-A"]);
+            git_in(
+                &base,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    "init",
+                ],
+            );
+        }
+        let mut app = app_with_panes(&base, &base);
+        app.use_trash = false;
+        Some((app, base))
+    }
+
+    /// The Changes view as git has it now, as if the pane's own status had
+    /// just come (the cursor kept, or following a staged file).
+    fn git_refresh(app: &mut App, base: &Path) {
+        let fresh = crate::git::query(base).expect("a repo");
+        if app.left.git.view.is_none() {
+            let status = (*fresh.status).clone();
+            app.left.git.set_view(base, status, &fresh.prefix);
+        }
+        if app.left.changes.is_none() {
+            app.left.open_changes();
+        }
+        app.left.share_git(&fresh);
+    }
+
+    fn rows_now(app: &mut App, base: &Path) -> Vec<String> {
+        git_refresh(app, base);
+        change_rows(app)
+    }
+
+    fn read(base: &Path, path: &str) -> String {
+        std::fs::read_to_string(base.join(path)).unwrap()
+    }
+
+    fn the_change_confirm(app: &App) -> &ChangeConfirm {
+        match &app.dialog {
+            Dialog::ConfirmChange(confirm) => confirm,
+            _ => panic!("no confirm"),
+        }
+    }
+
+    #[test]
+    fn f8_discards_a_modified_and_a_deleted_file_and_cancel_keeps_them() {
+        use crate::git_diff::{Group, RowAction};
+        let Some((mut app, base)) = real_repo(
+            "pc_test_git_discard",
+            &[("a.txt", "one\n"), ("b.txt", "two\n")],
+        ) else {
+            return;
+        };
+        std::fs::write(base.join("a.txt"), "changed\n").unwrap();
+        std::fs::remove_file(base.join("b.txt")).unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Changes M a.txt", "Changes D b.txt"]
+        );
+        assert_eq!(app.changes_fn_key_label(Action::Delete), Some("Discard"));
+        assert_eq!(app.changes_fn_key_label(Action::Rename), Some("Stage"));
+
+        // Cancel, the default, does nothing.
+        select_change(&mut app, Group::Changes, "a.txt");
+        app.run_action(Action::Delete).unwrap();
+        assert_eq!(the_change_confirm(&app).action, RowAction::Discard);
+        assert!(app.dialog_cancel_focused);
+        app.cancel_dialog();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(read(&base, "a.txt"), "changed\n");
+
+        app.run_action(Action::Delete).unwrap();
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(read(&base, "a.txt"), "one\n");
+        // The cursor stays where the row was: on the next one.
+        assert_eq!(rows_now(&mut app, &base), ["Changes D b.txt"]);
+        assert_eq!(app.left.selected_change().unwrap().path, "b.txt");
+
+        app.run_action(Action::Delete).unwrap();
+        app.confirm_dialog().unwrap();
+        assert_eq!(read(&base, "b.txt"), "two\n");
+        assert!(rows_now(&mut app, &base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f2_stages_and_unstages_and_the_cursor_follows_the_file() {
+        use crate::git_diff::Group;
+        let Some((mut app, base)) = real_repo("pc_test_git_stage", &[("a.txt", "one\n")]) else {
+            return;
+        };
+        std::fs::write(base.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(base.join("new.txt"), "new\n").unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Changes M a.txt", "Untracked ? new.txt"]
+        );
+        // A modified file staged, then unstaged, its text as it was.
+        select_change(&mut app, Group::Changes, "a.txt");
+        app.run_action(Action::Rename).unwrap();
+        assert!(matches!(app.dialog, Dialog::None), "never asks");
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Staged M a.txt", "Untracked ? new.txt"]
+        );
+        let row = app.left.selected_change().unwrap();
+        assert_eq!((row.group, row.path.as_str()), (Group::Staged, "a.txt"));
+        assert_eq!(app.changes_fn_key_label(Action::Rename), Some("Unstage"));
+        app.run_action(Action::Rename).unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Changes M a.txt", "Untracked ? new.txt"]
+        );
+        assert_eq!(read(&base, "a.txt"), "changed\n");
+
+        // An untracked file staged as added, and unstaged: untracked again.
+        select_change(&mut app, Group::Untracked, "new.txt");
+        app.run_action(Action::Rename).unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Staged A new.txt", "Changes M a.txt"]
+        );
+        let row = app.left.selected_change().unwrap();
+        assert_eq!((row.group, row.path.as_str()), (Group::Staged, "new.txt"));
+        app.run_action(Action::Rename).unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Changes M a.txt", "Untracked ? new.txt"]
+        );
+        let row = app.left.selected_change().unwrap();
+        assert_eq!(
+            (row.group, row.path.as_str()),
+            (Group::Untracked, "new.txt")
+        );
+        assert_eq!(read(&base, "new.txt"), "new\n");
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f2_unstages_an_added_file_before_the_first_commit() {
+        use crate::git_diff::Group;
+        let Some((mut app, base)) = real_repo("pc_test_git_unborn", &[]) else {
+            return;
+        };
+        std::fs::write(base.join("first.txt"), "1\n").unwrap();
+        git_in(&base, &["add", "first.txt"]);
+        // Changed after it was added, too.
+        std::fs::write(base.join("first.txt"), "2\n").unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Staged A first.txt", "Changes M first.txt"]
+        );
+        select_change(&mut app, Group::Staged, "first.txt");
+        app.run_action(Action::Rename).unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(rows_now(&mut app, &base), ["Untracked ? first.txt"]);
+        assert_eq!(read(&base, "first.txt"), "2\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f8_on_a_staged_file_goes_back_to_head_and_a_new_one_goes() {
+        use crate::git_diff::{Group, RowAction};
+        let Some((mut app, base)) = real_repo("pc_test_git_head", &[("a.txt", "one\n")]) else {
+            return;
+        };
+        std::fs::write(base.join("a.txt"), "staged\n").unwrap();
+        std::fs::write(base.join("added.txt"), "added\n").unwrap();
+        git_in(&base, &["add", "a.txt", "added.txt"]);
+        std::fs::write(base.join("a.txt"), "more\n").unwrap();
+        assert_eq!(
+            rows_now(&mut app, &base),
+            ["Staged M a.txt", "Staged A added.txt", "Changes M a.txt"]
+        );
+        select_change(&mut app, Group::Staged, "a.txt");
+        app.run_action(Action::Delete).unwrap();
+        assert_eq!(the_change_confirm(&app).action, RowAction::DiscardStaged);
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(read(&base, "a.txt"), "one\n");
+        assert_eq!(rows_now(&mut app, &base), ["Staged A added.txt"]);
+
+        // Not in HEAD: deleted (the trash setting is off here) and out of
+        // the index.
+        select_change(&mut app, Group::Staged, "added.txt");
+        assert_eq!(app.changes_fn_key_label(Action::Delete), Some("Delete"));
+        app.run_action(Action::Delete).unwrap();
+        let confirm = the_change_confirm(&app);
+        assert_eq!(confirm.action, RowAction::DropNew);
+        assert_eq!(confirm.delete_kind, DialogKind::Delete);
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(!base.join("added.txt").exists());
+        assert!(rows_now(&mut app, &base).is_empty());
+
+        // A staged rename: the new name goes, the old file is back.
+        git_in(&base, &["mv", "a.txt", "renamed.txt"]);
+        assert_eq!(rows_now(&mut app, &base), ["Staged R renamed.txt"]);
+        select_change(&mut app, Group::Staged, "renamed.txt");
+        app.run_action(Action::Delete).unwrap();
+        assert_eq!(the_change_confirm(&app).action, RowAction::DropNew);
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(!base.join("renamed.txt").exists());
+        assert_eq!(read(&base, "a.txt"), "one\n");
+        assert!(rows_now(&mut app, &base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f8_deletes_an_untracked_file_as_the_trash_setting_says() {
+        use crate::git_diff::{Group, RowAction};
+        let Some((mut app, base)) = real_repo("pc_test_git_untracked", &[("a.txt", "one\n")])
+        else {
+            return;
+        };
+        std::fs::write(base.join("junk.txt"), "junk\n").unwrap();
+        assert_eq!(rows_now(&mut app, &base), ["Untracked ? junk.txt"]);
+        select_change(&mut app, Group::Untracked, "junk.txt");
+        assert_eq!(app.changes_fn_key_label(Action::Delete), Some("Delete"));
+        // With the trash setting on, F8 means the trash (only asked here,
+        // never sent: a test shouldn't fill the trash); Shift+F8 doesn't.
+        app.use_trash = true;
+        app.run_action(Action::Delete).unwrap();
+        assert_ne!(the_change_confirm(&app).delete_kind, DialogKind::Delete);
+        app.cancel_dialog();
+        app.run_action(Action::DeletePermanently).unwrap();
+        assert_eq!(the_change_confirm(&app).delete_kind, DialogKind::Delete);
+        app.cancel_dialog();
+        assert!(base.join("junk.txt").exists());
+
+        app.use_trash = false;
+        app.run_action(Action::Delete).unwrap();
+        let confirm = the_change_confirm(&app);
+        assert_eq!(confirm.action, RowAction::DeleteUntracked);
+        assert_eq!(confirm.delete_kind, DialogKind::Delete);
+        assert!(app.dialog_cancel_focused);
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(!base.join("junk.txt").exists());
+        assert!(rows_now(&mut app, &base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failing_git_says_so_and_a_conflict_is_not_discarded() {
+        use crate::git_diff::Group;
+        let Some((mut app, base)) = real_repo("pc_test_git_fails", &[("a.txt", "one\n")]) else {
+            return;
+        };
+        std::fs::write(base.join("a.txt"), "changed\n").unwrap();
+        rows_now(&mut app, &base);
+        select_change(&mut app, Group::Changes, "a.txt");
+        // Another git holding the index: this one can't stage.
+        std::fs::write(base.join(".git/index.lock"), "").unwrap();
+        app.run_action(Action::Rename).unwrap();
+        let error = app.error_dialog.take().expect("an error box");
+        assert!(error.starts_with("Stage a.txt failed: "), "{error}");
+        std::fs::remove_file(base.join(".git/index.lock")).unwrap();
+        assert_eq!(rows_now(&mut app, &base), ["Changes M a.txt"]);
+
+        // A conflict row: a note, nothing asked or done.
+        let changes = app.left.changes.as_mut().unwrap();
+        changes.rows[0].letter = 'U';
+        app.run_action(Action::Delete).unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.error_dialog.take().unwrap().contains("conflict"));
+        assert_eq!(read(&base, "a.txt"), "changed\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f2_on_a_conflict_with_markers_left_asks_before_staging() {
+        use crate::git_diff::{Group, RowAction};
+        let Some((mut app, base)) = real_repo("pc_test_git_conflict_stage", &[("a.txt", "one\n")])
+        else {
+            return;
+        };
+        std::fs::write(
+            base.join("a.txt"),
+            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n",
+        )
+        .unwrap();
+        assert_eq!(rows_now(&mut app, &base), ["Changes M a.txt"]);
+        // Made a conflict row: a real one needs a merge.
+        app.left.changes.as_mut().unwrap().rows[0].letter = 'U';
+        select_change(&mut app, Group::Changes, "a.txt");
+        app.run_action(Action::Rename).unwrap();
+        let confirm = the_change_confirm(&app);
+        assert_eq!(confirm.action, RowAction::Stage);
+        assert!(app.dialog_cancel_focused, "Cancel is the default");
+        app.cancel_dialog();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(rows_now(&mut app, &base), ["Changes M a.txt"]);
+
+        // Confirmed: staged.
+        app.left.changes.as_mut().unwrap().rows[0].letter = 'U';
+        app.run_action(Action::Rename).unwrap();
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(rows_now(&mut app, &base), ["Staged M a.txt"]);
+
+        // Markers gone: staged at once.
+        app.run_action(Action::Rename).unwrap();
+        std::fs::write(base.join("a.txt"), "resolved\n").unwrap();
+        assert_eq!(rows_now(&mut app, &base), ["Changes M a.txt"]);
+        app.left.changes.as_mut().unwrap().rows[0].letter = 'U';
+        select_change(&mut app, Group::Changes, "a.txt");
+        app.run_action(Action::Rename).unwrap();
+        assert!(matches!(app.dialog, Dialog::None), "never asks");
+        assert_eq!(rows_now(&mut app, &base), ["Staged M a.txt"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_file_menu_says_what_f2_and_f8_do_in_the_changes_view() {
+        use crate::git_diff::Group;
+        let Some((mut app, base)) = real_repo("pc_test_git_menu_labels", &[("a.txt", "one\n")])
+        else {
+            return;
+        };
+        assert_eq!(app.menu_label(Action::Rename), "Rename");
+        std::fs::write(base.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(base.join("new.txt"), "new\n").unwrap();
+        rows_now(&mut app, &base);
+        select_change(&mut app, Group::Changes, "a.txt");
+        assert_eq!(app.menu_label(Action::Rename), "Stage");
+        assert_eq!(app.menu_label(Action::Delete), "Discard");
+        assert_eq!(app.menu_label(Action::DeletePermanently), "Discard");
+        // Shift+F8 would do just what F8 does here: greyed out.
+        assert!(!app.action_enabled(Action::DeletePermanently));
+        assert_eq!(app.menu_label(Action::View), "Diff");
+        assert_eq!(app.menu_label(Action::Copy), "Copy");
+        select_change(&mut app, Group::Untracked, "new.txt");
+        assert_eq!(app.menu_label(Action::Delete), "Delete");
+        assert_eq!(
+            app.menu_label(Action::DeletePermanently),
+            "Delete Permanently"
+        );
+        assert!(app.action_enabled(Action::DeletePermanently));
+        app.run_action(Action::Rename).unwrap();
+        rows_now(&mut app, &base);
+        select_change(&mut app, Group::Staged, "new.txt");
+        assert_eq!(app.menu_label(Action::Rename), "Unstage");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

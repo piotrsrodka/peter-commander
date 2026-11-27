@@ -229,6 +229,19 @@ pub struct ChangesView {
     /// The first row shown, kept from one frame to the next so the list
     /// scrolls only as the cursor needs (see `ui::draw_changes_pane`).
     pub offset: std::cell::Cell<usize>,
+    /// Where the cursor goes once a status asked after F2 comes: the file
+    /// it staged or unstaged, in the group it went to.
+    pub follow: Option<Follow>,
+}
+
+/// A path for the Changes view's cursor to follow to its new row.
+#[derive(Debug, Clone)]
+pub struct Follow {
+    pub path: String,
+    /// The group it's looked for in first; any row of it else.
+    pub group: Option<Group>,
+    /// Statuses asked before this are from before the change.
+    pub since: std::time::Instant,
 }
 
 impl ChangesView {
@@ -264,6 +277,18 @@ impl ChangesView {
             self.selected = idx;
         }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// The cursor on `path`'s row in `group` (or its first row, or where it
+    /// was if it has none).
+    fn select_path(&mut self, path: &str, group: Option<Group>) {
+        let in_group = self
+            .rows
+            .iter()
+            .position(|row| row.path == path && Some(row.group) == group);
+        if let Some(idx) = in_group.or_else(|| self.rows.iter().position(|row| row.path == path)) {
+            self.selected = idx;
+        }
     }
 
     /// Moves the cursor by `step` rows, held to the list.
@@ -430,6 +455,9 @@ impl Pane {
         match &self.git.view {
             Some(view) => {
                 changes.update(&view.status);
+                if let Some(follow) = changes.follow.take_if(|f| view.asked_at >= f.since) {
+                    changes.select_path(&follow.path, follow.group);
+                }
                 false
             }
             None if self.git.is_waiting() => false,
@@ -1607,5 +1635,32 @@ mod tests {
         view.step(-1);
         view.step(isize::MAX);
         assert_eq!(view.selected, 0);
+    }
+
+    #[test]
+    fn the_changes_cursor_follows_a_staged_file_to_its_new_group() {
+        let mut pane = Pane::unlisted(PathBuf::from("/r"));
+        let set = |pane: &mut Pane, bytes: &[u8]| {
+            pane.git
+                .set_view(Path::new("/r"), crate::git::parse_status(bytes), "");
+            pane.sync_changes();
+        };
+        pane.changes = Some(ChangesView::default());
+        set(&mut pane, b"1 .M N... 1 1 1 a a a\0? b\0? c\0");
+        pane.changes.as_mut().unwrap().step(1);
+        assert_eq!(pane.selected_change().unwrap().path, "b");
+        pane.changes.as_mut().unwrap().follow = Some(Follow {
+            path: "b".into(),
+            group: Some(Group::Staged),
+            since: std::time::Instant::now(),
+        });
+        // `b` staged: its row is now the first, under Staged.
+        set(
+            &mut pane,
+            b"1 .M N... 1 1 1 a a a\x001 A. N... 1 1 1 a a b\0? c\0",
+        );
+        let row = pane.selected_change().unwrap();
+        assert_eq!((row.group, row.path.as_str()), (Group::Staged, "b"));
+        assert!(pane.changes.as_ref().unwrap().follow.is_none());
     }
 }

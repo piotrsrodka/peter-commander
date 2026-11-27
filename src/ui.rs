@@ -10,10 +10,11 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap,
 };
 
-use crate::app::{App, Dialog, DialogKind, SettingItem, Side};
+use crate::app::{App, ChangeConfirm, Dialog, DialogKind, SettingItem, Side};
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
 use crate::git;
+use crate::git_diff::RowAction;
 use crate::image_preview::{ImagePreview, ImageState};
 use crate::job::Job;
 use crate::logging;
@@ -305,6 +306,14 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
         Dialog::Settings { selected, .. } => {
             draw_settings_dialog(frame, app, *selected);
         }
+        Dialog::ConfirmChange(confirm) => {
+            draw_change_confirm_dialog(
+                frame,
+                app.classic_style,
+                confirm,
+                app.dialog_cancel_focused,
+            );
+        }
         Dialog::None => {}
     }
 
@@ -536,18 +545,19 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "what changed under it); ignored ones are dimmed. The row below",
             "shows the branch and the repo's changes. Settings: Git status.",
             "",
-            "Ctrl+G    Git Changes   The pane lists the repo's changed files",
-            "          (or Command > Git Changes) under Staged, Changes and",
-            "          Untracked; a file both staged and changed is in both.",
+            "Ctrl+G    Git Changes   Changed files under Staged, Changes and",
+            "          (or Command)  Untracked; staged and changed: in both",
             "Enter     Go to file    The listing, in its directory, on it",
-            "F3        Diff          Coloured diff in the other pane:",
-            "                        staged, unstaged, or a new file added",
+            "F2        Stage         Stage the file; on a staged one: Unstage.",
+            "                        A conflict with markers left asks first",
+            "F3        Diff          Its diff: staged, unstaged or a new file",
             "F4        Edit          Edit the file, while it's there",
+            "F8        Discard       Asks first: undo its changes (staged:",
+            "                        back to HEAD); new files go to the trash",
             "Esc       Back          The listing as it was (Ctrl+G as well)",
             "",
             "F3 on a changed file in the listing shows its diff with HEAD.",
-            "Copy, Move, Delete and the like are greyed out in the view. It",
-            "follows git by itself, and works with Git status off as well.",
+            "The view follows git by itself, with Git status off as well.",
         ],
     ),
 ];
@@ -998,6 +1008,162 @@ fn draw_confirm_dialog(
     )]);
 
     draw_dialog_frame(frame, classic_style, verb, sections, true);
+}
+
+/// What F8's confirm in the Changes view says: its title, the line before
+/// the path, the lines after it, and the button that does it.
+struct ChangeConfirmText {
+    title: &'static str,
+    lead: &'static str,
+    notes: Vec<String>,
+    primary: &'static str,
+}
+
+fn change_confirm_text(confirm: &ChangeConfirm) -> ChangeConfirmText {
+    let row = &confirm.row;
+    let trash = confirm.delete_kind != DialogKind::Delete;
+    let deleted = row.letter == 'D';
+    let note = |text: &str| text.to_string();
+    match confirm.action {
+        RowAction::Discard if deleted => ChangeConfirmText {
+            title: "Discard",
+            lead: "Bring back the deleted file",
+            notes: vec![note("It comes back as staged, or else as last committed.")],
+            primary: "Discard",
+        },
+        RowAction::Discard => ChangeConfirmText {
+            title: "Discard",
+            lead: "Discard the changes to",
+            notes: vec![
+                note("It goes back as staged, or else as last committed."),
+                note("The changes will be lost."),
+            ],
+            primary: "Discard",
+        },
+        RowAction::DiscardStaged => ChangeConfirmText {
+            title: "Discard",
+            // A staged removal of a file still on disk (`git rm --cached`):
+            // the file there is replaced.
+            lead: if deleted && !confirm.on_disk {
+                "Bring back the deleted file"
+            } else {
+                "Discard all the changes to"
+            },
+            notes: vec![
+                note("Staged and not: back as in the last commit (HEAD)."),
+                note("The changes will be lost."),
+            ],
+            primary: "Discard",
+        },
+        RowAction::DropNew => {
+            let mut notes = vec![note("It is not in the last commit: it leaves the index,")];
+            notes.push(match (confirm.on_disk, trash) {
+                (false, _) => note("and it is already gone from the disk."),
+                (true, true) => note("and the file goes to the trash."),
+                (true, false) => note("and the file is deleted for good."),
+            });
+            if row.letter == 'R'
+                && let Some(orig) = &row.orig_path
+            {
+                notes.push(format!("{orig} comes back as last committed."));
+            }
+            ChangeConfirmText {
+                title: if trash { "Trash" } else { "Delete" },
+                lead: "Discard the new file",
+                notes,
+                primary: if trash { "Trash" } else { "Delete" },
+            }
+        }
+        RowAction::DeleteUntracked => {
+            let dir = row.path.ends_with('/');
+            let (lead, title, primary) = match (confirm.delete_kind, dir) {
+                (DialogKind::Delete, false) => {
+                    ("Permanently delete the untracked file", "Delete", "Delete")
+                }
+                (DialogKind::Delete, true) => (
+                    "Permanently delete the untracked directory",
+                    "Delete",
+                    "Delete",
+                ),
+                (DialogKind::TrashByCopy, false) => {
+                    ("Move the untracked file to trash", "Trash", "Copy to trash")
+                }
+                (DialogKind::TrashByCopy, true) => (
+                    "Move the untracked directory to trash",
+                    "Trash",
+                    "Copy to trash",
+                ),
+                (_, false) => ("Move the untracked file to trash", "Trash", "Trash"),
+                (_, true) => ("Move the untracked directory to trash", "Trash", "Trash"),
+            };
+            let notes = if confirm.delete_kind == DialogKind::TrashByCopy {
+                vec![
+                    note("No usable trash on this drive: it is COPIED into"),
+                    note("your home trash, then deleted here."),
+                ]
+            } else {
+                Vec::new()
+            };
+            ChangeConfirmText {
+                title,
+                lead,
+                notes,
+                primary,
+            }
+        }
+        // F2 asks only on a conflict whose file still has its markers.
+        RowAction::Stage | RowAction::Unstage => ChangeConfirmText {
+            title: "Stage",
+            lead: "still has conflict markers.",
+            notes: vec![note("Mark it as resolved?")],
+            primary: "Stage",
+        },
+    }
+}
+
+/// F8's confirm in the Changes view: what goes, the path (its end, when it
+/// doesn't fit), what's lost — in the same box and colours as F8's Delete.
+/// F2's on a conflict whose file still has its markers, in the same box.
+fn draw_change_confirm_dialog(
+    frame: &mut Frame,
+    classic_style: bool,
+    confirm: &ChangeConfirm,
+    cancel_focused: bool,
+) {
+    let pal = dialog_palette(classic_style);
+    let text = change_confirm_text(confirm);
+    let plain = |line: String| {
+        DialogLine::Text(Line::from(Span::styled(line, Style::default().fg(pal.fg))))
+    };
+    let bold = Style::default().fg(pal.fg).add_modifier(Modifier::BOLD);
+    let width = dialog_field_width(frame.area().width);
+    let mut message = if confirm.action == RowAction::Stage {
+        // "<path> still has conflict markers." — the path cut to fit.
+        let lead = format!(" {}", text.lead);
+        let path = fit_path_title(
+            &confirm.row.path,
+            width.saturating_sub(lead.chars().count()),
+        );
+        vec![DialogLine::Text(Line::from(vec![
+            Span::styled(path, bold),
+            Span::styled(lead, Style::default().fg(pal.fg)),
+        ]))]
+    } else {
+        let path = fit_path_title(&confirm.row.path, width.saturating_sub(1));
+        vec![
+            plain(format!("{}:", text.lead)),
+            DialogLine::Text(Line::from(Span::styled(format!("{path}?"), bold))),
+        ]
+    };
+    message.extend(text.notes.into_iter().map(plain));
+    let sections = vec![
+        message,
+        vec![button_row(
+            &[(text.primary, !cancel_focused), ("Cancel", cancel_focused)],
+            &pal,
+        )],
+    ];
+    draw_dialog_frame(frame, classic_style, text.title, sections, true);
 }
 
 /// How many cells of a dialog's width a `DialogLine::Field` can use, on a
@@ -3915,6 +4081,37 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
         tile_widths[i] += 1;
     }
 
+    // Each key's label as shown, and whether it does anything now.
+    let tiles: Vec<(&str, bool)> = FN_KEYS
+        .iter()
+        .map(|fn_key| {
+            // While editing, each key as the editor has it: relabeled where
+            // it does something else there, dimmed (like a grayed menu
+            // item) where it does nothing.
+            if app.editor_has_focus() {
+                app.editor_fn_key(fn_key)
+            } else if fn_key
+                .action
+                .is_some_and(|action| app.ruled_out(action).is_some())
+            {
+                // The file list beside the editor or the quick view: what
+                // that rules out (Copy and Move, whose target is the other
+                // pane, covered) is dimmed as in the menu.
+                (fn_key.label, false)
+            } else if fn_key.action == Some(Action::View) && app.preview_next_mode() {
+                // F3 is Find Next in a quick view being searched.
+                ("Next", true)
+            } else {
+                // F2, F3 and F8 in the Changes view say what they do to the row.
+                let label = fn_key
+                    .action
+                    .and_then(|action| app.changes_fn_key_label(action))
+                    .unwrap_or(fn_key.label);
+                (label, true)
+            }
+        })
+        .collect();
+
     app.fn_key_tiles.clear();
     let mut x = area.x + indent;
     let mut spans = if indent > 0 {
@@ -3938,25 +4135,7 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
         x += tile_widths[idx];
 
-        // While editing, each key as the editor has it: relabeled where it
-        // does something else there, dimmed (like a grayed menu item)
-        // where it does nothing.
-        let (label, active) = if app.editor_has_focus() {
-            app.editor_fn_key(fn_key)
-        } else if fn_key
-            .action
-            .is_some_and(|action| app.ruled_out(action).is_some())
-        {
-            // The file list beside the editor or the quick view: what that
-            // rules out (Copy and Move, whose target is the other pane,
-            // covered) is dimmed as in the menu.
-            (fn_key.label, false)
-        } else if fn_key.action == Some(Action::View) && app.preview_next_mode() {
-            // F3 is Find Next in a quick view being searched.
-            ("Next", true)
-        } else {
-            (fn_key.label, true)
-        };
+        let (label, active) = tiles[idx];
         let (num_fg, num_bg, label_fg, label_bg) = if app.classic_style {
             (
                 classic::FN_KEY_NUM_FG,
@@ -5646,5 +5825,84 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.txt"), "x").unwrap();
         dir
+    }
+
+    #[test]
+    fn staging_a_conflict_with_markers_asks_in_the_normal_box() {
+        use crate::git_diff::{ChangeRow, Group};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let confirm = ChangeConfirm {
+            action: RowAction::Stage,
+            row: ChangeRow {
+                group: Group::Changes,
+                path: "src/fight.rs".into(),
+                orig_path: None,
+                letter: 'U',
+                kind: git::Kind::Conflict,
+            },
+            root: PathBuf::from("/r"),
+            delete_kind: DialogKind::Delete,
+            on_disk: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_change_confirm_dialog(frame, false, &confirm, true))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("src/fight.rs still has conflict markers."),
+            "{text}"
+        );
+        assert!(text.contains("Mark it as resolved?"), "{text}");
+        assert!(text.contains("Stage") && text.contains("Cancel"), "{text}");
+    }
+
+    #[test]
+    fn the_changes_confirm_says_what_is_lost() {
+        use crate::git_diff::{ChangeRow, Group};
+        let confirm = |action, group, letter, kind| ChangeConfirm {
+            action,
+            row: ChangeRow {
+                group,
+                path: "src/a.rs".into(),
+                orig_path: (letter == 'R').then(|| "src/old.rs".to_string()),
+                letter,
+                kind: git::Kind::Modified,
+            },
+            root: PathBuf::from("/r"),
+            delete_kind: kind,
+            on_disk: true,
+        };
+        let text = change_confirm_text(&confirm(
+            RowAction::Discard,
+            Group::Changes,
+            'M',
+            DialogKind::Trash,
+        ));
+        assert_eq!((text.title, text.primary), ("Discard", "Discard"));
+        assert!(text.notes.iter().any(|n| n.contains("will be lost")));
+        let text = change_confirm_text(&confirm(
+            RowAction::DiscardStaged,
+            Group::Staged,
+            'M',
+            DialogKind::Trash,
+        ));
+        assert!(text.notes.iter().any(|n| n.contains("HEAD")));
+        let text = change_confirm_text(&confirm(
+            RowAction::DropNew,
+            Group::Staged,
+            'R',
+            DialogKind::Trash,
+        ));
+        assert_eq!(text.primary, "Trash");
+        assert!(text.notes.iter().any(|n| n.contains("src/old.rs")));
+        let text = change_confirm_text(&confirm(
+            RowAction::DeleteUntracked,
+            Group::Untracked,
+            '?',
+            DialogKind::Delete,
+        ));
+        assert_eq!(text.lead, "Permanently delete the untracked file");
     }
 }

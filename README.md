@@ -75,7 +75,15 @@ cargo install peter-commander
 - Git Changes (Ctrl+G, or Command > Git Changes): the pane lists the repo's
   changed files, as VS Code's Source Control does, under Staged, Changes and
   Untracked; F3 shows a row's diff in colour (staged, unstaged, or a new file
-  in full), Enter goes to the file in its directory, Esc goes back. F3 on a
+  in full), Enter goes to the file in its directory, Esc goes back. F2 stages
+  the file under the cursor (or unstages a staged one) at once; a conflict
+  whose file still has conflict markers asks first, as staging marks it
+  resolved. The key bar and File menu name View, Rename and Delete after what F3, F2 and F8 do
+  there. F8 asks, then
+  discards: a change in the work tree goes back as staged, a staged file goes
+  back to HEAD, and an untracked or newly added file goes to the trash
+  (Shift+F8, or with the trash setting off: deleted for good). F8 leaves
+  conflicts and `git add -N` files alone, saying why. F3 on a
   changed file in the normal listing shows its diff with HEAD. Works with the
   Git status setting off too
 - Configurable settings: hidden files, F3 preview mode, F4 editor and its
