@@ -30,6 +30,35 @@ pub enum Format {
     TarGz,
 }
 
+impl Format {
+    /// The formats Pack makes, in the order its dialog offers them.
+    pub const PACKABLE: [Format; 3] = [Format::Zip, Format::TarGz, Format::Tar];
+
+    /// The format's name, as Pack's dialog shows it and remembers it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Zip => "zip",
+            Format::TarGz => "tar.gz",
+            Format::Tar => "tar",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Format> {
+        Format::PACKABLE
+            .into_iter()
+            .find(|format| format.label() == label)
+    }
+
+    /// The extension Pack gives an archive of this format.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Zip => ".zip",
+            Format::TarGz => ".tar.gz",
+            Format::Tar => ".tar",
+        }
+    }
+}
+
 /// Name endings PC opens as archives, longest first so `.tar.gz` wins over
 /// a plain `.gz`-less `.tar` check.
 const SUFFIXES: &[(&str, Format)] = &[

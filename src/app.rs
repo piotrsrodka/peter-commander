@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
-use crate::archive::{Archive, Background};
+use crate::archive::{Archive, Background, Format};
 use crate::bulk_rename::{self, Plan};
 use crate::clipboard::Clipboard;
 use crate::editor::{self, Command as EditorCommand, Editor};
@@ -19,6 +19,7 @@ use crate::image_preview::ImagePreview;
 use crate::job::Job;
 use crate::logging;
 use crate::menu::{self, Action, MenuCategory};
+use crate::pack::PackDialog;
 use crate::pane::{Pane, SortKey};
 use crate::preview;
 use crate::state;
@@ -72,8 +73,11 @@ pub enum DialogKind {
     TrashByCopy,
     Copy,
     Move,
-    /// File > Extract: a whole archive unpacked into the other pane.
+    /// File > Extract: a whole archive unpacked beside it, into a
+    /// directory named after it.
     Extract,
+    /// File > Pack: a new archive beside what's packed.
+    Pack,
 }
 
 impl DialogKind {
@@ -84,13 +88,17 @@ impl DialogKind {
             DialogKind::Copy => "Copy",
             DialogKind::Move => "Move",
             DialogKind::Extract => "Extract",
+            DialogKind::Pack => "Pack",
         }
     }
 
     /// Delete and Move are destructive/hard to undo and default to "no";
     /// Copy is non-destructive and defaults to "yes".
     pub fn default_yes(&self) -> bool {
-        matches!(self, DialogKind::Copy | DialogKind::Extract)
+        matches!(
+            self,
+            DialogKind::Copy | DialogKind::Extract | DialogKind::Pack
+        )
     }
 }
 
@@ -139,6 +147,9 @@ pub enum Dialog {
     /// when that target has items in the way, so nothing is replaced without
     /// being asked.
     Transfer(Transfer),
+    /// Pack: the new archive's name, format and place — and, once that
+    /// name is taken, whether to replace it.
+    Pack(PackDialog),
     TextInput {
         kind: TextInputKind,
         field: TextField,
@@ -492,6 +503,8 @@ pub struct App {
     pub editor_focus_mode: bool,
     /// Edit > Wrap Lines, for every file the built-in editor opens.
     pub wrap_lines: bool,
+    /// The format Pack offers first: the one it made last.
+    pub pack_format: Format,
     /// The file open in the built-in editor, if any. While it's open it has
     /// the keyboard (after any dialog or the menu on top of it).
     pub editor: Option<Editor>,
@@ -752,6 +765,9 @@ impl App {
             builtin_editor,
             editor_focus_mode,
             wrap_lines,
+            pack_format: state::load_pack_format()
+                .and_then(|label| Format::from_label(&label))
+                .unwrap_or(Format::Zip),
             editor: None,
             list_focus: false,
             after_prompt: None,
@@ -993,6 +1009,7 @@ impl App {
                     || self.active_pane_ref().selected_archive_file().is_some()
             }
             Action::Extract => self.active_pane_ref().selected_archive_file().is_some(),
+            Action::Pack => has_real_selection || !self.active_pane_ref().marked_items().is_empty(),
             Action::Rename
             | Action::Copy
             | Action::Move
@@ -1531,6 +1548,7 @@ impl App {
         let items = job.items.clone();
         let src_dir = job.src_dir.clone();
         let dest_dir = job.dest_dir.clone();
+        let reveal = job.reveal.clone();
         let outcome = job.join();
         let verb_done = match kind {
             DialogKind::Move => "Moved",
@@ -1539,7 +1557,11 @@ impl App {
             _ => "Copied",
         };
 
-        if outcome.cancelled {
+        if kind == DialogKind::Pack
+            && let Some((target, _)) = &reveal
+        {
+            self.pack_done(target, &outcome);
+        } else if outcome.cancelled {
             self.set_status(format!(
                 "{} cancelled after {} of {} item(s)",
                 kind.verb(),
@@ -1603,10 +1625,49 @@ impl App {
         if let Err(err) = self.right.reload() {
             self.set_error(format!("Cannot reload right pane: {err}"));
         }
+        // Onto the new archive or directory, if its pane is still where it
+        // was made.
+        if let Some((target, side)) = reveal
+            && let (Some(dir), Some(name)) = (target.parent(), target.file_name())
+            && self.pane_ref(side).real_dir() == dir
+            && !self.pane_ref(side).in_archive()
+        {
+            self.pane_mut(side).select_name(&name.to_string_lossy());
+        }
         if self.quit_when_job_done {
             self.should_quit = true;
         }
         Ok(())
+    }
+
+    /// How a Pack went, on the status line (or in the error box); what it
+    /// left out goes to the log.
+    fn pack_done(&mut self, target: &Path, outcome: &crate::job::Outcome) {
+        for note in &outcome.notes {
+            logging::log_info(&format!("Pack {}: {note}", target.display()));
+        }
+        if outcome.cancelled {
+            self.set_status(format!(
+                "Pack cancelled: {} was not written",
+                target.display()
+            ));
+        } else if !outcome.errors.is_empty() {
+            self.set_error(format!(
+                "Pack failed, {} was not written: {}",
+                target.display(),
+                outcome.errors.join("; ")
+            ));
+        } else {
+            let left_out = match outcome.notes.len() {
+                0 => String::new(),
+                n => format!(" ({n} left out, see Ctrl+L)"),
+            };
+            self.set_status(format!(
+                "Packed {} item(s) into {}{left_out}",
+                outcome.done,
+                target.display()
+            ));
+        }
     }
 
     /// The archive under the active pane's cursor, indexed — at once from
@@ -1906,21 +1967,25 @@ impl App {
     /// Why the file list can't do `action` now, if it can't — one rule for
     /// the menu and the F-key bar (greyed out) and the keys (a note):
     ///
-    /// - While the editor or the F3 quick view covers the other pane: Copy,
-    ///   Move and Extract, whose target is that pane's directory, out of
-    ///   sight.
+    /// - While the editor or the F3 quick view covers the other pane: Copy
+    ///   and Move, whose target is that pane's directory, out of sight.
     /// - Inside an archive, which is read-only: everything that would
     ///   change it. F5 copies out of it.
-    /// - With the other pane inside an archive: Copy, Move and Extract,
-    ///   which would write into it.
+    /// - With the other pane inside an archive: Copy and Move, which would
+    ///   write into it.
     /// - In the Changes view (Ctrl+G), which lists paths across the repo,
     ///   not the directory: what works on the listing, its marks or its
-    ///   sort; and from the other pane, Copy, Move and Extract into the
-    ///   directory it hides.
+    ///   sort; and from the other pane, Copy and Move into the directory it
+    ///   hides.
+    ///
+    /// Pack and Extract write beside what they work on, in the active
+    /// pane's own directory, so the other pane is no business of theirs;
+    /// Pack packs only files on disk, not what's inside an archive.
     pub fn ruled_out(&self, action: Action) -> Option<String> {
-        let targets_other_pane = matches!(action, Action::Copy | Action::Move | Action::Extract);
+        let targets_other_pane = matches!(action, Action::Copy | Action::Move);
+        // "Pack...", as a verb.
+        let verb = action.label().trim_end_matches("...");
         if (self.editor.is_some() || self.quick_view) && targets_other_pane {
-            let verb = action.label();
             let (what, close) = if self.editor.is_some() {
                 ("the editor", "the editor")
             } else {
@@ -1945,15 +2010,19 @@ impl App {
                 | Action::Delete
                 | Action::DeletePermanently
                 | Action::Extract
+                | Action::Pack
         );
+        if self.active_pane_ref().in_archive() && action == Action::Pack {
+            return Some(
+                "Pack works on files on disk: copy them out of the archive first (F5)".to_string(),
+            );
+        }
         if self.active_pane_ref().in_archive() && changes_pane {
-            let verb = action.label();
             return Some(format!(
                 "{verb}: the archive is read-only. F5 copies files out of it"
             ));
         }
         if self.inactive_pane_ref().in_archive() && targets_other_pane {
-            let verb = action.label();
             return Some(format!(
                 "{verb}: the other pane is inside an archive, which is read-only"
             ));
@@ -1975,13 +2044,11 @@ impl App {
             );
         // F4 edits the file a row is of, while it's there.
         if self.active_pane_ref().in_changes() && on_listing && action != Action::Edit {
-            let verb = action.label();
             return Some(format!(
                 "{verb} works on the file list: Esc or Ctrl+G goes back to it"
             ));
         }
         if self.inactive_pane_ref().in_changes() && targets_other_pane {
-            let verb = action.label();
             return Some(format!(
                 "{verb} needs the other pane, which shows Git Changes: close them there first (Ctrl+G)"
             ));
@@ -2159,6 +2226,7 @@ impl App {
             Action::Copy => self.request_copy(),
             Action::Move => self.request_move(),
             Action::Extract => self.request_extract(),
+            Action::Pack => self.request_pack(),
             Action::Delete => {
                 let kind = if !self.use_trash {
                     DialogKind::Delete
@@ -2817,10 +2885,10 @@ impl App {
         self.dialog_cancel_focused = !kind.default_yes();
     }
 
-    /// File > Extract: the whole archive under the cursor into the other
-    /// pane, in a directory named after it (`foo.tar.gz` → `foo/`) — through
-    /// the Copy dialog, so the target can be changed and nothing is
-    /// overwritten unasked.
+    /// File > Extract: the whole archive under the cursor beside it, in a
+    /// directory named after it (`foo.tar.gz` → `foo/`) — through the Copy
+    /// dialog, so the target can be changed and nothing is overwritten
+    /// unasked.
     fn request_extract(&mut self) {
         if self.job.is_some() {
             self.set_error("Another copy/move is still running (Ctrl+B shows it)".to_string());
@@ -2843,11 +2911,147 @@ impl App {
         // The archive's own path stands for all of it (see
         // `Archive::inner_of`).
         let items = vec![(name, path)];
-        let dest_dir = self.inactive_pane_ref().real_dir().to_path_buf();
+        let dest_dir = self.active_pane_ref().real_dir().to_path_buf();
         let mut transfer = Transfer::new(DialogKind::Extract, items, dest_dir);
         transfer.from = Some(archive);
         self.dialog = Dialog::Transfer(transfer);
         self.dialog_cancel_focused = false;
+    }
+
+    /// File > Pack...: the marked entries, or the one under the cursor,
+    /// into a new archive beside them, in the same directory — named after
+    /// that one entry, or the directory of several.
+    fn request_pack(&mut self) {
+        if self.job.is_some() {
+            self.set_error("Another operation is still running (Ctrl+B shows it)".to_string());
+            return;
+        }
+        let pane = self.active_pane_ref();
+        let mut items = pane.marked_items();
+        if items.is_empty()
+            && let (Some(entry), Some(src)) = (pane.selected_entry(), pane.selected_path())
+        {
+            items.push((entry.name.clone(), src));
+        }
+        let base = match items.as_slice() {
+            [] => return,
+            [(name, _)] => name.clone(),
+            _ => pane.real_dir().file_name().map_or_else(
+                || "archive".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+        };
+        let dest_dir = pane.real_dir().to_path_buf();
+        self.dialog = Dialog::Pack(PackDialog::new(items, dest_dir, &base, self.pack_format));
+        self.dialog_cancel_focused = false;
+    }
+
+    /// Up/Down/Left/Right in the Pack dialog, which has a row more than
+    /// the others: the name, the format (Left/Right pick it) and the
+    /// buttons. Returns whether the key was taken; the rest go as in any
+    /// dialog with a field.
+    pub fn pack_dialog_key(&mut self, code: KeyCode) -> bool {
+        let Dialog::Pack(pack) = &mut self.dialog else {
+            return false;
+        };
+        // Asking about the name taken, there's no format row.
+        let rows = !pack.overwrite;
+        match code {
+            KeyCode::Up if pack.editing => {}
+            KeyCode::Up if pack.on_format || !rows => {
+                pack.on_format = false;
+                pack.editing = true;
+            }
+            KeyCode::Up => pack.on_format = true,
+            KeyCode::Down if pack.editing && rows => {
+                pack.editing = false;
+                pack.on_format = true;
+            }
+            KeyCode::Down => {
+                pack.editing = false;
+                pack.on_format = false;
+            }
+            KeyCode::Left | KeyCode::Right if pack.on_format && !pack.editing => {
+                pack.step_format(code == KeyCode::Right);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Enter on Pack, or on its Overwrite. A name that won't do keeps the
+    /// dialog open under the error box, to be corrected.
+    fn confirm_pack(&mut self) {
+        let Dialog::Pack(pack) = &mut self.dialog else {
+            return;
+        };
+        let target = match pack.target() {
+            Ok(target) => target,
+            Err(message) => {
+                pack.editing = true;
+                self.set_error(message);
+                return;
+            }
+        };
+        if !pack.overwrite {
+            // Packing a file onto itself would only lose it. Of several
+            // marked, an old archive of this format and name (an earlier
+            // Pack's, all marked in place) is left out below and replaced,
+            // after the question.
+            let several = pack.items.len() > 1;
+            let format = pack.format;
+            if let Some((name, _)) = pack.items.iter().find(|(name, src)| {
+                fs_ops::is_same_path(src, &target)
+                    && !(several && crate::archive::format_of(name) == Some(format))
+            }) {
+                pack.editing = true;
+                let message =
+                    format!("{name} is what's being packed: give the archive another name");
+                self.set_error(message);
+                return;
+            }
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() => {
+                    pack.editing = true;
+                    let message = format!(
+                        "{} is a directory: give the archive another name",
+                        target.display()
+                    );
+                    self.set_error(message);
+                    return;
+                }
+                Ok(_) => {
+                    // Replacing a file is destructive: like Copy's, this
+                    // defaults to "no".
+                    pack.overwrite = true;
+                    pack.editing = false;
+                    pack.on_format = false;
+                    self.dialog_cancel_focused = true;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        let format = pack.format;
+        let mut items = std::mem::take(&mut pack.items);
+        // The archive never goes into itself: the old one it replaces
+        // isn't packed (nor is the new one, `pack::pack` sees to that).
+        if items.len() > 1 {
+            items.retain(|(_, src)| !fs_ops::is_same_path(src, &target));
+        }
+        self.dialog = Dialog::None;
+        if self.job.is_some() {
+            self.set_error("Another operation is still running (Ctrl+B shows it)".to_string());
+            return;
+        }
+        self.pack_format = format;
+        state::save_pack_format(format.label());
+        let side = self.active;
+        let src_dir = self.active_pane_ref().real_dir().to_path_buf();
+        self.active_pane().clear_marks();
+        self.job = Some(Job::pack(items, src_dir, target, format, side));
+        self.job_visible = true;
+        self.job_cancel_focused = false;
     }
 
     /// F3: toggles the internal quick preview if that setting is on
@@ -3517,6 +3721,7 @@ impl App {
                 self.run_delete(kind, items)?;
             }
             Dialog::Transfer(_) => self.confirm_transfer(),
+            Dialog::Pack(_) => self.confirm_pack(),
             Dialog::Rename { field, src, .. } => {
                 // Whatever the outcome, this question is answered.
                 let follow = std::mem::take(&mut self.renaming_edited_file);
@@ -3711,6 +3916,24 @@ impl App {
             );
             return;
         }
+        // Extract goes into a directory: a file (or a link) of its name in
+        // the way is never extracted into, nor replaced.
+        if kind == DialogKind::Extract
+            && let [(name, _)] = items.as_slice()
+            && let Ok(meta) = std::fs::symlink_metadata(dest_dir.join(name))
+            && !meta.is_dir()
+        {
+            transfer.editing = true;
+            let what = if meta.file_type().is_symlink() {
+                "a symlink"
+            } else {
+                "a file"
+            };
+            let message =
+                format!("\"{name}\" is {what}, not a directory: give another path to extract to");
+            self.set_error(message);
+            return;
+        }
         let conflicts = existing_destinations(&items, &dest_dir);
         if conflicts.is_empty() {
             self.start_job(kind, items, dest_dir, from);
@@ -3744,7 +3967,14 @@ impl App {
         let src_dir = self.active_pane_ref().shown_path();
         // A job already holds its own list, so the marks can go now.
         self.active_pane().clear_marks();
-        self.job = Some(Job::start(kind, items, src_dir, dest_dir, from));
+        // Extract's directory gets the cursor once it's there.
+        let reveal = match items.as_slice() {
+            [(name, _)] if kind == DialogKind::Extract => Some((dest_dir.join(name), self.active)),
+            _ => None,
+        };
+        let mut job = Job::start(kind, items, src_dir, dest_dir, from);
+        job.reveal = reveal;
+        self.job = Some(job);
         self.job_visible = true;
         self.job_cancel_focused = false;
     }
@@ -3765,7 +3995,9 @@ impl App {
             DialogKind::Trash | DialogKind::TrashByCopy => true,
             DialogKind::Delete => false,
             // Never reach the delete loop below: their sources must survive.
-            DialogKind::Copy | DialogKind::Move | DialogKind::Extract => return Ok(()),
+            DialogKind::Copy | DialogKind::Move | DialogKind::Extract | DialogKind::Pack => {
+                return Ok(());
+            }
         };
         let mut done = 0usize;
         let mut errors: Vec<String> = Vec::new();
@@ -3829,6 +4061,7 @@ impl App {
     fn dialog_field(&mut self) -> Option<(&mut TextField, &mut bool)> {
         match &mut self.dialog {
             Dialog::Transfer(transfer) => Some((&mut transfer.field, &mut transfer.editing)),
+            Dialog::Pack(pack) => Some((&mut pack.field, &mut pack.editing)),
             Dialog::TextInput { field, editing, .. } | Dialog::Rename { field, editing, .. } => {
                 Some((field, editing))
             }
@@ -3839,7 +4072,10 @@ impl App {
     pub fn dialog_has_field(&self) -> bool {
         matches!(
             self.dialog,
-            Dialog::Transfer(_) | Dialog::TextInput { .. } | Dialog::Rename { .. }
+            Dialog::Transfer(_)
+                | Dialog::Pack(_)
+                | Dialog::TextInput { .. }
+                | Dialog::Rename { .. }
         )
     }
 
@@ -3853,9 +4089,15 @@ impl App {
     /// explicit Overwrite on the buttons.
     pub fn activate_dialog_button(&mut self) -> Result<()> {
         if self.dialog_field_focused() {
-            if matches!(&self.dialog, Dialog::Transfer(t) if t.overwrite.is_some()) {
+            if matches!(&self.dialog, Dialog::Transfer(t) if t.overwrite.is_some())
+                || matches!(&self.dialog, Dialog::Pack(p) if p.overwrite)
+            {
                 return Ok(());
             }
+            return self.confirm_dialog();
+        }
+        // The format row: Enter packs, whichever button was last chosen.
+        if matches!(&self.dialog, Dialog::Pack(p) if p.on_format) {
             return self.confirm_dialog();
         }
         if self.dialog_cancel_focused {
@@ -3876,6 +4118,9 @@ impl App {
     pub fn focus_dialog_buttons(&mut self) {
         if let Some((_, editing)) = self.dialog_field() {
             *editing = false;
+        }
+        if let Dialog::Pack(pack) = &mut self.dialog {
+            pack.on_format = false;
         }
     }
 
@@ -3944,6 +4189,11 @@ impl App {
         self.focus_dialog_field();
         if let Dialog::Transfer(transfer) = &mut self.dialog
             && transfer.overwrite.take().is_some()
+        {
+            self.dialog_cancel_focused = false;
+        }
+        if let Dialog::Pack(pack) = &mut self.dialog
+            && std::mem::take(&mut pack.overwrite)
         {
             self.dialog_cancel_focused = false;
         }
@@ -5654,6 +5904,261 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Left: `photos/` (two files, one in `photos/sub`) and `notes.txt`;
+    /// right: `out/`, empty.
+    fn app_for_pack(name: &str) -> (App, PathBuf) {
+        let dir = fs_ops::test_dir(name);
+        std::fs::create_dir_all(dir.join("left/photos/sub")).unwrap();
+        std::fs::create_dir(dir.join("out")).unwrap();
+        std::fs::write(dir.join("left/photos/a.jpg"), "aaa").unwrap();
+        std::fs::write(dir.join("left/photos/sub/b.jpg"), "bb").unwrap();
+        std::fs::write(dir.join("left/notes.txt"), "notes").unwrap();
+        let app = app_with_panes(&dir.join("left"), &dir.join("out"));
+        (app, dir)
+    }
+
+    fn pack_dialog(app: &App) -> &PackDialog {
+        match &app.dialog {
+            Dialog::Pack(pack) => pack,
+            _ => panic!("no Pack dialog"),
+        }
+    }
+
+    #[test]
+    fn pack_makes_the_archive_in_place_and_puts_the_cursor_on_it() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack");
+        select(&mut app, "photos");
+        assert!(app.action_enabled(Action::Pack));
+        app.run_action(Action::Pack).unwrap();
+        let pack = pack_dialog(&app);
+        assert_eq!(pack.field.text(), "photos.zip");
+        assert_eq!(pack.dest_dir, dir.join("left"));
+        // Down onto the formats, Right to tar.gz: the name follows.
+        assert!(app.pack_dialog_key(KeyCode::Down));
+        assert!(app.pack_dialog_key(KeyCode::Down));
+        assert!(app.pack_dialog_key(KeyCode::Up));
+        assert!(app.pack_dialog_key(KeyCode::Right));
+        assert_eq!(pack_dialog(&app).field.text(), "photos.tar.gz");
+        // Enter there packs.
+        app.activate_dialog_button().unwrap();
+        assert!(app.job.is_some());
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(app.status_message.starts_with("Packed 1 item(s) into"));
+        let selected = app.left.selected_entry().unwrap();
+        assert_eq!(selected.name, "photos.tar.gz");
+        let archive = crate::archive::index(&dir.join("left/photos.tar.gz"), None).unwrap();
+        assert_eq!(
+            archive.read_prefix("photos/sub/b.jpg", 10, None).unwrap(),
+            b"bb"
+        );
+        assert_eq!(app.pack_format, Format::TarGz);
+        // Nothing went into the other pane, nor is anything half-done left.
+        assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().count(), 0);
+        assert!(!crate::pack::partial_path(&dir.join("left/photos.tar.gz")).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_other_pane_on_the_same_directory_shows_the_new_archive_too() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_same_dir");
+        app.right = Pane::new(dir.join("left"), false).unwrap();
+        app.right.select_name("notes.txt");
+        select(&mut app, "photos");
+        app.run_action(Action::Pack).unwrap();
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert_eq!(app.left.selected_entry().unwrap().name, "photos.zip");
+        assert!(app.right.entries.iter().any(|e| e.name == "photos.zip"));
+        // Its cursor stays where it was.
+        assert_eq!(app.right.selected_entry().unwrap().name, "notes.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn several_marked_are_named_after_their_directory_and_the_format_is_remembered() {
+        let config = own_settings_dir("pack");
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_marked");
+        for name in ["photos", "notes.txt"] {
+            select(&mut app, name);
+            app.active_pane().toggle_mark_selected();
+        }
+        // The cursor on "..": the marks still count.
+        select(&mut app, "..");
+        assert!(app.action_enabled(Action::Pack));
+        app.run_action(Action::Pack).unwrap();
+        assert_eq!(pack_dialog(&app).field.text(), "left.zip");
+        assert_eq!(pack_dialog(&app).items.len(), 2);
+        app.focus_dialog_field();
+        app.pack_dialog_key(KeyCode::Down);
+        app.pack_dialog_key(KeyCode::Left);
+        assert_eq!(pack_dialog(&app).field.text(), "left.tar");
+        app.pack_dialog_key(KeyCode::Down);
+        app.activate_dialog_button().unwrap();
+        wait_for_job(&mut app);
+        let archive = crate::archive::index(&dir.join("left/left.tar"), None).unwrap();
+        assert!(archive.is_dir("photos") && archive.list("").unwrap().count() == 2);
+        assert!(app.left.marked.is_empty());
+
+        // The next run, tar is what's offered first.
+        let mut again = app_with_panes(&dir.join("left"), &dir.join("out"));
+        again.left.select_name("notes.txt");
+        again.run_action(Action::Pack).unwrap();
+        assert_eq!(pack_dialog(&again).field.text(), "notes.txt.tar");
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Everything marked, the archive of an earlier run among it: that one
+    /// is what's replaced, after asking, and never goes into the new one.
+    #[test]
+    fn packing_all_in_place_leaves_the_old_archive_out_of_the_new() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_all");
+        let target = dir.join("left/left.zip");
+        std::fs::write(&target, "the old archive").unwrap();
+        app.left.reload().unwrap();
+        for name in ["photos", "left.zip", "notes.txt"] {
+            select(&mut app, name);
+            app.active_pane().toggle_mark_selected();
+        }
+        app.run_action(Action::Pack).unwrap();
+        assert_eq!(pack_dialog(&app).field.text(), "left.zip");
+        app.confirm_dialog().unwrap();
+        assert!(pack_dialog(&app).overwrite, "replacing it is asked first");
+        app.toggle_dialog_focus();
+        app.activate_dialog_button().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(app.status_message.starts_with("Packed 2 item(s) into"));
+        let archive = crate::archive::index(&target, None).unwrap();
+        let mut names: Vec<String> = archive
+            .list("")
+            .unwrap()
+            .map(|item| item.name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["notes.txt", "photos"]);
+        assert_eq!(app.left.selected_entry().unwrap().name, "left.zip");
+        let left: Vec<_> = app.left.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(left, ["..", "photos", "left.zip", "notes.txt"]);
+
+        // A marked file that isn't an archive of that format is never
+        // replaced by one that leaves it out.
+        for name in ["photos", "notes.txt"] {
+            select(&mut app, name);
+            app.active_pane().toggle_mark_selected();
+        }
+        app.run_action(Action::Pack).unwrap();
+        if let Dialog::Pack(pack) = &mut app.dialog {
+            pack.field = TextField::new("notes.txt".to_string());
+        }
+        app.confirm_dialog().unwrap();
+        assert!(
+            app.error_dialog
+                .take()
+                .unwrap()
+                .contains("what's being packed")
+        );
+        assert!(!pack_dialog(&app).overwrite && app.job.is_none());
+        assert_eq!(std::fs::read(dir.join("left/notes.txt")).unwrap(), b"notes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_is_greyed_out_on_dot_dot_alone_but_not_by_the_quick_view() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_greyed");
+        select(&mut app, "..");
+        assert!(!app.action_enabled(Action::Pack));
+        app.run_action(Action::Pack).unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+
+        // The quick view covers the other pane, which Pack doesn't need.
+        select(&mut app, "notes.txt");
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view);
+        assert!(app.action_enabled(Action::Pack));
+        app.run_action(Action::Pack).unwrap();
+        assert_eq!(pack_dialog(&app).field.text(), "notes.txt.zip");
+        assert!(app.error_dialog.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn packing_onto_an_existing_file_asks_and_only_overwrite_replaces_it() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_overwrite");
+        let target = dir.join("left/notes.txt.zip");
+        std::fs::write(&target, "old").unwrap();
+        app.left.reload().unwrap();
+        select(&mut app, "notes.txt");
+        app.run_action(Action::Pack).unwrap();
+        app.activate_dialog_button().unwrap();
+        assert!(pack_dialog(&app).overwrite, "asks first");
+        assert!(app.job.is_none());
+        assert!(app.dialog_cancel_focused, "Cancel is the default");
+        // Enter from the name never overwrites.
+        app.focus_dialog_field();
+        app.activate_dialog_button().unwrap();
+        assert!(pack_dialog(&app).overwrite && app.job.is_none());
+        // Editing the name is a new question.
+        type_text(&mut app, "x");
+        assert!(!pack_dialog(&app).overwrite);
+        app.dialog_field_backspace();
+        app.activate_dialog_button().unwrap();
+        assert!(pack_dialog(&app).overwrite);
+        // Cancel leaves the old file.
+        app.activate_dialog_button().unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+
+        app.run_action(Action::Pack).unwrap();
+        app.activate_dialog_button().unwrap();
+        app.toggle_dialog_focus();
+        app.activate_dialog_button().unwrap();
+        wait_for_job(&mut app);
+        let archive = crate::archive::index(&target, None).unwrap();
+        assert_eq!(
+            archive.read_prefix("notes.txt", 10, None).unwrap(),
+            b"notes"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_would_replace_what_is_packed_is_refused() {
+        let (mut app, dir) = app_for_pack("pc_test_app_pack_itself");
+        select(&mut app, "notes.txt");
+        app.run_action(Action::Pack).unwrap();
+        app.dialog_field_end();
+        for _ in 0..".zip".len() {
+            app.dialog_field_backspace();
+        }
+        app.activate_dialog_button().unwrap();
+        assert!(
+            app.error_dialog
+                .take()
+                .unwrap()
+                .contains("what's being packed")
+        );
+        assert!(matches!(app.dialog, Dialog::Pack(_)), "kept, to correct");
+        for bad in ["", "sub/x.zip"] {
+            app.dialog = Dialog::Pack(PackDialog::new(
+                vec![("notes.txt".to_string(), dir.join("left/notes.txt"))],
+                dir.join("left"),
+                "",
+                Format::Zip,
+            ));
+            if let Dialog::Pack(pack) = &mut app.dialog {
+                pack.field = TextField::new(bad.to_string());
+            }
+            app.activate_dialog_button().unwrap();
+            assert!(app.error_dialog.take().is_some(), "{bad:?}");
+            assert!(app.job.is_none());
+        }
+        assert_eq!(std::fs::read(dir.join("left/notes.txt")).unwrap(), b"notes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn nothing_writes_into_or_changes_an_archive() {
         let (mut app, dir) = app_with_zip("pc_test_archive_read_only");
@@ -5671,6 +6176,7 @@ mod tests {
             Action::DeletePermanently,
             Action::RenameSelected,
             Action::Extract,
+            Action::Pack,
         ] {
             assert!(!app.action_enabled(action), "{action:?} greyed out");
             app.run_action(action).unwrap();
@@ -5695,6 +6201,8 @@ mod tests {
             assert!(matches!(app.dialog, Dialog::None));
             assert!(app.error_dialog.take().is_some());
         }
+        // Pack writes beside what it packs, not into the other pane.
+        assert!(app.action_enabled(Action::Pack));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5743,6 +6251,8 @@ mod tests {
             std::fs::read(dir.join("left/pack.zip")).unwrap()
         );
 
+        // Extract unpacks it beside itself, the cursor then on what came
+        // out.
         assert!(app.action_enabled(Action::Extract));
         app.run_action(Action::Extract).unwrap();
         settle(&mut app);
@@ -5751,25 +6261,85 @@ mod tests {
         };
         assert_eq!(
             transfer.field.text(),
-            dir.join("out/pack").display().to_string()
+            dir.join("left/pack").display().to_string()
         );
         app.confirm_dialog().unwrap();
         wait_for_job(&mut app);
         assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
         assert_eq!(
-            std::fs::read(dir.join("out/pack/top.txt")).unwrap(),
+            std::fs::read(dir.join("left/pack/top.txt")).unwrap(),
             b"zipped top"
         );
         assert_eq!(
-            std::fs::read(dir.join("out/pack/sub/inner.txt")).unwrap(),
+            std::fs::read(dir.join("left/pack/sub/inner.txt")).unwrap(),
             b"inner"
         );
+        assert!(!dir.join("out/pack").exists(), "not into the other pane");
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack");
 
-        // Again: the directory is there, so it asks.
+        // Again: the directory is there, so it asks — Cancel first.
+        std::fs::write(dir.join("left/pack/top.txt"), "changed").unwrap();
+        std::fs::write(dir.join("left/pack/mine.txt"), "mine").unwrap();
+        select(&mut app, "pack.zip");
         app.run_action(Action::Extract).unwrap();
         settle(&mut app);
         app.confirm_dialog().unwrap();
         assert_eq!(overwrite_conflicts(&app), Some(vec!["pack".to_string()]));
+        assert!(app.dialog_cancel_focused, "Cancel is the default");
+        app.activate_dialog_button().unwrap();
+        assert!(matches!(app.dialog, Dialog::None) && app.job.is_none());
+        assert_eq!(
+            std::fs::read(dir.join("left/pack/top.txt")).unwrap(),
+            b"changed"
+        );
+        // Extract into it: what the archive has is replaced, the rest stays.
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        app.confirm_dialog().unwrap();
+        app.toggle_dialog_focus();
+        app.activate_dialog_button().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("left/pack/top.txt")).unwrap(),
+            b"zipped top"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("left/pack/mine.txt")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_never_goes_into_a_file_of_its_name() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_extract_file");
+        std::fs::write(dir.join("left/pack"), "a file").unwrap();
+        app.left.reload().unwrap();
+        select(&mut app, "pack.zip");
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        app.confirm_dialog().unwrap();
+        assert!(
+            app.error_dialog
+                .take()
+                .unwrap()
+                .contains("is a file, not a directory")
+        );
+        let Dialog::Transfer(transfer) = &app.dialog else {
+            panic!("kept, to correct");
+        };
+        assert!(transfer.editing && transfer.overwrite.is_none());
+        assert!(app.job.is_none());
+        assert_eq!(std::fs::read(dir.join("left/pack")).unwrap(), b"a file");
+        // Another path does.
+        app.dialog_field_insert('2');
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert!(dir.join("left/pack2/sub/inner.txt").is_file());
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack2");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6126,6 +6696,7 @@ mod tests {
         for action in [
             Action::Copy,
             Action::Move,
+            Action::Pack,
             Action::Delete,
             Action::Rename,
             Action::MkDir,
@@ -6144,6 +6715,7 @@ mod tests {
         app.active = Side::Right;
         assert!(!app.action_enabled(Action::Copy));
         assert!(app.ruled_out(Action::Copy).unwrap().contains("Git Changes"));
+        assert_eq!(app.ruled_out(Action::Pack), None, "it packs in place");
         app.active = Side::Left;
         // F3 shows the diff in the quick view; Esc closes it first.
         app.run_action(Action::View).unwrap();

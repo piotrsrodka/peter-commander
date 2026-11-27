@@ -13,6 +13,7 @@ mod job;
 mod linux_console;
 mod logging;
 mod menu;
+mod pack;
 mod pane;
 mod preview;
 mod state;
@@ -1150,6 +1151,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         return Ok(());
     }
 
+    // Pack's format row, between its name and its buttons.
+    if app.pack_dialog_key(code) {
+        return Ok(());
+    }
     if app.dialog_has_field() {
         match code {
             KeyCode::Esc => app.cancel_dialog(),
@@ -1538,6 +1543,43 @@ mod tests {
             Dialog::TextInput { field, .. } => field.text().to_string(),
             _ => panic!("no MkDir dialog"),
         }
+    }
+
+    #[test]
+    fn file_pack_opens_pack_and_its_keys_pick_the_format() {
+        let (mut app, dir) = app_on_a_file("pack_keys", "text", false);
+        // Pack is in the File menu only: Alt+F5 is F5, Copy, like the
+        // other Alt+F-keys without a meaning of their own.
+        assert_eq!(Action::Pack.shortcut(), None);
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::ALT).unwrap();
+        assert!(matches!(&app.dialog, Dialog::Transfer(t) if t.kind == app::DialogKind::Copy));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.dialog, Dialog::None));
+        app.open_menu_at(0);
+        let items = app.menu_bar()[0].items;
+        app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
+        press(&mut app, KeyCode::Enter);
+        let name = |app: &App| match &app.dialog {
+            Dialog::Pack(pack) => pack.field.text().to_string(),
+            _ => panic!("no Pack dialog"),
+        };
+        assert_eq!(name(&app), "a.txt.zip");
+        // Typing goes to the name; Down to the formats, where Right picks
+        // the next one; Up goes back to the name, where Left moves the
+        // cursor.
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(name(&app), "a.txt.zipx");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(name(&app), "a.txt.tar.gz");
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('Z'));
+        assert_eq!(name(&app), "a.txt.tar.gZz");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.dialog, Dialog::None));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

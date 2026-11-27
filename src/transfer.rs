@@ -114,7 +114,8 @@ pub struct Transfer {
     pub kind: DialogKind,
     /// `(display name, full source path)`, as the pane listed them.
     pub items: Vec<(String, PathBuf)>,
-    /// The other pane's directory, which the dialog starts out pointing at.
+    /// The directory the dialog starts out pointing at: the other pane's
+    /// (Extract: the active pane's own, beside the archive).
     pub dest_dir: PathBuf,
     /// The field's starting text, to recognise a target left as it was.
     initial: String,

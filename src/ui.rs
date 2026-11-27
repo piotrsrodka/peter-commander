@@ -18,6 +18,7 @@ use crate::image_preview::{ImagePreview, ImageState};
 use crate::job::Job;
 use crate::logging;
 use crate::menu::{Action, FN_KEYS};
+use crate::pack::PackDialog;
 use crate::pane::{Pane, SortKey};
 use crate::preview::{self, PreviewContent};
 use crate::transfer::{TextField, Transfer};
@@ -232,6 +233,9 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
                 transfer,
                 app.dialog_cancel_focused,
             );
+        }
+        Dialog::Pack(pack) => {
+            draw_pack_dialog(frame, app.classic_style, pack, app.dialog_cancel_focused);
         }
         Dialog::TextInput {
             kind,
@@ -494,11 +498,34 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "greyed out inside one, and Copy/Move into one are too.",
             "F5 on an archive file outside it copies the file itself.",
             "",
-            "File > Extract unpacks the archive under the cursor into the",
-            "other pane, in a directory named after it (foo.tar.gz: foo).",
+            "File > Extract unpacks the archive under the cursor beside it,",
+            "into a directory named after it (foo.tar.gz: foo). If that is",
+            "there already, it asks first: Extract into it, or Cancel.",
             "",
             "Links, devices and names that would land outside the target",
             "(absolute or with ..) are left out, never extracted.",
+        ],
+    ),
+    (
+        "Packing",
+        &[
+            "File > Pack... packs the marked entries (or the one under the",
+            "cursor) into a new archive beside them, in this directory.",
+            "",
+            "It's named after the entry (or this directory, for several);",
+            "typing edits the name. The format row is between the name",
+            "and the buttons (Up/Down): Left/Right there pick zip, tar.gz",
+            "or tar, and the name's extension follows. The format picked",
+            "is offered first next time.",
+            "",
+            "Directories go in with all under them, the paths starting",
+            "here (photos/sub/a.jpg); dates and permissions are kept.",
+            "A tar keeps symlinks as links, a zip leaves them out; devices",
+            "and FIFOs never go in (what's left out is in the log, Ctrl+L).",
+            "",
+            "A name already taken asks first: Overwrite or Cancel.",
+            "Cancelled or failed, nothing is written and an old file of",
+            "that name stays. Done, the cursor is on the new archive.",
         ],
     ),
     (
@@ -1067,6 +1094,29 @@ fn draw_transfer_dialog(
     let pal = dialog_palette(classic_style);
     let field = text_field_line(&transfer.field, transfer.editing, frame.area().width, &pal);
     let (primary_focused, cancel_focused) = focused_buttons(transfer.editing, cancel_focused);
+    if let Some(overwrite) = &transfer.overwrite
+        && transfer.kind == DialogKind::Extract
+    {
+        // Extract's directory is there already: into it, or not at all.
+        let text =
+            |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
+        let name = overwrite.conflicts.first().map_or("", String::as_str);
+        let sections = vec![
+            vec![text(format!(
+                "\"{name}\" already exists: extract into it, or edit the path"
+            ))],
+            vec![field],
+            vec![text(
+                "Files in it with the same names are replaced.".to_string(),
+            )],
+            vec![button_row(
+                &[("Extract", primary_focused), ("Cancel", cancel_focused)],
+                &pal,
+            )],
+        ];
+        draw_dialog_frame(frame, classic_style, "Extract", sections, true);
+        return;
+    }
     if let Some(overwrite) = &transfer.overwrite {
         let comparison = match overwrite.conflicts.as_slice() {
             [name] => overwrite
@@ -1114,6 +1164,91 @@ fn draw_transfer_dialog(
         )],
     ];
     draw_dialog_frame(frame, classic_style, verb, sections, true);
+}
+
+/// `path` cut to its last `width` cells or so, with `…` where its start
+/// was: the end of a path says most about where it is.
+fn fit_path_start(path: &str, width: usize) -> String {
+    let count = path.chars().count();
+    if count <= width {
+        return path.to_string();
+    }
+    let tail: String = path.chars().skip(count - width.saturating_sub(1)).collect();
+    format!("\u{2026}{tail}")
+}
+
+/// Pack: the archive's name (editable) and where it goes, the format —
+/// `(•) zip   ( ) tar.gz   ( ) tar`, Left/Right picking one while the row
+/// has the focus — and the buttons. Once the name is taken: whether to
+/// replace that file.
+fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, cancel: bool) {
+    let pal = dialog_palette(classic_style);
+    let text =
+        |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
+    let field = text_field_line(&pack.field, pack.editing, frame.area().width, &pal);
+    let on_buttons = !pack.editing && !pack.on_format;
+    let (primary, cancel) = (on_buttons && !cancel, on_buttons && cancel);
+    let width = dialog_field_width(frame.area().width);
+    let dest = pack.dest_dir.display().to_string();
+    if pack.overwrite {
+        let name = pack.field.text();
+        let existing = entry_summary(&pack.dest_dir.join(name)).map_or_else(String::new, |e| {
+            format!(
+                "Existing: {}  {}",
+                e.size.trim(),
+                format_modified(e.modified)
+            )
+        });
+        let sections = vec![
+            vec![text(format!(
+                "\"{name}\" already exists: overwrite, or edit the name"
+            ))],
+            vec![
+                field,
+                text(format!(
+                    "in {}",
+                    fit_path_start(&dest, width.saturating_sub(3))
+                )),
+            ],
+            vec![text(existing)],
+            vec![button_row(
+                &[("Overwrite", primary), ("Cancel", cancel)],
+                &pal,
+            )],
+        ];
+        draw_dialog_frame(frame, classic_style, "Overwrite", sections, true);
+        return;
+    }
+    let mut formats = vec![Span::styled("Format:  ", Style::default().fg(pal.fg))];
+    for (idx, format) in crate::archive::Format::PACKABLE.into_iter().enumerate() {
+        if idx > 0 {
+            formats.push(Span::raw("   "));
+        }
+        let chosen = format == pack.format;
+        let mark = if chosen { '\u{2022}' } else { ' ' };
+        let style = if chosen && pack.on_format && !pack.editing {
+            Style::default()
+                .bg(pal.button_default_bg)
+                .fg(pal.button_default_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(pal.fg)
+        };
+        formats.push(Span::styled(format!("({mark}) {}", format.label()), style));
+    }
+    let sections = vec![
+        vec![
+            text(format!("Pack {} as", item_summary(&pack.items))),
+            field,
+            text(format!(
+                "in {}",
+                fit_path_start(&dest, width.saturating_sub(3))
+            )),
+        ],
+        vec![DialogLine::Text(Line::from(formats))],
+        vec![button_row(&[("Pack", primary), ("Cancel", cancel)], &pal)],
+    ];
+    draw_dialog_frame(frame, classic_style, "Pack", sections, true);
 }
 
 /// Size and modified time of one side of an overwrite, as the listing shows
@@ -1378,6 +1513,8 @@ fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
             "Copying item {} of {total_items} into the trash at",
             progress.item.max(1)
         )
+    } else if job.kind == DialogKind::Pack {
+        format!("Packing {} into", item_summary(&job.items))
     } else {
         format!(
             "{} item {} of {total_items} to",
@@ -1401,7 +1538,20 @@ fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
         vec![text(status)],
         vec![DialogLine::Field {
             content: vec![Span::styled(
-                job.dest_dir.display().to_string(),
+                // Pack's archive with its name in sight, however long the
+                // path before it.
+                job.reveal
+                    .as_ref()
+                    .filter(|_| job.kind == DialogKind::Pack)
+                    .map_or_else(
+                        || job.dest_dir.display().to_string(),
+                        |(target, _)| {
+                            fit_path_start(
+                                &target.display().to_string(),
+                                dialog_field_width(frame.area().width),
+                            )
+                        },
+                    ),
                 Style::default().bg(pal.field_bg).fg(pal.field_fg),
             )],
             fill_bg: pal.field_bg,

@@ -1,5 +1,5 @@
 //! A Copy/Move — or a Trash that has to copy (`DialogKind::TrashByCopy`),
-//! or files copied out of an archive — running on a worker thread, so the UI keeps redrawing (and can show a
+//! files copied out of an archive, or a Pack into a new one — running on a worker thread, so the UI keeps redrawing (and can show a
 //! progress bar, be sent to the background, or cancel it) while big files
 //! are copied.
 
@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::app::DialogKind;
-use crate::archive::Archive;
+use crate::app::{DialogKind, Side};
+use crate::archive::{Archive, Format};
 use crate::fs_ops::{self, Cancelled, Monitor, TreeSize};
 
 /// What the worker has got through so far, shared with the UI thread.
@@ -32,10 +32,13 @@ pub struct Progress {
     pub current: String,
 }
 
+#[derive(Default)]
 pub struct Outcome {
     pub done: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// What went fine but is worth a line in the log: what Pack left out.
+    pub notes: Vec<String>,
 }
 
 pub struct Job {
@@ -45,6 +48,9 @@ pub struct Job {
     pub items: Vec<(String, PathBuf)>,
     pub src_dir: PathBuf,
     pub dest_dir: PathBuf,
+    /// What the cursor goes onto once it's done, in the pane it was started
+    /// from: Pack's new archive, Extract's directory.
+    pub reveal: Option<(PathBuf, Side)>,
     pub started: Instant,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
@@ -83,6 +89,41 @@ impl Job {
             items,
             src_dir,
             dest_dir,
+            reveal: None,
+            started: Instant::now(),
+            progress,
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    /// Starts packing `items` (from `src_dir`) into a new archive at
+    /// `target`, from the pane on `side` (see `pack::pack`).
+    pub fn pack(
+        items: Vec<(String, PathBuf)>,
+        src_dir: PathBuf,
+        target: PathBuf,
+        format: Format,
+        side: Side,
+    ) -> Job {
+        let progress = Arc::new(Mutex::new(Progress {
+            scanning: true,
+            ..Progress::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let progress = Arc::clone(&progress);
+            let cancel = Arc::clone(&cancel);
+            let items = items.clone();
+            let target = target.clone();
+            thread::spawn(move || run_pack(&items, &target, format, &progress, &cancel))
+        };
+        Job {
+            kind: DialogKind::Pack,
+            items,
+            src_dir,
+            dest_dir: target.parent().map(Path::to_path_buf).unwrap_or_default(),
+            reveal: Some((target, side)),
             started: Instant::now(),
             progress,
             cancel,
@@ -112,9 +153,8 @@ impl Job {
         match self.handle.take().map(JoinHandle::join) {
             Some(Ok(outcome)) => outcome,
             _ => Outcome {
-                done: 0,
                 errors: vec!["background operation crashed".to_string()],
-                cancelled: false,
+                ..Outcome::default()
             },
         }
     }
@@ -127,11 +167,7 @@ fn run(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Outcome {
-    let mut outcome = Outcome {
-        done: 0,
-        errors: Vec::new(),
-        cancelled: false,
-    };
+    let mut outcome = Outcome::default();
 
     let mut sizes = Vec::with_capacity(items.len());
     for (_, src) in items {
@@ -228,11 +264,7 @@ fn run_extract(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Outcome {
-    let mut outcome = Outcome {
-        done: 0,
-        errors: Vec::new(),
-        cancelled: false,
-    };
+    let mut outcome = Outcome::default();
     let mut targets = Vec::with_capacity(items.len());
     let mut names = Vec::with_capacity(items.len());
     let mut sizes = Vec::with_capacity(items.len());
@@ -276,6 +308,59 @@ fn run_extract(
                     Err(err) => outcome.errors.push(format!("{name}: {err}")),
                 }
             }
+        }
+        Err(err) if err.is::<Cancelled>() => outcome.cancelled = true,
+        Err(err) => outcome.errors.push(format!("{err:#}")),
+    }
+    outcome
+}
+
+/// Packs `items` into `target`: one go as far as the outcome goes, as the
+/// archive is made whole or not at all.
+fn run_pack(
+    items: &[(String, PathBuf)],
+    target: &Path,
+    format: Format,
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let mut sizes = Vec::with_capacity(items.len());
+    for (_, src) in items {
+        match fs_ops::tree_size(src, cancel) {
+            Ok(size) => sizes.push(size),
+            Err(_) => {
+                outcome.cancelled = true;
+                return outcome;
+            }
+        }
+    }
+    set_totals(progress, &sizes);
+    if let Ok(mut p) = progress.lock() {
+        p.item = 1;
+    }
+    let on_progress = |path: &Path, bytes: u64| {
+        if let Ok(mut p) = progress.lock() {
+            p.bytes_done += bytes;
+            if let Some(name) = path.file_name() {
+                p.current = name.to_string_lossy().into_owned();
+            }
+        }
+    };
+    let on_file_done = || {
+        if let Ok(mut p) = progress.lock() {
+            p.files_done += 1;
+        }
+    };
+    let monitor = Monitor {
+        cancel: Some(cancel),
+        on_progress: Some(&on_progress),
+        on_file_done: Some(&on_file_done),
+    };
+    match crate::pack::pack(items, target, format, monitor) {
+        Ok(packed) => {
+            outcome.done = items.len();
+            outcome.notes = packed.left_out;
         }
         Err(err) if err.is::<Cancelled>() => outcome.cancelled = true,
         Err(err) => outcome.errors.push(format!("{err:#}")),
