@@ -4,6 +4,9 @@ pub enum Action {
     Rename,
     Copy,
     Move,
+    /// File > Extract: the archive under the cursor, unpacked into the
+    /// other pane.
+    Extract,
     MkDir,
     NewFile,
     Delete,
@@ -50,6 +53,7 @@ impl Action {
             Action::Rename => "Rename",
             Action::Copy => "Copy",
             Action::Move => "Move",
+            Action::Extract => "Extract",
             Action::MkDir => "MkDir",
             Action::NewFile => "New File",
             Action::Delete => "Delete",
@@ -143,6 +147,7 @@ const FILE: MenuCategory = MenuCategory {
         Action::Separator,
         Action::Copy,
         Action::Move,
+        Action::Extract,
         Action::MkDir,
         Action::Separator,
         Action::Delete,

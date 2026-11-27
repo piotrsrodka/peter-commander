@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Result;
+
+use crate::archive::{self, Archive};
 
 /// Whether `path` counts as "executable" — the same thing Enter checks to
 /// decide whether to run it. On Unix this is the permission bit; Windows
@@ -52,6 +55,19 @@ pub struct Entry {
     /// Whether this is a file with an executable permission bit set — the
     /// same thing Enter checks to decide whether to run it.
     pub is_executable: bool,
+}
+
+impl Entry {
+    /// The ".." pseudo-entry at the top of a listing.
+    fn parent() -> Entry {
+        Entry {
+            name: "..".to_string(),
+            is_dir: true,
+            size: 0,
+            modified: None,
+            is_executable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,9 +171,51 @@ fn compare_entries(a: &Entry, b: &Entry, key: SortKey, descending: bool) -> std:
     primary.then_with(by_name)
 }
 
+/// Where a pane is: a directory on disk, or a directory inside an archive,
+/// which the pane shows like any other but read-only.
+#[derive(Debug, Clone)]
+pub enum Location {
+    Dir(PathBuf),
+    Archive {
+        archive: Arc<Archive>,
+        /// The directory inside it, `/`-separated; `""` for its top.
+        inner: String,
+    },
+}
+
+impl Location {
+    /// The directory on disk the pane is in: the one it shows, or the one
+    /// holding the archive. Where commands run, and what the next start
+    /// comes back to.
+    pub fn real_dir(&self) -> &Path {
+        match self {
+            Location::Dir(path) => path,
+            Location::Archive { archive, .. } => archive.path.parent().unwrap_or(&archive.path),
+        }
+    }
+
+    /// The path the pane shows: inside an archive, the archive's own path
+    /// with the directory in it after (`/home/x/foo.zip/sub`). Never a real
+    /// path there, since the archive is a file.
+    pub fn shown(&self) -> PathBuf {
+        match self {
+            Location::Dir(path) => path.clone(),
+            Location::Archive { archive, inner } => archive::join_path(&archive.path, inner),
+        }
+    }
+
+    /// What tells a change: the directory itself, or the archive file.
+    fn stamp_path(&self) -> &Path {
+        match self {
+            Location::Dir(path) => path,
+            Location::Archive { archive, .. } => &archive.path,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Pane {
-    pub cwd: PathBuf,
+    pub location: Location,
     pub entries: Vec<Entry>,
     pub selected: usize,
     /// Whether dotfiles (names starting with `.`) are filtered out of the
@@ -177,8 +235,13 @@ pub struct Pane {
     /// See `Pane::unlisted`.
     unlisted: bool,
     /// What git says about this directory, if it's in a work tree; looked
-    /// at again after each reload (see `App::poll_git`).
+    /// at again after each reload (see `App::poll_git`). Never asked
+    /// inside an archive.
     pub git: crate::git::GitState,
+    /// The archive the pane is in changed on disk and isn't in the cache
+    /// as it is now: it's listed from the old index until the app has a
+    /// new one made in the background (`take_reindex_wanted`).
+    reindex_wanted: bool,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -187,6 +250,9 @@ pub struct Pane {
 struct DirStamp {
     modified: Option<std::time::SystemTime>,
     id: (u64, u64),
+    /// For an archive file: its length, as a rewrite within one tick of
+    /// the clock keeps the modification time.
+    len: Option<u64>,
 }
 
 impl DirStamp {
@@ -202,6 +268,7 @@ impl DirStamp {
         Ok(DirStamp {
             modified: meta.modified().ok(),
             id,
+            len: (!meta.is_dir()).then_some(meta.len()),
         })
     }
 }
@@ -209,7 +276,7 @@ impl DirStamp {
 impl Pane {
     pub fn new(cwd: PathBuf, hide_hidden: bool) -> Result<Self> {
         let mut pane = Pane {
-            cwd,
+            location: Location::Dir(cwd),
             entries: Vec::new(),
             selected: 0,
             hide_hidden,
@@ -219,6 +286,7 @@ impl Pane {
             listed_as: None,
             unlisted: false,
             git: Default::default(),
+            reindex_wanted: false,
         };
         pane.reload()?;
         Ok(pane)
@@ -228,7 +296,7 @@ impl Pane {
     /// the editor): it only says where `cwd` is.
     pub fn unlisted(cwd: PathBuf) -> Self {
         Pane {
-            cwd,
+            location: Location::Dir(cwd),
             entries: Vec::new(),
             selected: 0,
             hide_hidden: false,
@@ -238,31 +306,137 @@ impl Pane {
             listed_as: None,
             unlisted: true,
             git: Default::default(),
+            reindex_wanted: false,
         }
     }
 
+    /// The directory on disk the pane is in (see `Location::real_dir`).
+    pub fn real_dir(&self) -> &Path {
+        self.location.real_dir()
+    }
+
+    /// The path shown as the pane's title (see `Location::shown`).
+    pub fn shown_path(&self) -> PathBuf {
+        self.location.shown()
+    }
+
+    /// The archive the pane is in, and the directory inside it.
+    pub fn archive(&self) -> Option<(&Arc<Archive>, &str)> {
+        match &self.location {
+            Location::Archive { archive, inner } => Some((archive, inner)),
+            Location::Dir(_) => None,
+        }
+    }
+
+    pub fn in_archive(&self) -> bool {
+        self.archive().is_some()
+    }
+
+    /// `GitState::poll` for the directory the pane is in. Inside an archive
+    /// there's nothing for git to look at: its markers and row go, and come
+    /// back on the way out.
+    pub fn poll_git(&mut self, enabled: bool) {
+        let enabled = enabled && !self.in_archive();
+        self.git.poll(self.location.real_dir(), enabled);
+    }
+
+    /// Lists the pane's place again. An archive that can't be read any more
+    /// sends the pane back to the directory it's in, the cursor on it — and
+    /// the error says why.
     pub fn reload(&mut self) -> Result<()> {
+        match self.list() {
+            Err(err) if self.in_archive() => self.leave_archive(err),
+            listed => listed,
+        }
+    }
+
+    /// Out of an archive that can't be read any more, onto it in the
+    /// directory it's in, with `err` saying why.
+    pub fn leave_archive(&mut self, err: anyhow::Error) -> Result<()> {
+        let name = self
+            .shown_path()
+            .strip_prefix(self.real_dir())
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|first| first.as_os_str().to_string_lossy().into_owned());
+        self.location = Location::Dir(self.real_dir().to_path_buf());
+        self.reindex_wanted = false;
+        self.list()?;
+        if let Some(name) = name {
+            self.select_name(&name);
+        }
+        Err(err.context("Cannot read the archive any more"))
+    }
+
+    /// The archive to index again in the background, once (see
+    /// `reindex_wanted`).
+    pub fn take_reindex_wanted(&mut self) -> Option<PathBuf> {
+        if !std::mem::take(&mut self.reindex_wanted) {
+            return None;
+        }
+        self.archive().map(|(archive, _)| archive.path.clone())
+    }
+
+    /// A new index of the archive the pane is in has come: listed from
+    /// it, the cursor on the same name. Nothing if the pane is elsewhere
+    /// by now.
+    pub fn replace_archive(&mut self, fresh: Arc<Archive>) -> Result<()> {
+        match &mut self.location {
+            Location::Archive { archive, .. } if archive.path == fresh.path => *archive = fresh,
+            _ => return Ok(()),
+        }
+        self.reload_keeping_selection()
+    }
+
+    /// `reload` without a way out of an archive: an error leaves the
+    /// entries as they were.
+    fn list(&mut self) -> Result<()> {
         if self.unlisted {
             return Ok(());
         }
         // Taken before reading, so a change made while reading still shows
         // as one next time.
-        self.listed_as = DirStamp::of(&self.cwd).ok();
+        self.listed_as = DirStamp::of(self.location.stamp_path()).ok();
         let mut entries = Vec::new();
 
-        if self.cwd.parent().is_some() {
-            entries.push(Entry {
-                name: "..".to_string(),
-                is_dir: true,
-                size: 0,
-                modified: None,
-                is_executable: false,
-            });
-        }
+        let (mut dirs, mut files) = match &self.location {
+            Location::Dir(path) => {
+                if path.parent().is_some() {
+                    entries.push(Entry::parent());
+                }
+                self.read_dir()?
+            }
+            // Always a way out, at the archive's top too: back to the
+            // directory it's in.
+            Location::Archive { .. } => {
+                entries.push(Entry::parent());
+                self.read_archive()?
+            }
+        };
+        let key = self.sort_key;
+        let descending = key.descending_by_default() != self.sort_reversed;
+        dirs.sort_by(|a, b| compare_entries(a, b, key, descending));
+        files.sort_by(|a, b| compare_entries(a, b, key, descending));
 
+        entries.extend(dirs);
+        entries.extend(files);
+
+        self.entries = entries;
+        self.git.mark_dirty();
+        if self.selected >= self.entries.len() {
+            self.selected = self.entries.len().saturating_sub(1);
+        }
+        if !self.marked.is_empty() {
+            let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+            self.marked.retain(|m| names.contains(m.as_str()));
+        }
+        Ok(())
+    }
+
+    fn read_dir(&self) -> Result<(Vec<Entry>, Vec<Entry>)> {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
-        for entry in fs::read_dir(&self.cwd)? {
+        for entry in fs::read_dir(self.real_dir())? {
             // Skip entries we can't stat (e.g. broken symlinks, permission
             // issues on a single item) instead of failing the whole listing.
             let Ok(entry) = entry else { continue };
@@ -295,24 +469,53 @@ impl Pane {
                 files.push(item);
             }
         }
-        let key = self.sort_key;
-        let descending = key.descending_by_default() != self.sort_reversed;
-        dirs.sort_by(|a, b| compare_entries(a, b, key, descending));
-        files.sort_by(|a, b| compare_entries(a, b, key, descending));
+        Ok((dirs, files))
+    }
 
-        entries.extend(dirs);
-        entries.extend(files);
-
-        self.entries = entries;
-        self.git.mark_dirty();
-        if self.selected >= self.entries.len() {
-            self.selected = self.entries.len().saturating_sub(1);
+    /// The archive's directory, with sizes and dates from its entries. An
+    /// archive changed on disk is taken from the cache when it's there as
+    /// it is now — otherwise listed as it was, while the app indexes it
+    /// again in the background (`take_reindex_wanted`). A directory gone
+    /// from it since sends the pane up to the nearest one still there.
+    fn read_archive(&mut self) -> Result<(Vec<Entry>, Vec<Entry>)> {
+        let Location::Archive { archive, inner } = &mut self.location else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if !archive.is_current() {
+            match archive::cached(&archive.path) {
+                Some(fresh) => *archive = fresh,
+                // Gone, or no longer a file: no index of it to wait for.
+                None if !fs::metadata(&archive.path)?.is_file() => {
+                    anyhow::bail!("{}: not a regular file", archive.path.display())
+                }
+                None => self.reindex_wanted = true,
+            }
         }
-        if !self.marked.is_empty() {
-            let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
-            self.marked.retain(|m| names.contains(m.as_str()));
+        while !archive.is_dir(inner) {
+            *inner = archive::parent_of(inner).to_string();
         }
-        Ok(())
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for item in archive.list(inner).into_iter().flatten() {
+            let name = item.name().to_string();
+            if self.hide_hidden && name.starts_with('.') {
+                continue;
+            }
+            let entry = Entry {
+                name,
+                is_dir: item.is_dir,
+                size: item.size,
+                modified: item.modified,
+                // Nothing in an archive is run.
+                is_executable: false,
+            };
+            if entry.is_dir {
+                dirs.push(entry);
+            } else {
+                files.push(entry);
+            }
+        }
+        Ok((dirs, files))
     }
 
     /// Command > Sort by ...: picking the key already in use flips its
@@ -386,7 +589,7 @@ impl Pane {
         if self.unlisted {
             return Ok(false);
         }
-        Ok(Some(DirStamp::of(&self.cwd)?) != self.listed_as)
+        Ok(Some(DirStamp::of(self.location.stamp_path())?) != self.listed_as)
     }
 
     /// The directory shown is gone (deleted or moved away, here or by
@@ -394,7 +597,7 @@ impl Pane {
     /// file managers do, the cursor on the way back down. Returns where it
     /// went, or `None` when nothing above could be listed either.
     pub fn leave_for_nearest_existing(&mut self) -> Option<PathBuf> {
-        let gone = self.cwd.clone();
+        let gone = self.shown_path();
         for dir in gone.ancestors().skip(1) {
             if !dir.is_dir() {
                 continue;
@@ -404,7 +607,9 @@ impl Pane {
                 .ok()
                 .and_then(|rest| rest.components().next())
                 .map(|first| first.as_os_str().to_string_lossy().into_owned());
-            if let Ok(None) = self.set_cwd_selecting(dir.to_path_buf(), child.as_deref()) {
+            if let Ok(None) =
+                self.set_location_selecting(Location::Dir(dir.to_path_buf()), child.as_deref())
+            {
                 return Some(dir.to_path_buf());
             }
         }
@@ -492,11 +697,44 @@ impl Pane {
     /// The marked entries as `(name, full path)` pairs, in listing order.
     /// Empty when nothing is tagged — callers fall back to the entry under
     /// the cursor in that case.
+    ///
+    /// Inside an archive there are none: what's in one isn't on disk, so
+    /// nothing that works on files there can be pointed at it by mistake.
+    /// `archive_items` is what extracting goes by.
     pub fn marked_items(&self) -> Vec<(String, PathBuf)> {
+        let Location::Dir(dir) = &self.location else {
+            return Vec::new();
+        };
         self.entries
             .iter()
             .filter(|e| self.marked.contains(&e.name))
-            .map(|e| (e.name.clone(), self.cwd.join(&e.name)))
+            .map(|e| (e.name.clone(), dir.join(&e.name)))
+            .collect()
+    }
+
+    /// Inside an archive: what F5 extracts — the marked entries, or else
+    /// the one under the cursor — as `(name, shown path)` pairs (see
+    /// `Location::shown`), which `Archive::inner_of` turns back into paths
+    /// in the archive. Empty outside one.
+    pub fn archive_items(&self) -> Vec<(String, PathBuf)> {
+        if !self.in_archive() {
+            return Vec::new();
+        }
+        let dir = self.shown_path();
+        let chosen: Vec<&Entry> = if self.marked.is_empty() {
+            self.selected_entry()
+                .filter(|e| e.name != "..")
+                .into_iter()
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| self.marked.contains(&e.name))
+                .collect()
+        };
+        chosen
+            .into_iter()
+            .map(|e| (e.name.clone(), dir.join(&e.name)))
             .collect()
     }
 
@@ -545,14 +783,40 @@ impl Pane {
         (files, dirs)
     }
 
-    /// The filesystem path of the selected entry, or `None` for the ".." pseudo-entry.
+    /// The filesystem path of the selected entry, or `None` for the ".."
+    /// pseudo-entry — and inside an archive, whose entries aren't on disk
+    /// (see `marked_items`).
     pub fn selected_path(&self) -> Option<PathBuf> {
+        let Location::Dir(dir) = &self.location else {
+            return None;
+        };
         let entry = self.selected_entry()?;
         if entry.name == ".." {
             None
         } else {
-            Some(self.cwd.join(&entry.name))
+            Some(dir.join(&entry.name))
         }
+    }
+
+    /// The archive file under the cursor, outside archives: what Enter opens
+    /// and File > Extract unpacks.
+    pub fn selected_archive_file(&self) -> Option<PathBuf> {
+        let entry = self.selected_entry()?;
+        if entry.is_dir || archive::format_of(&entry.name).is_none() {
+            return None;
+        }
+        self.selected_path()
+    }
+
+    /// Inside an archive: the path in it of what the cursor is on — `None`
+    /// for ".." at its top, which is the directory on disk.
+    pub fn selected_inner(&self) -> Option<(&Arc<Archive>, String)> {
+        let (archive, inner) = self.archive()?;
+        let entry = self.selected_entry()?;
+        if entry.name != ".." {
+            return Some((archive, archive::join_inner(inner, &entry.name)));
+        }
+        (!inner.is_empty()).then(|| (archive, archive::parent_of(inner).to_string()))
     }
 
     /// The filesystem path the quick-view preview should show for the
@@ -560,12 +824,16 @@ impl Pane {
     /// selected entry itself. Unlike `selected_path`, this resolves ".."
     /// instead of returning `None`, since the preview always has something
     /// to point at.
+    ///
+    /// Inside an archive this is the shown path (see `Location::shown`):
+    /// what the preview is of, not a file to open.
     pub fn preview_target(&self) -> Option<PathBuf> {
         let entry = self.selected_entry()?;
+        let dir = self.shown_path();
         if entry.name == ".." {
-            Some(self.cwd.parent().unwrap_or(&self.cwd).to_path_buf())
+            Some(dir.parent().unwrap_or(&dir).to_path_buf())
         } else {
-            Some(self.cwd.join(&entry.name))
+            Some(dir.join(&entry.name))
         }
     }
 
@@ -604,19 +872,23 @@ impl Pane {
     /// current directory unchanged if it couldn't be entered (e.g.
     /// permission denied), instead of propagating a fatal error.
     fn set_cwd(&mut self, new_path: PathBuf) -> Result<Option<String>> {
-        self.set_cwd_selecting(new_path, None)
+        self.set_location_selecting(Location::Dir(new_path), None)
     }
 
     /// Like `set_cwd`, but if `select_name` is given and found among the
     /// reloaded entries, selects it instead of defaulting to the top. Used
     /// when navigating up so the cursor lands back on the folder just left,
     /// instead of resetting to the top of the parent listing.
-    fn set_cwd_selecting(
+    fn set_location_selecting(
         &mut self,
-        new_path: PathBuf,
+        location: Location,
         select_name: Option<&str>,
     ) -> Result<Option<String>> {
-        let previous_cwd = self.cwd.clone();
+        let what = match location {
+            Location::Dir(_) => "directory",
+            Location::Archive { .. } => "archive",
+        };
+        let previous_location = std::mem::replace(&mut self.location, location);
         let previous_selected = self.selected;
         // Marks belong to the listing they were made in — carrying them by
         // name into a different directory would tag an unrelated file that
@@ -624,14 +896,16 @@ impl Pane {
         // and silently drop the rest. So a real directory change starts
         // from a clean slate, same as the fresh `Pane` the app boots with.
         let previous_marked = std::mem::take(&mut self.marked);
-        self.cwd = new_path;
+        let previous_listed_as = self.listed_as;
         self.selected = 0;
 
-        if let Err(err) = self.reload() {
-            self.cwd = previous_cwd;
+        // A failed listing leaves the entries as they were.
+        if let Err(err) = self.list() {
+            self.location = previous_location;
             self.selected = previous_selected;
             self.marked = previous_marked;
-            return Ok(Some(format!("Cannot open directory: {err}")));
+            self.listed_as = previous_listed_as;
+            return Ok(Some(format!("Cannot open {what}: {err:#}")));
         }
 
         if let Some(name) = select_name
@@ -651,38 +925,103 @@ impl Pane {
             return Ok(None);
         }
 
-        if entry.name == ".." {
-            let left_name = self
-                .cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string());
-            let new_path = self
-                .cwd
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.cwd.clone());
-            return self.set_cwd_selecting(new_path, left_name.as_deref());
-        }
+        let name = entry.name.clone();
+        let (location, left_name) = match &self.location {
+            Location::Dir(dir) if name == ".." => (
+                Location::Dir(dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf)),
+                dir.file_name().map(|n| n.to_string_lossy().to_string()),
+            ),
+            Location::Dir(dir) => (Location::Dir(dir.join(&name)), None),
+            // Out of the archive's top: back on the archive file.
+            Location::Archive { archive, inner } if name == ".." && inner.is_empty() => (
+                Location::Dir(self.real_dir().to_path_buf()),
+                archive
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string()),
+            ),
+            Location::Archive { archive, inner } if name == ".." => (
+                Location::Archive {
+                    archive: Arc::clone(archive),
+                    inner: archive::parent_of(inner).to_string(),
+                },
+                inner.rsplit('/').next().map(str::to_string),
+            ),
+            Location::Archive { archive, inner } => (
+                Location::Archive {
+                    archive: Arc::clone(archive),
+                    inner: archive::join_inner(inner, &name),
+                },
+                None,
+            ),
+        };
+        self.set_location_selecting(location, left_name.as_deref())
+    }
 
-        let new_path = self.cwd.join(&entry.name);
-        self.set_cwd(new_path)
+    /// Enter on an archive file, once it's indexed (see
+    /// `App::open_selected`): into it, as into a directory.
+    pub fn enter_archive(&mut self, archive: Arc<Archive>) -> Result<Option<String>> {
+        self.set_location_selecting(
+            Location::Archive {
+                archive,
+                inner: String::new(),
+            },
+            None,
+        )
     }
 
     /// Changes directory to `target` (absolute, or relative to the current
     /// directory), resolving `.`/`..`/symlinks where possible. Used by the
     /// command line's built-in `cd` handling (see `set_cwd` for failure
     /// handling).
+    ///
+    /// Inside an archive a relative `target` starts from the directory in
+    /// it, the archive counting as one level: `cd ..` at its top leaves it,
+    /// `cd sub` goes into one of its directories.
     pub fn change_dir(&mut self, target: &Path) -> Result<Option<String>> {
+        if let Location::Archive { archive, .. } = &self.location
+            && !target.is_absolute()
+        {
+            let wanted = lexical_join(&self.shown_path(), target);
+            if let Some(inner) = archive.inner_of(&wanted) {
+                if !archive.is_dir(&inner) {
+                    return Ok(Some(format!("No such directory in the archive: {inner}")));
+                }
+                let location = Location::Archive {
+                    archive: Arc::clone(archive),
+                    inner,
+                };
+                return self.set_location_selecting(location, None);
+            }
+            return self.change_dir(&wanted);
+        }
         let candidate = if target.is_absolute() {
             target.to_path_buf()
         } else {
-            self.cwd.join(target)
+            self.real_dir().join(target)
         };
         let new_path = fs::canonicalize(&candidate)
             .map(strip_verbatim_prefix)
             .unwrap_or(candidate);
         self.set_cwd(new_path)
     }
+}
+
+/// `base` joined with `rest`, `.` and `..` taken out by name (an archive
+/// can't be asked to resolve them).
+fn lexical_join(base: &Path, rest: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = base.to_path_buf();
+    for part in rest.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// `fs::canonicalize` on Windows always returns a `\\?\`-prefixed "verbatim"
@@ -736,7 +1075,11 @@ mod tests {
         let result = pane.enter_selected().unwrap();
 
         assert!(result.is_some(), "expected a friendly error message");
-        assert_eq!(pane.cwd, base, "cwd must not change on failed entry");
+        assert_eq!(
+            pane.shown_path(),
+            base,
+            "cwd must not change on failed entry"
+        );
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&base).unwrap();
@@ -793,14 +1136,14 @@ mod tests {
         let result = pane.change_dir(Path::new("sub")).unwrap();
         assert!(result.is_none());
         assert_eq!(
-            pane.cwd,
+            pane.shown_path(),
             strip_verbatim_prefix(base.join("sub").canonicalize().unwrap())
         );
 
         let result = pane.change_dir(&base).unwrap();
         assert!(result.is_none());
         assert_eq!(
-            pane.cwd,
+            pane.shown_path(),
             strip_verbatim_prefix(base.canonicalize().unwrap())
         );
 
@@ -814,12 +1157,12 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut pane = Pane::new(base.clone(), false).unwrap();
-        let previous_cwd = pane.cwd.clone();
+        let previous_cwd = pane.shown_path();
 
         let result = pane.change_dir(Path::new("does_not_exist")).unwrap();
 
         assert!(result.is_some());
-        assert_eq!(pane.cwd, previous_cwd);
+        assert_eq!(pane.shown_path(), previous_cwd);
 
         fs::remove_dir_all(&base).unwrap();
     }

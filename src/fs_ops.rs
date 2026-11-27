@@ -41,20 +41,20 @@ impl Monitor<'_> {
         self.cancel.is_some() || self.on_progress.is_some() || self.on_file_done.is_some()
     }
 
-    fn file_done(&self) {
+    pub(crate) fn file_done(&self) {
         if let Some(on_file_done) = self.on_file_done {
             on_file_done();
         }
     }
 
-    fn check_cancelled(&self) -> Result<()> {
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
         if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(Cancelled.into());
         }
         Ok(())
     }
 
-    fn report(&self, path: &Path, bytes: u64) {
+    pub(crate) fn report(&self, path: &Path, bytes: u64) {
         if let Some(on_progress) = self.on_progress {
             on_progress(path, bytes);
         }

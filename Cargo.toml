@@ -19,13 +19,16 @@ anyhow = "1.0.104"
 chrono = "0.4.45"
 crossterm = "0.29.0"
 dirs = "7.0.0"
+flate2 = "1.1.10"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
 shell-words = "1.1.1"
 signal-hook = "0.4.4"
+tar = { version = "0.4.46", default-features = false }
 trash = "5.2.9"
 unicode-width = "0.2.2"
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.190"

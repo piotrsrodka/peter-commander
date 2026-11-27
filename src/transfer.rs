@@ -124,6 +124,9 @@ pub struct Transfer {
     /// focus here.
     pub editing: bool,
     pub overwrite: Option<Overwrite>,
+    /// The archive the items are copied out of, if they are (see
+    /// `Job::start`).
+    pub from: Option<std::sync::Arc<crate::archive::Archive>>,
 }
 
 impl Transfer {
@@ -144,6 +147,7 @@ impl Transfer {
             initial,
             editing: false,
             overwrite: None,
+            from: None,
         }
     }
 

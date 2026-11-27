@@ -1,6 +1,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -8,6 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
+use crate::archive::{Archive, Background};
 use crate::bulk_rename::{self, Plan};
 use crate::clipboard::Clipboard;
 use crate::editor::{self, Command as EditorCommand, Editor};
@@ -20,6 +23,36 @@ use crate::pane::{Pane, SortKey};
 use crate::preview;
 use crate::state;
 use crate::transfer::{self, Overwrite, TextField, Transfer};
+
+/// What indexes an archive off the UI thread: `archive::index`, or in
+/// tests something that holds it back until told.
+pub type Indexer = Arc<dyn Fn(&Path, &AtomicBool) -> Result<Arc<Archive>> + Send + Sync>;
+
+/// What an archive is being indexed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadFor {
+    /// Enter: going into it.
+    Enter,
+    /// File > Extract: the Copy dialog for all of it.
+    Extract,
+}
+
+/// An archive being indexed before PC can go into it (or extract it),
+/// "Reading archive…" showing meanwhile.
+pub struct ArchiveLoad {
+    side: Side,
+    load_for: LoadFor,
+    /// The directory the pane was in, with the cursor on the archive.
+    dir: PathBuf,
+    pub path: PathBuf,
+    /// `App::archive_generation` when it started.
+    generation: u64,
+    indexing: Background<Arc<Archive>>,
+}
+
+/// How long Enter waits for an archive's index before showing "Reading
+/// archive…": a small one is there by then, and opens without a flash.
+const INDEX_GRACE: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -39,6 +72,8 @@ pub enum DialogKind {
     TrashByCopy,
     Copy,
     Move,
+    /// File > Extract: a whole archive unpacked into the other pane.
+    Extract,
 }
 
 impl DialogKind {
@@ -48,13 +83,14 @@ impl DialogKind {
             DialogKind::Trash | DialogKind::TrashByCopy => "Trash",
             DialogKind::Copy => "Copy",
             DialogKind::Move => "Move",
+            DialogKind::Extract => "Extract",
         }
     }
 
     /// Delete and Move are destructive/hard to undo and default to "no";
     /// Copy is non-destructive and defaults to "yes".
     pub fn default_yes(&self) -> bool {
-        matches!(self, DialogKind::Copy)
+        matches!(self, DialogKind::Copy | DialogKind::Extract)
     }
 }
 
@@ -397,6 +433,17 @@ pub struct App {
     /// The Copy/Move running on a worker thread, if any (only one at a
     /// time).
     pub job: Option<Job>,
+    /// Enter (or File > Extract) on an archive not in the cache: indexed in
+    /// the background, the box over the panes saying so, Esc giving up.
+    pub archive_load: Option<ArchiveLoad>,
+    /// Goes up whenever an archive load starts or is given up, so a result
+    /// for one no longer wanted is dropped, never applied.
+    archive_generation: u64,
+    /// Archives panes are in that changed on disk, being indexed again —
+    /// the panes listing them as they were meanwhile.
+    reindexing: Vec<(PathBuf, Background<Arc<Archive>>)>,
+    /// See `Indexer`.
+    indexer: Indexer,
     /// Whether that job's progress window is shown on top; `false` once
     /// it's been sent to the background.
     pub job_visible: bool,
@@ -683,6 +730,10 @@ impl App {
             command_line: String::new(),
             quick_search: None,
             job: None,
+            archive_load: None,
+            archive_generation: 0,
+            reindexing: Vec::new(),
+            indexer: Arc::new(|path, cancel| crate::archive::index(path, Some(cancel))),
             job_visible: false,
             job_cancel_focused: false,
             quit_when_job_done: false,
@@ -744,7 +795,7 @@ impl App {
         if self.editor_only {
             return;
         }
-        state::save(&self.left.cwd, &self.right.cwd);
+        state::save(self.left.real_dir(), self.right.real_dir());
         state::save_sorts(
             (self.left.sort_key, self.left.sort_reversed),
             (self.right.sort_key, self.right.sort_reversed),
@@ -822,7 +873,7 @@ impl App {
 
     /// Alt+F1: point the left pane at the right pane's current directory.
     pub fn sync_left_to_right_dir(&mut self) -> Result<()> {
-        self.left.cwd = self.right.cwd.clone();
+        self.left.location = self.right.location.clone();
         self.left.selected = 0;
         if let Err(err) = self.left.reload() {
             self.set_error(format!("Cannot switch left pane: {err}"));
@@ -832,7 +883,7 @@ impl App {
 
     /// Alt+F2: point the right pane at the left pane's current directory.
     pub fn sync_right_to_left_dir(&mut self) -> Result<()> {
-        self.right.cwd = self.left.cwd.clone();
+        self.right.location = self.left.location.clone();
         self.right.selected = 0;
         if let Err(err) = self.right.reload() {
             self.set_error(format!("Cannot switch right pane: {err}"));
@@ -854,6 +905,13 @@ impl App {
         match side {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
+        }
+    }
+
+    pub fn pane_ref(&self, side: Side) -> &Pane {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
         }
     }
 
@@ -883,7 +941,7 @@ impl App {
         // other way to it shut as well. With the file list's keyboard
         // (Tab), the usual menus are back, all but Copy and Move, whose
         // target — the other pane — is under the editor (or the quick view).
-        if self.ruled_out_by_covered_pane(action) {
+        if self.ruled_out(action).is_some() {
             return false;
         }
         if self.editor_has_focus()
@@ -909,8 +967,13 @@ impl App {
 
         match action {
             // Also enabled for executables: Open runs `open_selected`,
-            // which already runs them directly (same as pressing Enter).
-            Action::Open => entry.is_some_and(|e| e.is_dir || e.is_executable),
+            // which already runs them directly (same as pressing Enter),
+            // and archive files, which it opens like a directory.
+            Action::Open => {
+                entry.is_some_and(|e| e.is_dir || e.is_executable)
+                    || self.active_pane_ref().selected_archive_file().is_some()
+            }
+            Action::Extract => self.active_pane_ref().selected_archive_file().is_some(),
             Action::Rename
             | Action::Copy
             | Action::Move
@@ -1280,7 +1343,7 @@ impl App {
                 }
                 Err(_) if works_in_pane_dir => {}
                 Err(_) => {
-                    let gone = self.pane_mut(side).cwd.clone();
+                    let gone = self.pane_mut(side).shown_path();
                     if let Some(now) = self.pane_mut(side).leave_for_nearest_existing() {
                         self.pending_notice = Some(format!(
                             "{} is gone; showing {} instead",
@@ -1302,6 +1365,9 @@ impl App {
                 preview::PreviewContent::Text(lines) => {
                     std::rc::Rc::ptr_eq(&lines, &find.source) || *lines == *find.source
                 }
+                // Being read again (the archive it's in changed): judged
+                // once it's there.
+                preview::PreviewContent::Loading => true,
                 _ => false,
             };
             if !same {
@@ -1316,6 +1382,9 @@ impl App {
     /// call site that can move the selection, so nothing is missed.
     pub fn sync_preview_scroll(&mut self) {
         let target = self.active_pane_ref().preview_target();
+        // A file in an archive still being read for a preview that's moved
+        // on, or closed, is read no further.
+        preview::cancel_read_unless(target.as_deref().filter(|_| self.quick_view));
         if target != self.last_preview_target {
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
@@ -1364,7 +1433,7 @@ impl App {
         }
         let enabled = self.git_status;
         for pane in [&mut self.left, &mut self.right] {
-            pane.git.poll(&pane.cwd, enabled);
+            pane.poll_git(enabled);
         }
     }
 
@@ -1399,6 +1468,7 @@ impl App {
         let verb_done = match kind {
             DialogKind::Move => "Moved",
             DialogKind::TrashByCopy => "Moved to trash",
+            DialogKind::Extract => "Extracted",
             _ => "Copied",
         };
 
@@ -1468,6 +1538,155 @@ impl App {
         }
         if self.quit_when_job_done {
             self.should_quit = true;
+        }
+        Ok(())
+    }
+
+    /// The archive under the active pane's cursor, indexed — at once from
+    /// the cache, else on a thread of its own, the box saying "Reading
+    /// archive…" until it's there (`poll_archive`) — and then gone into or
+    /// extracted.
+    fn load_archive(&mut self, load_for: LoadFor) -> Result<()> {
+        let side = self.active;
+        let Some(path) = self.active_pane_ref().selected_archive_file() else {
+            return Ok(());
+        };
+        if let Some(archive) = crate::archive::cached(&path) {
+            return self.archive_loaded(side, load_for, Ok(archive));
+        }
+        self.archive_generation += 1;
+        let indexer = Arc::clone(&self.indexer);
+        let target = path.clone();
+        let indexing = Background::spawn(move |cancel| indexer(&target, cancel));
+        if let Some(result) = indexing.wait(INDEX_GRACE) {
+            return self.archive_loaded(side, load_for, result);
+        }
+        self.archive_load = Some(ArchiveLoad {
+            side,
+            load_for,
+            dir: self.active_pane_ref().real_dir().to_path_buf(),
+            path,
+            generation: self.archive_generation,
+            indexing,
+        });
+        Ok(())
+    }
+
+    /// For tests: archives indexed by `indexer` instead.
+    #[cfg(test)]
+    pub fn set_indexer(&mut self, indexer: Indexer) {
+        self.indexer = indexer;
+    }
+
+    /// Esc while "Reading archive…" shows: the indexing is stopped and the
+    /// pane stays where it is, on the archive.
+    pub fn cancel_archive_load(&mut self) {
+        if self.archive_load.take().is_some() {
+            self.archive_generation += 1;
+        }
+    }
+
+    /// An archive's index has come for Enter or Extract (see
+    /// `load_archive`).
+    fn archive_loaded(
+        &mut self,
+        side: Side,
+        load_for: LoadFor,
+        result: Result<Arc<Archive>>,
+    ) -> Result<()> {
+        let archive = match result {
+            Ok(archive) => archive,
+            Err(err) if err.is::<fs_ops::Cancelled>() => return Ok(()),
+            Err(err) => {
+                self.set_error(format!("Cannot open archive: {err:#}"));
+                return Ok(());
+            }
+        };
+        if load_for == LoadFor::Extract {
+            self.extract_dialog(archive);
+            return Ok(());
+        }
+        let skipped = archive.skipped;
+        let path = archive.path.clone();
+        if let Some(message) = self.pane_mut(side).enter_archive(archive)? {
+            self.set_error(message);
+        } else if skipped > 0 {
+            self.set_status(format!(
+                "{}: {skipped} entries not shown (links, devices or unsafe names)",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether anything is being read in the background that the screen
+    /// is waiting for: the main loop then redraws more often.
+    pub fn reading_in_background(&self) -> bool {
+        self.archive_load.is_some() || !self.reindexing.is_empty() || preview::is_loading()
+    }
+
+    /// Called every loop iteration, like `poll_job`: an archive's index
+    /// that's come is put to use — or dropped, if what it was for is gone
+    /// (given up, the pane elsewhere) — and archives panes are in that
+    /// changed on disk start being indexed again.
+    pub fn poll_archive(&mut self) -> Result<()> {
+        if let Some(load) = &self.archive_load {
+            let pane = self.pane_ref(load.side);
+            let still_wanted = load.generation == self.archive_generation
+                && matches!(&pane.location, crate::pane::Location::Dir(dir) if *dir == load.dir)
+                && pane.selected_archive_file().as_ref() == Some(&load.path);
+            if !still_wanted {
+                self.cancel_archive_load();
+            } else if let Some(result) = load.indexing.try_take()
+                && let Some(load) = self.archive_load.take()
+            {
+                self.archive_loaded(load.side, load.load_for, result)?;
+            }
+        }
+
+        for side in [Side::Left, Side::Right] {
+            if let Some(path) = self.pane_mut(side).take_reindex_wanted()
+                && !self.reindexing.iter().any(|(at, _)| *at == path)
+            {
+                let indexer = Arc::clone(&self.indexer);
+                let target = path.clone();
+                let indexing = Background::spawn(move |cancel| indexer(&target, cancel));
+                self.reindexing.push((path, indexing));
+            }
+        }
+        let in_archive = |pane: &Pane, path: &Path| {
+            pane.archive()
+                .is_some_and(|(archive, _)| archive.path == path)
+        };
+        // No pane in it any more: no use for its new index.
+        let (left, right) = (&self.left, &self.right);
+        self.reindexing
+            .retain(|(path, _)| in_archive(left, path) || in_archive(right, path));
+        let mut done = Vec::new();
+        self.reindexing
+            .retain(|(path, indexing)| match indexing.try_take() {
+                Some(result) => {
+                    done.push((path.clone(), result));
+                    false
+                }
+                None => true,
+            });
+        for (path, result) in done {
+            for side in [Side::Left, Side::Right] {
+                if !in_archive(self.pane_ref(side), &path) {
+                    continue;
+                }
+                let reloaded = match &result {
+                    Ok(fresh) => self.pane_mut(side).replace_archive(Arc::clone(fresh)),
+                    Err(err) if err.is::<fs_ops::Cancelled>() => Ok(()),
+                    Err(err) => self
+                        .pane_mut(side)
+                        .leave_archive(anyhow::anyhow!("{err:#}")),
+                };
+                if let Err(err) = reloaded {
+                    self.set_error(format!("Cannot reload pane: {err:#}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1562,7 +1781,7 @@ impl App {
             );
             return;
         }
-        let dir = pane.cwd.clone();
+        let dir = pane.real_dir().to_path_buf();
         let list_file = env::temp_dir().join(format!("pc-bulk-rename-{}.txt", std::process::id()));
         if let Err(err) = std::fs::write(&list_file, bulk_rename::list_text(&names)) {
             self.set_error(format!(
@@ -1617,12 +1836,58 @@ impl App {
         }
     }
 
-    /// What the file list can't do while the editor or the F3 quick view
-    /// covers the other pane: Copy and Move, whose target is that pane's
-    /// directory, out of sight. One rule for the menu, the F-key bar and
-    /// the keys.
-    pub fn ruled_out_by_covered_pane(&self, action: Action) -> bool {
-        (self.editor.is_some() || self.quick_view) && matches!(action, Action::Copy | Action::Move)
+    /// Why the file list can't do `action` now, if it can't — one rule for
+    /// the menu and the F-key bar (greyed out) and the keys (a note):
+    ///
+    /// - While the editor or the F3 quick view covers the other pane: Copy,
+    ///   Move and Extract, whose target is that pane's directory, out of
+    ///   sight.
+    /// - Inside an archive, which is read-only: everything that would
+    ///   change it. F5 copies out of it.
+    /// - With the other pane inside an archive: Copy, Move and Extract,
+    ///   which would write into it.
+    pub fn ruled_out(&self, action: Action) -> Option<String> {
+        let targets_other_pane = matches!(action, Action::Copy | Action::Move | Action::Extract);
+        if (self.editor.is_some() || self.quick_view) && targets_other_pane {
+            let verb = action.label();
+            let (what, close) = if self.editor.is_some() {
+                ("the editor", "the editor")
+            } else {
+                ("the quick view", "it")
+            };
+            return Some(format!(
+                "{verb} needs the other pane, which {what} has: close {close} first (Esc)"
+            ));
+        }
+        // What the editor does to its own file is no business of the panes.
+        if self.editor_has_focus() {
+            return None;
+        }
+        let changes_pane = matches!(
+            action,
+            Action::Rename
+                | Action::RenameSelected
+                | Action::Move
+                | Action::MkDir
+                | Action::NewFile
+                | Action::Edit
+                | Action::Delete
+                | Action::DeletePermanently
+                | Action::Extract
+        );
+        if self.active_pane_ref().in_archive() && changes_pane {
+            let verb = action.label();
+            return Some(format!(
+                "{verb}: the archive is read-only. F5 copies files out of it"
+            ));
+        }
+        if self.inactive_pane_ref().in_archive() && targets_other_pane {
+            let verb = action.label();
+            return Some(format!(
+                "{verb}: the other pane is inside an archive, which is read-only"
+            ));
+        }
+        None
     }
 
     /// Whether the editor is open and has the keyboard (rather than the
@@ -1786,28 +2051,15 @@ impl App {
             // other pane, wait for the editor to close.
             Action::View if self.editor.is_some() => self.quick_view_from_list(),
             Action::Edit if self.editor.is_some() => self.edit_from_list(),
-            Action::Copy | Action::Move if self.ruled_out_by_covered_pane(action) => {
-                let verb = if action == Action::Copy {
-                    "Copy"
-                } else {
-                    "Move"
-                };
-                let (what, close) = if self.editor.is_some() {
-                    ("the editor", "the editor")
-                } else {
-                    ("the quick view", "it")
-                };
-                self.set_notice(format!(
-                    "{verb} needs the other pane, which {what} has: close {close} first (Esc)"
-                ));
-            }
+            _ if let Some(note) = self.ruled_out(action) => self.set_notice(note),
             Action::Rename => self.request_rename(),
             Action::Copy => self.request_copy(),
             Action::Move => self.request_move(),
+            Action::Extract => self.request_extract(),
             Action::Delete => {
                 let kind = if !self.use_trash {
                     DialogKind::Delete
-                } else if fs_ops::trash_needs_copy(&self.active_pane_ref().cwd) {
+                } else if fs_ops::trash_needs_copy(self.active_pane_ref().real_dir()) {
                     DialogKind::TrashByCopy
                 } else {
                     DialogKind::Trash
@@ -2023,7 +2275,23 @@ impl App {
         if self.show_image_on_console() {
             return Ok(());
         }
+        // Before the executable check: some filesystems mark every file
+        // executable.
+        if self.active_pane_ref().selected_archive_file().is_some() {
+            return self.load_archive(LoadFor::Enter);
+        }
         let pane = self.active_pane_ref();
+        if pane.in_archive()
+            && let Some(entry) = pane.selected_entry()
+            && !entry.is_dir
+        {
+            if crate::archive::format_of(&entry.name).is_some() {
+                self.set_notice(
+                    "An archive inside an archive: copy it out first (F5) to open it".to_string(),
+                );
+            }
+            return Ok(());
+        }
 
         if let Some(entry) = pane.selected_entry()
             && !entry.is_dir
@@ -2044,7 +2312,7 @@ impl App {
             };
             self.external_request = Some(ExternalRequest::Shell {
                 command,
-                cwd: pane.cwd.clone(),
+                cwd: pane.real_dir().to_path_buf(),
             });
             return Ok(());
         }
@@ -2214,7 +2482,8 @@ impl App {
     /// Whether a popup, the menu or a quick search is up, which a note
     /// shouldn't land on top of (see `notice_when_free`).
     fn something_open(&self) -> bool {
-        self.menu_open
+        self.archive_load.is_some()
+            || self.menu_open
             || self.quick_search.is_some()
             || self.error_dialog.is_some()
             || !matches!(self.dialog, Dialog::None)
@@ -2412,7 +2681,16 @@ impl App {
             return;
         }
         let pane = self.active_pane();
-        let items = pane.marked_items();
+        // Out of an archive: what's marked or under the cursor, copied out
+        // of it by the job.
+        let from = pane
+            .archive()
+            .map(|(archive, _)| std::sync::Arc::clone(archive));
+        let items = if from.is_some() {
+            pane.archive_items()
+        } else {
+            pane.marked_items()
+        };
         let items = if items.is_empty() {
             let Some(src) = pane.selected_path() else {
                 return;
@@ -2424,9 +2702,44 @@ impl App {
         } else {
             items
         };
-        let dest_dir = self.inactive_pane_ref().cwd.clone();
-        self.dialog = Dialog::Transfer(Transfer::new(kind, items, dest_dir));
+        let dest_dir = self.inactive_pane_ref().real_dir().to_path_buf();
+        let mut transfer = Transfer::new(kind, items, dest_dir);
+        transfer.from = from;
+        self.dialog = Dialog::Transfer(transfer);
         self.dialog_cancel_focused = !kind.default_yes();
+    }
+
+    /// File > Extract: the whole archive under the cursor into the other
+    /// pane, in a directory named after it (`foo.tar.gz` → `foo/`) — through
+    /// the Copy dialog, so the target can be changed and nothing is
+    /// overwritten unasked.
+    fn request_extract(&mut self) {
+        if self.job.is_some() {
+            self.set_error("Another copy/move is still running (Ctrl+B shows it)".to_string());
+            return;
+        }
+        if self.active_pane_ref().selected_archive_file().is_some()
+            && let Err(err) = self.load_archive(LoadFor::Extract)
+        {
+            self.set_error(format!("{err:#}"));
+        }
+    }
+
+    /// The Copy dialog for all of `archive`, once it's indexed.
+    fn extract_dialog(&mut self, archive: Arc<Archive>) {
+        let path = archive.path.clone();
+        let name = path
+            .file_name()
+            .map(|name| crate::archive::extract_dir_name(&name.to_string_lossy()))
+            .unwrap_or_default();
+        // The archive's own path stands for all of it (see
+        // `Archive::inner_of`).
+        let items = vec![(name, path)];
+        let dest_dir = self.inactive_pane_ref().real_dir().to_path_buf();
+        let mut transfer = Transfer::new(DialogKind::Extract, items, dest_dir);
+        transfer.from = Some(archive);
+        self.dialog = Dialog::Transfer(transfer);
+        self.dialog_cancel_focused = false;
     }
 
     /// F3: toggles the internal quick preview if that setting is on
@@ -2439,7 +2752,9 @@ impl App {
         if !self.quick_view && self.show_image_on_console() {
             return;
         }
-        if !self.internal_preview {
+        // A file in an archive isn't on disk for a pager to read: it's
+        // always the built-in view there.
+        if !self.internal_preview && !self.active_pane_ref().in_archive() {
             self.request_external(ExternalRequest::View, "view");
             return;
         }
@@ -2473,10 +2788,13 @@ impl App {
         false
     }
 
+    /// Pictures in archives aren't shown (only on disk), so not counted.
     fn selected_is_image(&self) -> bool {
-        self.active_pane_ref()
-            .selected_entry()
-            .is_some_and(|entry| !entry.is_dir && preview::is_image(&entry.name))
+        let pane = self.active_pane_ref();
+        !pane.in_archive()
+            && pane
+                .selected_entry()
+                .is_some_and(|entry| !entry.is_dir && preview::is_image(&entry.name))
     }
 
     /// Whether the quick-view pane is about to show its first picture, so
@@ -2715,7 +3033,7 @@ impl App {
         let typed = crate::transfer::expand_home(typed.trim())?;
         let base = if editor.untitled {
             // `pce` run in a directory that's gone: only a full path will do.
-            Some(self.active_pane_ref().cwd.as_path()).filter(|dir| dir.is_dir())
+            Some(self.active_pane_ref().real_dir()).filter(|dir| dir.is_dir())
         } else {
             editor.path.parent()
         };
@@ -2792,7 +3110,7 @@ impl App {
                     let pane = self.pane_mut(side);
                     let result = pane.reload_keeping_selection();
                     if show
-                        && path.parent() == Some(pane.cwd.as_path())
+                        && path.parent() == Some(pane.real_dir())
                         && let Some(name) = path.file_name()
                     {
                         pane.select_name(&name.to_string_lossy());
@@ -3086,7 +3404,7 @@ impl App {
                     self.dialog = Dialog::None;
                     return Ok(());
                 }
-                let target = self.active_pane().cwd.join(&name);
+                let target = self.active_pane().real_dir().join(&name);
 
                 match kind {
                     TextInputKind::MkDir => match std::fs::create_dir(&target) {
@@ -3146,13 +3464,14 @@ impl App {
     /// the dialog open under the error box, so the path can be corrected
     /// without starting over.
     fn confirm_transfer(&mut self) {
-        let base = self.active_pane_ref().cwd.clone();
+        let base = self.active_pane_ref().real_dir().to_path_buf();
         let Dialog::Transfer(transfer) = &mut self.dialog else {
             return;
         };
         let kind = transfer.kind;
+        let from = transfer.from.clone();
         if let Some(overwrite) = transfer.overwrite.take() {
-            self.start_job(kind, overwrite.items, overwrite.dest_dir);
+            self.start_job(kind, overwrite.items, overwrite.dest_dir, from);
             return;
         }
         let (items, dest_dir) = match transfer.resolve(&base) {
@@ -3176,7 +3495,7 @@ impl App {
         }
         let conflicts = existing_destinations(&items, &dest_dir);
         if conflicts.is_empty() {
-            self.start_job(kind, items, dest_dir);
+            self.start_job(kind, items, dest_dir, from);
             return;
         }
         transfer.overwrite = Some(Overwrite {
@@ -3192,16 +3511,22 @@ impl App {
 
     /// Copy/Move (and a Trash that has to copy) run on a worker thread with a
     /// progress window on top.
-    fn start_job(&mut self, kind: DialogKind, items: Vec<(String, PathBuf)>, dest_dir: PathBuf) {
+    fn start_job(
+        &mut self,
+        kind: DialogKind,
+        items: Vec<(String, PathBuf)>,
+        dest_dir: PathBuf,
+        from: Option<std::sync::Arc<crate::archive::Archive>>,
+    ) {
         self.dialog = Dialog::None;
         if self.job.is_some() {
             self.set_error("Another operation is still running (Ctrl+B shows it)".to_string());
             return;
         }
-        let src_dir = self.active_pane_ref().cwd.clone();
+        let src_dir = self.active_pane_ref().shown_path();
         // A job already holds its own list, so the marks can go now.
         self.active_pane().clear_marks();
-        self.job = Some(Job::start(kind, items, src_dir, dest_dir));
+        self.job = Some(Job::start(kind, items, src_dir, dest_dir, from));
         self.job_visible = true;
         self.job_cancel_focused = false;
     }
@@ -3209,10 +3534,10 @@ impl App {
     /// Runs a confirmed Delete/Trash: right here, or as a job for a Trash
     /// that has to copy.
     fn run_delete(&mut self, kind: DialogKind, items: Vec<(String, PathBuf)>) -> Result<()> {
-        let src_dir = self.active_pane_ref().cwd.clone();
+        let src_dir = self.active_pane_ref().real_dir().to_path_buf();
         if kind == DialogKind::TrashByCopy {
             let dest_dir = fs_ops::home_trash_dir().unwrap_or_else(|| src_dir.clone());
-            self.start_job(kind, items, dest_dir);
+            self.start_job(kind, items, dest_dir, None);
             return Ok(());
         }
         self.dialog = Dialog::None;
@@ -3222,7 +3547,7 @@ impl App {
             DialogKind::Trash | DialogKind::TrashByCopy => true,
             DialogKind::Delete => false,
             // Never reach the delete loop below: their sources must survive.
-            DialogKind::Copy | DialogKind::Move => return Ok(()),
+            DialogKind::Copy | DialogKind::Move | DialogKind::Extract => return Ok(()),
         };
         let mut done = 0usize;
         let mut errors: Vec<String> = Vec::new();
@@ -3503,7 +3828,7 @@ impl App {
             return true;
         }
 
-        let cwd = self.active_pane().cwd.clone();
+        let cwd = self.active_pane().real_dir().to_path_buf();
         self.external_request = Some(ExternalRequest::Shell { command, cwd });
         true
     }
@@ -3628,6 +3953,50 @@ mod tests {
             .position(|entry| entry.name == name)
             .unwrap();
         app.left.selected = index;
+    }
+
+    /// Polls until nothing is being read in the background any more.
+    fn settle(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.archive_load.is_some() || !app.reindexing.is_empty() {
+            assert!(Instant::now() < deadline, "the archive never came");
+            app.poll_archive().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Enter on `name` in the left pane, the archive's index come.
+    fn enter(app: &mut App, name: &str) {
+        select(app, name);
+        app.run_action(Action::Open).unwrap();
+        settle(app);
+    }
+
+    /// The quick view of the left pane, once it's done reading.
+    fn settled_preview(app: &App) -> preview::PreviewContent {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match preview::build_preview(&app.left) {
+                preview::PreviewContent::Loading => {
+                    assert!(Instant::now() < deadline, "the preview never came");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                content => return content,
+            }
+        }
+    }
+
+    /// An indexer that holds each indexing back until `gate` is sent to,
+    /// then indexes as usual — so a test sees "Reading archive…" however
+    /// fast the machine.
+    fn gated_indexer() -> (Indexer, std::sync::mpsc::Sender<()>) {
+        let (gate, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let indexer: Indexer = Arc::new(move |path: &Path, cancel: &AtomicBool| {
+            let _ = wait.lock().unwrap().recv();
+            crate::archive::index(path, Some(cancel))
+        });
+        (indexer, gate)
     }
 
     fn wait_for_job(app: &mut App) {
@@ -4462,7 +4831,7 @@ mod tests {
         assert!(matches!(app.dialog, Dialog::Confirm { .. }));
         std::fs::remove_dir_all(dir.join("sub")).unwrap();
         app.refresh_from_disk();
-        assert_eq!(app.left.cwd, dir, "moved up at once");
+        assert_eq!(app.left.shown_path(), dir, "moved up at once");
         assert!(app.error_dialog.is_none(), "but no popup over the dialog");
         app.cancel_dialog();
         app.refresh_from_disk();
@@ -4475,10 +4844,10 @@ mod tests {
         app.request_mkdir();
         std::fs::remove_dir_all(dir.join("sub")).unwrap();
         app.refresh_from_disk();
-        assert_eq!(app.left.cwd, dir.join("sub"));
+        assert_eq!(app.left.shown_path(), dir.join("sub"));
         app.cancel_dialog();
         app.refresh_from_disk();
-        assert_eq!(app.left.cwd, dir);
+        assert_eq!(app.left.shown_path(), dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4491,7 +4860,7 @@ mod tests {
         std::fs::remove_dir_all(dir.join("sub")).unwrap();
         app.refresh_from_disk();
         // Up past every directory that went with it.
-        assert_eq!(app.left.cwd, dir);
+        assert_eq!(app.left.shown_path(), dir);
         assert!(!app.should_quit);
         assert!(app.error_dialog_is_notice);
         assert!(app.error_dialog.take().unwrap().contains("is gone"));
@@ -5020,6 +5389,436 @@ mod tests {
     fn parses_cd_with_home_relative_path() {
         let expected = dirs::home_dir().map(|home| home.join("projects"));
         assert_eq!(parse_cd_argument("cd ~/projects"), expected);
+    }
+
+    /// Left: a directory with `pack.zip` (`top.txt`, `sub/inner.txt`) and a
+    /// plain `top.txt` of its own; right: an empty `out`.
+    fn app_with_zip(name: &str) -> (App, PathBuf) {
+        let dir = fs_ops::test_dir(name);
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("out")).unwrap();
+        std::fs::write(dir.join("left/top.txt"), "on disk").unwrap();
+        crate::archive::tests::zip_with(
+            &dir.join("left/pack.zip"),
+            &[("top.txt", b"zipped top"), ("sub/inner.txt", b"inner")],
+        );
+        let app = app_with_panes(&dir.join("left"), &dir.join("out"));
+        (app, dir)
+    }
+
+    #[test]
+    fn enter_opens_an_archive_and_dot_dot_leaves_it_on_the_file() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_enter");
+        select(&mut app, "pack.zip");
+        assert!(app.action_enabled(Action::Open));
+        enter(&mut app, "pack.zip");
+        assert!(app.left.in_archive());
+        assert_eq!(app.left.shown_path(), dir.join("left/pack.zip"));
+        assert_eq!(app.left.real_dir(), dir.join("left"));
+        let names: Vec<_> = app.left.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "sub", "top.txt"]);
+        let top = &app.left.entries[2];
+        assert_eq!((top.size, top.is_executable), (10, false));
+
+        select(&mut app, "sub");
+        app.run_action(Action::Open).unwrap();
+        assert_eq!(app.left.shown_path(), dir.join("left/pack.zip/sub"));
+        select(&mut app, "..");
+        app.run_action(Action::Open).unwrap();
+        assert_eq!(app.left.selected_entry().unwrap().name, "sub");
+        select(&mut app, "..");
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.shown_path(), dir.join("left"));
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack.zip");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_writes_into_or_changes_an_archive() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_read_only");
+        enter(&mut app, "pack.zip");
+        select(&mut app, "top.txt");
+        app.active_pane().toggle_mark_selected();
+        select(&mut app, "top.txt");
+        for action in [
+            Action::Rename,
+            Action::Move,
+            Action::MkDir,
+            Action::NewFile,
+            Action::Edit,
+            Action::Delete,
+            Action::DeletePermanently,
+            Action::RenameSelected,
+            Action::Extract,
+        ] {
+            assert!(!app.action_enabled(action), "{action:?} greyed out");
+            app.run_action(action).unwrap();
+            assert!(
+                matches!(app.dialog, Dialog::None),
+                "{action:?} opened nothing"
+            );
+            assert!(app.error_dialog.take().is_some(), "{action:?} says why");
+        }
+        assert!(app.editor.is_none());
+        // The real file of the same name is untouched.
+        assert_eq!(std::fs::read(dir.join("left/top.txt")).unwrap(), b"on disk");
+
+        // Nor into an archive in the other pane.
+        app.toggle_active();
+        std::fs::write(dir.join("out/x.txt"), "x").unwrap();
+        app.right.reload().unwrap();
+        app.right.select_name("x.txt");
+        for action in [Action::Copy, Action::Move] {
+            assert!(!app.action_enabled(action));
+            app.run_action(action).unwrap();
+            assert!(matches!(app.dialog, Dialog::None));
+            assert!(app.error_dialog.take().is_some());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn f5_in_an_archive_copies_out_and_asks_before_overwriting() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_copy_out");
+        enter(&mut app, "pack.zip");
+        select(&mut app, "sub");
+        assert!(app.action_enabled(Action::Copy));
+        app.run_action(Action::Copy).unwrap();
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("out/sub/inner.txt")).unwrap(),
+            b"inner"
+        );
+
+        // Marked items, one of them already there: asked first.
+        select(&mut app, "sub");
+        app.active_pane().toggle_mark_selected();
+        select(&mut app, "top.txt");
+        app.active_pane().toggle_mark_selected();
+        app.run_action(Action::Copy).unwrap();
+        app.confirm_dialog().unwrap();
+        assert_eq!(overwrite_conflicts(&app), Some(vec!["sub".to_string()]));
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert_eq!(
+            std::fs::read(dir.join("out/top.txt")).unwrap(),
+            b"zipped top"
+        );
+        assert!(app.left.marked.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn f5_on_an_archive_file_copies_the_file_and_extract_unpacks_it() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_extract");
+        select(&mut app, "pack.zip");
+        app.run_action(Action::Copy).unwrap();
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert_eq!(
+            std::fs::read(dir.join("out/pack.zip")).unwrap(),
+            std::fs::read(dir.join("left/pack.zip")).unwrap()
+        );
+
+        assert!(app.action_enabled(Action::Extract));
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        let Dialog::Transfer(transfer) = &app.dialog else {
+            panic!("the Copy dialog, as Extract");
+        };
+        assert_eq!(
+            transfer.field.text(),
+            dir.join("out/pack").display().to_string()
+        );
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("out/pack/top.txt")).unwrap(),
+            b"zipped top"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("out/pack/sub/inner.txt")).unwrap(),
+            b"inner"
+        );
+
+        // Again: the directory is there, so it asks.
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        app.confirm_dialog().unwrap();
+        assert_eq!(overwrite_conflicts(&app), Some(vec!["pack".to_string()]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_quick_view_shows_a_file_in_an_archive() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_view");
+        // Even with the external pager setting: no file on disk to give it.
+        app.internal_preview = false;
+        enter(&mut app, "pack.zip");
+        select(&mut app, "top.txt");
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view && app.external_request.is_none());
+        assert!(matches!(
+            settled_preview(&app),
+            preview::PreviewContent::Text(lines) if lines[0] == "zipped top"
+        ));
+        select(&mut app, "sub");
+        assert!(matches!(
+            preview::build_preview(&app.left),
+            preview::PreviewContent::Directory(entries) if entries[0].name == "inner.txt"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cd_inside_an_archive_counts_it_as_a_level() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_cd");
+        enter(&mut app, "pack.zip");
+        let cd = |app: &mut App, to: &str| {
+            app.command_line = format!("cd {to}");
+            assert!(app.submit_command_line());
+            assert!(app.external_request.is_none());
+        };
+        cd(&mut app, "sub");
+        assert_eq!(app.left.shown_path(), dir.join("left/pack.zip/sub"));
+        cd(&mut app, "nope");
+        assert!(app.error_dialog.take().is_some());
+        assert_eq!(app.left.shown_path(), dir.join("left/pack.zip/sub"));
+        cd(&mut app, "../..");
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.shown_path(), dir.join("left"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_that_turns_unreadable_is_left_saying_why() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_broken");
+        enter(&mut app, "pack.zip");
+        std::fs::write(dir.join("left/pack.zip"), "not a zip any more").unwrap();
+        app.refresh_from_disk();
+        // Listed as it was until it's been read again.
+        assert!(app.left.in_archive());
+        app.poll_archive().unwrap();
+        settle(&mut app);
+        assert!(app.error_dialog.take().is_some());
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack.zip");
+        // Opening it again just says it can't.
+        app.run_action(Action::Open).unwrap();
+        settle(&mut app);
+        assert!(app.error_dialog.take().is_some());
+        assert_eq!(app.left.shown_path(), dir.join("left"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_is_read_in_the_background_and_esc_gives_up_on_it() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_loading");
+        let (indexer, gate) = gated_indexer();
+        app.indexer = indexer;
+        select(&mut app, "pack.zip");
+        app.run_action(Action::Open).unwrap();
+        // Reading: the box shows, the pane hasn't moved.
+        assert!(app.archive_load.is_some());
+        assert!(app.something_open());
+        assert!(!app.left.in_archive());
+        app.poll_archive().unwrap();
+        assert!(app.archive_load.is_some(), "still reading");
+
+        // Esc: back on the archive file, and what comes later is dropped.
+        app.cancel_archive_load();
+        assert!(app.archive_load.is_none());
+        gate.send(()).unwrap();
+        for _ in 0..20 {
+            app.poll_archive().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.selected_entry().unwrap().name, "pack.zip");
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+
+        // Again, waited for this time: in, as Enter always went.
+        app.run_action(Action::Open).unwrap();
+        assert!(app.archive_load.is_some());
+        gate.send(()).unwrap();
+        settle(&mut app);
+        assert!(app.left.in_archive());
+        assert_eq!(app.left.shown_path(), dir.join("left/pack.zip"));
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_index_for_a_pane_that_moved_on_is_dropped() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_stale");
+        let (indexer, gate) = gated_indexer();
+        app.indexer = indexer;
+        select(&mut app, "pack.zip");
+        app.run_action(Action::Open).unwrap();
+        assert!(app.archive_load.is_some());
+        // Something else moved the cursor (a refresh, say) meanwhile.
+        select(&mut app, "top.txt");
+        let generation = app.archive_generation;
+        app.poll_archive().unwrap();
+        assert!(app.archive_load.is_none(), "given up");
+        assert!(app.archive_generation > generation);
+        gate.send(()).unwrap();
+        settle(&mut app);
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.selected_entry().unwrap().name, "top.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_indexed_before_opens_at_once() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_cached");
+        enter(&mut app, "pack.zip");
+        select(&mut app, "..");
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_archive());
+        // Held back for good: only the cache can open it now.
+        let (indexer, _gate) = gated_indexer();
+        app.indexer = indexer;
+        select(&mut app, "pack.zip");
+        app.run_action(Action::Open).unwrap();
+        assert!(app.archive_load.is_none(), "no Reading box");
+        assert!(app.left.in_archive());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_archive_keeps_its_listing_until_read_again() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_reindex");
+        enter(&mut app, "pack.zip");
+        select(&mut app, "top.txt");
+        let (indexer, gate) = gated_indexer();
+        app.indexer = indexer;
+        crate::archive::tests::zip_with(
+            &dir.join("left/pack.zip"),
+            &[
+                ("top.txt", b"zipped top, longer now"),
+                ("new.txt", b"new"),
+                ("sub/inner.txt", b"inner"),
+            ],
+        );
+        app.refresh_from_disk();
+        app.poll_archive().unwrap();
+        let names = |app: &App| -> Vec<String> {
+            app.left.entries.iter().map(|e| e.name.clone()).collect()
+        };
+        assert_eq!(names(&app), ["..", "sub", "top.txt"], "as it was");
+        assert!(app.reading_in_background());
+        gate.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(names(&app), ["..", "sub", "new.txt", "top.txt"]);
+        assert_eq!(app.left.selected_entry().unwrap().name, "top.txt");
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F3 while a rewritten tar is indexed again: its old index finds
+    /// entries by their place, now another entry's — refused, not shown,
+    /// and the file itself once the new index is there.
+    #[test]
+    fn the_quick_view_never_shows_another_entry_while_reindexing() {
+        let dir = fs_ops::test_dir("pc_test_archive_view_reindex");
+        let path = dir.join("pack.tar");
+        let regular = tar::EntryType::Regular;
+        crate::archive::tests::tar_with(
+            &path,
+            false,
+            &[("a.txt", regular, b"AAA"), ("b.txt", regular, b"BBB")],
+        );
+        let mut app = app_with_panes(&dir, &dir);
+        enter(&mut app, "pack.tar");
+        let (indexer, gate) = gated_indexer();
+        app.indexer = indexer;
+        // Rewritten: a.txt is the second entry now (and the file longer,
+        // so it shows as changed within one tick of the clock too).
+        crate::archive::tests::tar_with(
+            &path,
+            false,
+            &[
+                ("b.txt", regular, b"BBB"),
+                ("a.txt", regular, b"AAA"),
+                ("c.txt", regular, b"C"),
+            ],
+        );
+        app.refresh_from_disk();
+        app.poll_archive().unwrap();
+        assert!(app.reading_in_background(), "indexed again");
+        select(&mut app, "a.txt");
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        match settled_preview(&app) {
+            preview::PreviewContent::Error(message) => assert!(message.contains("changed")),
+            preview::PreviewContent::Text(lines) => panic!("shown: {lines:?}"),
+            _ => panic!("neither text nor an error"),
+        }
+        gate.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(app.left.selected_entry().unwrap().name, "a.txt");
+        assert!(matches!(
+            settled_preview(&app),
+            preview::PreviewContent::Text(lines) if lines[0] == "AAA"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_quick_view_stops_reading_a_file_it_moved_away_from() {
+        let dir = fs_ops::test_dir("pc_test_archive_view_cancel");
+        let big = vec![b'x'; 8 * 1024 * 1024];
+        crate::archive::tests::tar_with(
+            &dir.join("pack.tar.gz"),
+            true,
+            &[
+                ("big.bin", tar::EntryType::Regular, &big),
+                ("last.txt", tar::EntryType::Regular, b"the last"),
+            ],
+        );
+        let mut app = app_with_panes(&dir, &dir);
+        enter(&mut app, "pack.tar.gz");
+        select(&mut app, "last.txt");
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        assert!(matches!(
+            settled_preview(&app),
+            preview::PreviewContent::Text(lines) if lines[0] == "the last"
+        ));
+        // Kept: shown again without reading.
+        assert!(matches!(
+            preview::build_preview(&app.left),
+            preview::PreviewContent::Text(_)
+        ));
+        assert!(!preview::is_loading());
+
+        // A read under way for a file the cursor has left goes no further.
+        select(&mut app, "big.bin");
+        let _ = preview::build_preview(&app.left);
+        select(&mut app, "..");
+        app.sync_preview_scroll();
+        assert!(!preview::is_loading());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_archive_sends_its_pane_back_to_the_directory() {
+        let (mut app, dir) = app_with_zip("pc_test_archive_gone");
+        enter(&mut app, "pack.zip");
+        select(&mut app, "sub");
+        app.run_action(Action::Open).unwrap();
+        app.refresh_from_disk();
+        assert!(app.left.in_archive(), "unchanged: stays");
+        std::fs::remove_file(dir.join("left/pack.zip")).unwrap();
+        app.refresh_from_disk();
+        assert!(!app.left.in_archive());
+        assert_eq!(app.left.shown_path(), dir.join("left"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

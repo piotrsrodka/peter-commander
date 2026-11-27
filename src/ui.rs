@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use ratatui::Frame;
@@ -40,6 +40,7 @@ fn overlay_open(app: &App) -> bool {
         || app.logs_open
         || app.about_open
         || app.job_visible
+        || app.archive_load.is_some()
         || app.error_dialog.is_some()
         || !matches!(app.dialog, Dialog::None)
 }
@@ -308,6 +309,10 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
         draw_job_dialog(frame, app, job);
     }
 
+    if let Some(load) = &app.archive_load {
+        draw_archive_load_dialog(frame, app.classic_style, &load.path);
+    }
+
     if app.help_open {
         draw_help(frame, app.classic_style, app.help_page);
     }
@@ -473,6 +478,28 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Tab onto the F3 preview: \u{2190}/\u{2192} scroll it sideways (unwrapped),",
             "Ctrl+F finds in it, F3/Shift+F3 next/previous, Esc clears.",
             "Mouse: scroll a pane or the preview, click the menu or a key.",
+        ],
+    ),
+    (
+        "Archives",
+        &[
+            "Enter on a .zip, .tar, .tar.gz or .tgz opens it like a",
+            "directory, read-only: the title shows e.g. foo.zip/sub/dir.",
+            "Enter goes into its directories; \"..\" at its top goes back,",
+            "the cursor on the archive file.",
+            "",
+            "F5        Copy          Copy marked/selected out of the archive",
+            "F3        View          Quick view of a file in it (text only)",
+            "",
+            "Nothing changes an archive: F2, F4, F6, F7, F8 and New File are",
+            "greyed out inside one, and Copy/Move into one are too.",
+            "F5 on an archive file outside it copies the file itself.",
+            "",
+            "File > Extract unpacks the archive under the cursor into the",
+            "other pane, in a directory named after it (foo.tar.gz: foo).",
+            "",
+            "Links, devices and names that would land outside the target",
+            "(absolute or with ..) are left out, never extracted.",
         ],
     ),
 ];
@@ -1044,7 +1071,16 @@ fn draw_transfer_dialog(
         return;
     }
     let verb = transfer.kind.verb();
-    let message = format!("{verb} {} to", item_summary(&transfer.items));
+    // Extract names the archive, not the directory it goes into.
+    let what = match (transfer.kind, transfer.items.as_slice()) {
+        (DialogKind::Extract, [(_, archive)]) => {
+            archive.file_name().map_or_else(String::new, |name| {
+                format!("\"{}\"", name.to_string_lossy())
+            })
+        }
+        _ => item_summary(&transfer.items),
+    };
+    let message = format!("{verb} {what} to");
     let sections = vec![
         vec![DialogLine::Text(Line::from(Span::styled(
             message,
@@ -1370,6 +1406,31 @@ fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
         )],
     ];
     draw_dialog_frame(frame, classic_style, verb, sections, true);
+}
+
+/// Enter on an archive that's still being indexed: what's being read, and
+/// the way out — Esc, which leaves the cursor on the archive (or F10 and
+/// Ctrl+Q, on to Quit).
+fn draw_archive_load_dialog(frame: &mut Frame, classic_style: bool, path: &Path) {
+    let pal = dialog_palette(classic_style);
+    let text =
+        |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let sections = vec![
+        vec![
+            text("Reading archive…".to_string()),
+            text(
+                fit_name(&name, PROGRESS_BAR_WIDTH + 5)
+                    .trim_end()
+                    .to_string(),
+            ),
+        ],
+        vec![button_row(&[("Cancel", true)], &pal)],
+    ];
+    draw_dialog_frame(frame, classic_style, "Archive", sections, false);
 }
 
 /// How far along a job is, 0.0–1.0: by bytes (an item that can't report
@@ -1894,8 +1955,8 @@ fn fit_name(name: &str, width: usize) -> String {
 
 fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
     let cwd = match app.active {
-        Side::Left => &app.left.cwd,
-        Side::Right => &app.right.cwd,
+        Side::Left => app.left.real_dir(),
+        Side::Right => app.right.real_dir(),
     };
     // Once the row's background is forced to black below, the typed text
     // can't be left as Color::Reset (the terminal's own default foreground)
@@ -2119,10 +2180,14 @@ fn draw_pane(
         show_headers,
         show_git,
     } = look;
-    // `App::poll_git` keeps no status with the setting off; checked here
-    // too so the setting takes effect in the same frame.
-    let git = pane.git.view.as_ref().filter(|_| show_git);
-    let marks = git.and(pane.git.marks(&pane.cwd));
+    // `App::poll_git` keeps no status with the setting off or inside an
+    // archive; checked here too so either takes effect in the same frame.
+    let git = pane
+        .git
+        .view
+        .as_ref()
+        .filter(|_| show_git && !pane.in_archive());
+    let marks = git.and(pane.git.marks(pane.real_dir()));
     let border_style = if classic_style {
         let fg = if is_active {
             classic::ACTIVE_BORDER_FG
@@ -2142,7 +2207,18 @@ fn draw_pane(
     // selected entry's name too, which meant it changed on every Up/Down
     // press. That per-selection detail now lives in the status footer
     // below instead, where it belongs with the rest of the file info.
-    let title = pane.cwd.to_string_lossy().to_string();
+    let mut title = pane.shown_path().to_string_lossy().to_string();
+    // Inside an archive the end of the path is what says so: a path too long
+    // for the border keeps its end, as the preview's does.
+    if pane.in_archive() {
+        let sort_width = if show_headers {
+            0
+        } else {
+            pane.sort_indicator().chars().count() + 3
+        };
+        let width = usize::from(area.width.saturating_sub(2)).saturating_sub(sort_width);
+        title = fit_path_title(&title, width);
+    }
 
     // -2 for the pane's own left/right border.
     let pad = column_pad(area.width.saturating_sub(2));
@@ -2586,10 +2662,12 @@ fn draw_preview_pane(
         covered,
     } = look;
     let title = match source.selected_entry() {
-        Some(entry) if entry.name != ".." => {
-            source.cwd.join(&entry.name).to_string_lossy().to_string()
-        }
-        _ => source.cwd.to_string_lossy().to_string(),
+        Some(entry) if entry.name != ".." => source
+            .shown_path()
+            .join(&entry.name)
+            .to_string_lossy()
+            .to_string(),
+        _ => source.shown_path().to_string_lossy().to_string(),
     };
 
     let border_style = if classic_style {
@@ -2620,6 +2698,7 @@ fn draw_preview_pane(
     }
 
     if images.is_detected()
+        && !source.in_archive()
         && let Some(entry) = source.selected_entry()
         && !entry.is_dir
         && preview::is_image(&entry.name)
@@ -2680,6 +2759,10 @@ fn draw_preview_pane(
             .collect(),
         PreviewContent::Binary(size) => vec![Line::from(Span::styled(
             format!("<Binary file> ({size} bytes)"),
+            Style::default().fg(Color::DarkGray),
+        ))],
+        PreviewContent::Loading => vec![Line::from(Span::styled(
+            "Reading…",
             Style::default().fg(Color::DarkGray),
         ))],
         PreviewContent::Error(err) => vec![Line::from(Span::styled(
@@ -3408,7 +3491,7 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             app.editor_fn_key(fn_key)
         } else if fn_key
             .action
-            .is_some_and(|action| app.ruled_out_by_covered_pane(action))
+            .is_some_and(|action| app.ruled_out(action).is_some())
         {
             // The file list beside the editor or the quick view: what that
             // rules out (Copy and Move, whose target is the other pane,
@@ -4842,6 +4925,72 @@ mod tests {
         (line.to_string(), y as u16)
     }
 
+    /// Inside an archive git has nothing to say: no markers, no `git:` row,
+    /// no `git status` run — and all of it again once out.
+    #[test]
+    fn no_git_status_inside_an_archive() {
+        use ratatui::backend::TestBackend;
+        let dir = std::env::temp_dir().join("pc_ui_git_archive");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "x").unwrap();
+        crate::archive::tests::zip_with(&dir.join("pack.zip"), &[("a.rs", b"x")]);
+        let mut pane = Pane::new(dir.clone(), false).unwrap();
+        pane.git
+            .set_view(&dir, crate::git::parse_status(GIT_SAMPLE), "");
+        let look = PaneLook {
+            classic_style: false,
+            show_totals: true,
+            show_headers: false,
+            show_git: true,
+        };
+        let width = dir.to_string_lossy().chars().count() as u16 + 50;
+        let draw = |pane: &Pane| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 10)).unwrap();
+            let mut state = ListState::default();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = draw(&pane);
+        assert!(text.contains("git: master"), "{text}");
+        assert!(row_text_with(&text, "a.rs").contains(" M "), "{text}");
+
+        let archive = crate::archive::open(&dir.join("pack.zip")).unwrap();
+        pane.enter_archive(archive).unwrap();
+        assert!(pane.in_archive());
+        // Drawn before the next poll too.
+        let text = draw(&pane);
+        assert!(!text.contains("git:"), "{text}");
+        assert!(!row_text_with(&text, "a.rs").contains(" M "), "{text}");
+        pane.poll_git(true);
+        assert!(pane.git.view.is_none());
+        assert!(!pane.git.is_pending());
+
+        // Out again: git is asked about the directory once more.
+        pane.select_name("..");
+        pane.enter_selected().unwrap();
+        assert!(!pane.in_archive());
+        pane.poll_git(true);
+        assert!(pane.git.is_pending());
+        // Done before the directory goes (Windows won't remove one a
+        // process is in).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pane.git.is_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            pane.poll_git(true);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn row_text_with(text: &str, name: &str) -> String {
+        text.lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_default()
+            .to_string()
+    }
+
     #[test]
     fn git_markers_end_the_name_column_and_ignored_entries_dim() {
         let (buf, dir) = draw_git_pane("pc_ui_git_markers", GIT_SAMPLE, 0, &[], false);
@@ -4959,7 +5108,7 @@ mod tests {
         );
         assert!(text.contains(&row), "{text}");
         assert!(!text.contains("No changes"));
-        std::fs::remove_dir_all(&pane.cwd).unwrap();
+        std::fs::remove_dir_all(pane.real_dir()).unwrap();
     }
 
     fn dir_with_file(name: &str) -> PathBuf {

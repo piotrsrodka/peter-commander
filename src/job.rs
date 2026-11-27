@@ -1,5 +1,5 @@
-//! A Copy/Move — or a Trash that has to copy (`DialogKind::TrashByCopy`) —
-//! running on a worker thread, so the UI keeps redrawing (and can show a
+//! A Copy/Move — or a Trash that has to copy (`DialogKind::TrashByCopy`),
+//! or files copied out of an archive — running on a worker thread, so the UI keeps redrawing (and can show a
 //! progress bar, be sent to the background, or cancel it) while big files
 //! are copied.
 
@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::app::DialogKind;
-use crate::fs_ops::{self, Cancelled, Monitor};
+use crate::archive::Archive;
+use crate::fs_ops::{self, Cancelled, Monitor, TreeSize};
 
 /// What the worker has got through so far, shared with the UI thread.
 #[derive(Debug, Default, Clone)]
@@ -39,6 +40,8 @@ pub struct Outcome {
 
 pub struct Job {
     pub kind: DialogKind,
+    /// `(name at the destination, source)`: a path on disk, or for a job
+    /// `from` an archive the path its pane shows (see `Archive::inner_of`).
     pub items: Vec<(String, PathBuf)>,
     pub src_dir: PathBuf,
     pub dest_dir: PathBuf,
@@ -51,12 +54,14 @@ pub struct Job {
 impl Job {
     /// Starts copying/moving `items` into `dest_dir` right away. `kind`
     /// must be Copy, Move or TrashByCopy (for which `dest_dir` is only
-    /// shown, the crate picks the trash itself).
+    /// shown, the crate picks the trash itself) — or, with `from` an
+    /// archive, Copy or Extract, which take the items out of it.
     pub fn start(
         kind: DialogKind,
         items: Vec<(String, PathBuf)>,
         src_dir: PathBuf,
         dest_dir: PathBuf,
+        from: Option<Arc<Archive>>,
     ) -> Job {
         let progress = Arc::new(Mutex::new(Progress {
             scanning: true,
@@ -68,7 +73,10 @@ impl Job {
             let cancel = Arc::clone(&cancel);
             let items = items.clone();
             let dest_dir = dest_dir.clone();
-            thread::spawn(move || run(kind, &items, &dest_dir, &progress, &cancel))
+            thread::spawn(move || match from {
+                Some(archive) => run_extract(&archive, &items, &dest_dir, &progress, &cancel),
+                None => run(kind, &items, &dest_dir, &progress, &cancel),
+            })
         };
         Job {
             kind,
@@ -135,11 +143,7 @@ fn run(
             }
         }
     }
-    if let Ok(mut p) = progress.lock() {
-        p.scanning = false;
-        p.bytes_total = sizes.iter().map(|s| s.bytes).sum();
-        p.files_total = sizes.iter().map(|s| s.files).sum();
-    }
+    set_totals(progress, &sizes);
 
     let on_progress = |path: &Path, bytes: u64| {
         if let Ok(mut p) = progress.lock() {
@@ -207,6 +211,78 @@ fn run(
     outcome
 }
 
+fn set_totals(progress: &Mutex<Progress>, sizes: &[TreeSize]) {
+    if let Ok(mut p) = progress.lock() {
+        p.scanning = false;
+        p.bytes_total = sizes.iter().map(|s| s.bytes).sum();
+        p.files_total = sizes.iter().map(|s| s.files).sum();
+    }
+}
+
+/// Copies `items` out of `archive`: all in one go, as a gzipped tar can
+/// only be read from the start. Sizes come from its index.
+fn run_extract(
+    archive: &Archive,
+    items: &[(String, PathBuf)],
+    dest_dir: &Path,
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let mut outcome = Outcome {
+        done: 0,
+        errors: Vec::new(),
+        cancelled: false,
+    };
+    let mut targets = Vec::with_capacity(items.len());
+    let mut names = Vec::with_capacity(items.len());
+    let mut sizes = Vec::with_capacity(items.len());
+    for (name, src) in items {
+        match archive.inner_of(src) {
+            Some(inner) => {
+                sizes.push(archive.tree_size(&inner));
+                targets.push((inner, dest_dir.join(name)));
+                names.push(name);
+            }
+            None => outcome.errors.push(format!("{name}: not in the archive")),
+        }
+    }
+    set_totals(progress, &sizes);
+    if let Ok(mut p) = progress.lock() {
+        p.item = 1;
+    }
+    let on_progress = |path: &Path, bytes: u64| {
+        if let Ok(mut p) = progress.lock() {
+            p.bytes_done += bytes;
+            if let Some(name) = path.file_name() {
+                p.current = name.to_string_lossy().into_owned();
+            }
+        }
+    };
+    let on_file_done = || {
+        if let Ok(mut p) = progress.lock() {
+            p.files_done += 1;
+        }
+    };
+    let monitor = Monitor {
+        cancel: Some(cancel),
+        on_progress: Some(&on_progress),
+        on_file_done: Some(&on_file_done),
+    };
+    match archive.extract(&targets, monitor) {
+        Ok(results) => {
+            for (name, result) in names.into_iter().zip(results) {
+                match result {
+                    Ok(()) => outcome.done += 1,
+                    Err(err) => outcome.errors.push(format!("{name}: {err}")),
+                }
+            }
+        }
+        Err(err) if err.is::<Cancelled>() => outcome.cancelled = true,
+        Err(err) => outcome.errors.push(format!("{err:#}")),
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +316,7 @@ mod tests {
             items.clone(),
             dir.join("src"),
             dir.join("dest"),
+            None,
         );
         let outcome = wait(job);
         assert_eq!(
@@ -254,7 +331,13 @@ mod tests {
 
         fs::remove_dir_all(dir.join("dest")).unwrap();
         fs::create_dir_all(dir.join("dest")).unwrap();
-        let job = Job::start(DialogKind::Move, items, dir.join("src"), dir.join("dest"));
+        let job = Job::start(
+            DialogKind::Move,
+            items,
+            dir.join("src"),
+            dir.join("dest"),
+            None,
+        );
         assert_eq!(wait(job).done, 2);
         assert!(!dir.join("src/a.txt").exists());
         assert_eq!(fs::read_to_string(dir.join("dest/a.txt")).unwrap(), "aaaa");
@@ -271,7 +354,7 @@ mod tests {
             ("missing".to_string(), dir.join("missing")),
             ("a.txt".to_string(), dir.join("a.txt")),
         ];
-        let job = Job::start(DialogKind::Copy, items, dir.clone(), dir.join("out"));
+        let job = Job::start(DialogKind::Copy, items, dir.clone(), dir.join("out"), None);
         let outcome = wait(job);
         assert_eq!(outcome.done, 1);
         assert_eq!(outcome.errors.len(), 1);
@@ -286,7 +369,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.txt"), "a").unwrap();
         let items = vec![("a.txt".to_string(), dir.join("a.txt"))];
-        let job = Job::start(DialogKind::Copy, items, dir.clone(), dir.join("out"));
+        let job = Job::start(DialogKind::Copy, items, dir.clone(), dir.join("out"), None);
         // Usually lands before the worker reaches the item; either way the
         // outcome must be consistent with what's on disk.
         job.cancel();

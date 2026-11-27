@@ -4,8 +4,10 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use crate::archive::{Archive, Background};
 use crate::editor::{self, LineLayout};
 use crate::pane::Pane;
 
@@ -42,6 +44,9 @@ pub enum PreviewContent {
     /// nothing.
     Text(Rc<Vec<String>>),
     Error(String),
+    /// A file in an archive still being read, off the UI thread (see
+    /// `read_archive_file`).
+    Loading,
 }
 
 impl PreviewContent {
@@ -139,6 +144,22 @@ pub fn build_preview(pane: &Pane) -> PreviewContent {
         return PreviewContent::Empty;
     };
 
+    // Inside an archive, from it — except ".." at its top, which is the
+    // directory on disk it's in.
+    if pane.in_archive() {
+        let Some((archive, inner)) = pane.selected_inner() else {
+            return match list_dir(pane.real_dir(), pane.hide_hidden) {
+                Ok(entries) => PreviewContent::Directory(entries),
+                Err(err) => PreviewContent::Error(err.to_string()),
+            };
+        };
+        return if entry.is_dir {
+            PreviewContent::Directory(list_archive_dir(archive, &inner, pane.hide_hidden))
+        } else {
+            read_archive_file(archive, &inner)
+        };
+    }
+
     let Some(path) = pane.preview_target() else {
         return PreviewContent::Empty;
     };
@@ -194,6 +215,146 @@ fn read_file(path: &Path, meta: &fs::Metadata) -> PreviewContent {
     content
 }
 
+/// The file in an archive last previewed: which archive (held, so it can't
+/// be another one at the same address), the path in it, and what it showed.
+type CachedArchiveFile = ((Arc<Archive>, String), PreviewContent);
+
+thread_local! {
+    /// Like `LAST_FILE`, for a file in an archive — failures kept too: a
+    /// gzipped tar is read from its start to get at a file, which isn't
+    /// something to do again on every redraw. An archive that changes is
+    /// indexed anew, so a new `Arc`, and read again.
+    static LAST_ARCHIVE_FILE: RefCell<Option<CachedArchiveFile>> = const { RefCell::new(None) };
+}
+
+/// A file in an archive being read for the preview: which one, and the
+/// thread reading it.
+struct ArchiveRead {
+    archive: Arc<Archive>,
+    inner: String,
+    reading: Background<Vec<u8>>,
+}
+
+impl ArchiveRead {
+    fn is_of(&self, archive: &Arc<Archive>, inner: &str) -> bool {
+        Arc::ptr_eq(&self.archive, archive) && self.inner == inner
+    }
+}
+
+thread_local! {
+    /// The read under way, if any: only ever the one the preview last
+    /// asked for — another replaces it, which cancels it.
+    static ARCHIVE_READ: RefCell<Option<ArchiveRead>> = const { RefCell::new(None) };
+}
+
+/// How long the preview waits for a file in an archive before it shows
+/// "Reading…": one in a zip, or near the start of a tar, is there by then.
+const READ_GRACE: Duration = Duration::from_millis(30);
+
+/// Whether a file in an archive is being read for the preview: the main
+/// loop then redraws more often, to show it as soon as it's there.
+pub fn is_loading() -> bool {
+    ARCHIVE_READ.with(|cell| cell.borrow().is_some())
+}
+
+/// Stops reading a file in an archive for the preview unless it's the one
+/// at `target` (a pane's `preview_target`): the cursor has moved on, or
+/// the quick view closed (`None`).
+pub fn cancel_read_unless(target: Option<&Path>) {
+    ARCHIVE_READ.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let wanted = slot.as_ref().is_some_and(|read| {
+            target.is_some_and(|target| {
+                crate::archive::join_path(&read.archive.path, &read.inner) == target
+            })
+        });
+        if !wanted {
+            *slot = None;
+        }
+    });
+}
+
+/// The start of the file at `inner` in `archive`, read on a thread of its
+/// own — a file deep in a gzipped tar means reading through all before
+/// it. `Loading` until it's there; asked for again (every redraw), it's
+/// picked up and kept, as the last one read.
+fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
+    let cached = LAST_ARCHIVE_FILE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|((at, path), _)| Arc::ptr_eq(at, archive) && path == inner)
+            .map(|(_, content)| match content {
+                PreviewContent::Error(message) => PreviewContent::Error(message.clone()),
+                other => other.shallow_clone(),
+            })
+    });
+    if let Some(content) = cached {
+        return content;
+    }
+    let result = ARCHIVE_READ.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let read = match slot.take() {
+            Some(read) if read.is_of(archive, inner) => {
+                let result = read.reading.try_take();
+                if result.is_none() {
+                    *slot = Some(read);
+                }
+                return result;
+            }
+            // Another file's: dropped, which cancels it.
+            _ => {
+                let (from, path) = (Arc::clone(archive), inner.to_string());
+                ArchiveRead {
+                    archive: Arc::clone(archive),
+                    inner: inner.to_string(),
+                    reading: Background::spawn(move |cancel| {
+                        from.read_prefix(&path, PREVIEW_READ_LIMIT, Some(cancel))
+                    }),
+                }
+            }
+        };
+        let result = read.reading.wait(READ_GRACE);
+        if result.is_none() {
+            *slot = Some(read);
+        }
+        result
+    });
+    let Some(result) = result else {
+        return PreviewContent::Loading;
+    };
+    let size = archive
+        .list(crate::archive::parent_of(inner))
+        .and_then(|mut items| items.find(|item| item.path == inner))
+        .map_or(0, |item| item.size);
+    let content = match result {
+        Ok(buf) => content_of(buf, size),
+        Err(err) => PreviewContent::Error(format!("{err:#}")),
+    };
+    let copy = match &content {
+        PreviewContent::Error(message) => PreviewContent::Error(message.clone()),
+        other => other.shallow_clone(),
+    };
+    LAST_ARCHIVE_FILE
+        .with(|cell| *cell.borrow_mut() = Some(((Arc::clone(archive), inner.to_string()), copy)));
+    content
+}
+
+/// A directory in an archive, as `list_dir` lists one on disk.
+fn list_archive_dir(archive: &Archive, inner: &str, hide_hidden: bool) -> Vec<DirEntryPreview> {
+    let mut entries: Vec<DirEntryPreview> = archive
+        .list(inner)
+        .into_iter()
+        .flatten()
+        .filter(|item| !(hide_hidden && item.name().starts_with('.')))
+        .map(|item| DirEntryPreview {
+            name: item.name().to_string(),
+            is_dir: item.is_dir,
+        })
+        .collect();
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    entries
+}
+
 fn read_file_now(path: &Path, size: u64) -> PreviewContent {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -205,7 +366,11 @@ fn read_file_now(path: &Path, size: u64) -> PreviewContent {
         Err(err) => return PreviewContent::Error(err.to_string()),
     };
     buf.truncate(read);
+    content_of(buf, size)
+}
 
+/// The start of a file, `size` bytes in all, as the preview shows it.
+fn content_of(buf: Vec<u8>, size: u64) -> PreviewContent {
     if buf.contains(&0u8) {
         PreviewContent::Binary(size)
     } else {

@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 mod bulk_rename;
 mod clipboard;
 mod editor;
@@ -425,6 +426,8 @@ fn run(
         // and a picture being prepared shows up as soon as it's ready.
         let poll_timeout = if app.image_preview.is_loading() {
             30
+        } else if app.reading_in_background() {
+            50
         } else if app.job.is_some() {
             100
         } else if app.git_pending() {
@@ -447,6 +450,7 @@ fn run(
         app.reap_finished_children();
         app.poll_job()?;
         app.poll_git();
+        app.poll_archive()?;
         app.auto_refresh(std::time::Instant::now());
 
         if let Some(request) = app.external_request.take() {
@@ -618,7 +622,7 @@ type Decoding = (usize, bool, mpsc::Receiver<Result<image::RgbImage>>);
 
 #[cfg(target_os = "linux")]
 fn decode_in_background(pane: &pane::Pane, idx: usize, forward: bool) -> Decoding {
-    let path = pane.cwd.join(&pane.entries[idx].name);
+    let path = pane.real_dir().join(&pane.entries[idx].name);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(tty_image::decode(&path));
@@ -828,6 +832,7 @@ fn side_at(app: &App, column: u16, row: u16) -> Option<app::Side> {
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     if app.error_dialog.is_some()
         || app.job_visible
+        || app.archive_load.is_some()
         || app.help_open
         || app.logs_open
         || app.about_open
@@ -1029,6 +1034,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16) -> Result<()> {
 fn handle_paste(app: &mut App, text: &str) {
     if app.error_dialog.is_some()
         || app.job_visible
+        || app.archive_load.is_some()
         || app.help_open
         || app.logs_open
         || app.about_open
@@ -1081,6 +1087,20 @@ fn first_pasted_line(text: &str) -> (String, usize) {
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
     if app.error_dialog.is_some() {
         app.error_dialog = None;
+        return Ok(());
+    }
+
+    // "Reading archive…" until the index is there; Esc (or Enter on its
+    // Cancel) gives up on it, and F10 or Ctrl+Q gives up on it to quit.
+    if app.archive_load.is_some() {
+        let quit = code == KeyCode::F(10)
+            || (code == KeyCode::Char('q') && modifiers.contains(KeyModifiers::CONTROL));
+        if quit || matches!(code, KeyCode::Esc | KeyCode::Enter) {
+            app.cancel_archive_load();
+        }
+        if quit {
+            app.run_action(Action::Quit)?;
+        }
         return Ok(());
     }
 
@@ -1941,7 +1961,7 @@ mod tests {
         format!(
             "{:?}",
             [&app.left, &app.right].map(|pane| (
-                pane.cwd.clone(),
+                pane.shown_path(),
                 pane.selected,
                 {
                     let mut marked: Vec<_> = pane.marked.iter().cloned().collect();
@@ -2211,6 +2231,65 @@ mod tests {
                     ..
                 }
             ));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn f10_and_ctrl_q_quit_while_an_archive_is_being_read() {
+        for (code, modifiers) in [
+            (KeyCode::F(10), KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::CONTROL),
+        ] {
+            let (mut app, dir) = app_on_a_file("archive_read_quit", "", false);
+            archive::tests::zip_with(&dir.join("pack.zip"), &[("a.txt", b"a")]);
+            app.left.reload().unwrap();
+            app.left.select_name("pack.zip");
+            // An index that never comes until it's given up on.
+            app.set_indexer(Arc::new(|_: &Path, cancel: &AtomicBool| {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(fs_ops::Cancelled.into())
+            }));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.archive_load.is_some());
+            // Other keys still do nothing while it reads.
+            press(&mut app, KeyCode::F(5));
+            assert!(app.archive_load.is_some() && matches!(app.dialog, Dialog::None));
+            handle_key(&mut app, code, modifiers).unwrap();
+            // Given up on, and on to Quit as from the panels.
+            assert!(app.archive_load.is_none());
+            assert!(matches!(app.dialog, Dialog::ConfirmQuit), "{code:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            // With the editor's changes unsaved: asked about those first,
+            // as from the panels.
+            let (mut app, dir) = editing_beside_a_list("archive_read_quit_edited");
+            archive::tests::zip_with(&dir.join("pack.zip"), &[("a.txt", b"a")]);
+            press(&mut app, KeyCode::Tab);
+            app.left.reload().unwrap();
+            app.left.select_name("pack.zip");
+            app.set_indexer(Arc::new(|_: &Path, cancel: &AtomicBool| {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(fs_ops::Cancelled.into())
+            }));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.archive_load.is_some());
+            handle_key(&mut app, code, modifiers).unwrap();
+            assert!(app.archive_load.is_none());
+            assert!(
+                matches!(
+                    app.dialog,
+                    Dialog::UnsavedChanges {
+                        quit_after: true,
+                        ..
+                    }
+                ),
+                "{code:?}"
+            );
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -2615,7 +2694,10 @@ mod tests {
         state::test_dir::set(Some(config.clone()));
         let (app, dir) = pce_on("state", "a.txt", Some("x"));
         let cwd = env::current_dir().unwrap();
-        assert_eq!((&app.left.cwd, &app.right.cwd), (&cwd, &cwd));
+        assert_eq!(
+            (app.left.shown_path(), app.right.shown_path()),
+            (cwd.clone(), cwd.clone())
+        );
         app.save_state();
         assert_eq!(
             std::fs::read_to_string(config.join("last_dirs")).unwrap(),
