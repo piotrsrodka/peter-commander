@@ -2368,6 +2368,16 @@ fn fit_name(name: &str, width: usize) -> String {
     }
 }
 
+/// The command line's prompt: the directory commands run in, as just its
+/// own name on a screen 48 columns wide or less, so there's room to type.
+fn command_prompt(cwd: &Path, width: u16) -> String {
+    let shown = match cwd.file_name() {
+        Some(name) if width <= 48 => name.to_string_lossy(),
+        _ => cwd.to_string_lossy(),
+    };
+    format!("{shown}> ")
+}
+
 fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
     let cwd = match app.active {
         Side::Left => app.left.real_dir(),
@@ -2434,7 +2444,7 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
         ));
     } else {
         spans.push(Span::styled(
-            format!("{}> ", cwd.display()),
+            command_prompt(cwd, area.width),
             Style::default().fg(cwd_fg).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
@@ -2627,18 +2637,18 @@ fn draw_pane(
     // selected entry's name too, which meant it changed on every Up/Down
     // press. That per-selection detail now lives in the status footer
     // below instead, where it belongs with the rest of the file info.
-    let mut title = pane.shown_path().to_string_lossy().to_string();
-    // Inside an archive the end of the path is what says so: a path too long
-    // for the border keeps its end, as the preview's does.
-    if pane.in_archive() {
+    // A path too long for the border keeps its end (`…/src/ui`): where
+    // the pane is matters more than where that is, and inside an archive
+    // the end is what says so. The preview's title does the same.
+    let title = {
         let sort_width = if show_headers {
             0
         } else {
             pane.sort_indicator().chars().count() + 3
         };
         let width = usize::from(area.width.saturating_sub(2)).saturating_sub(sort_width);
-        title = fit_path_title(&title, width);
-    }
+        fit_path_title(&pane.shown_path().to_string_lossy(), width)
+    };
 
     // -2 for the pane's own left/right border.
     let columns = Columns::for_width(area.width.saturating_sub(2), columns_width);
@@ -4644,6 +4654,14 @@ mod tests {
         let mut widths = [6, 6];
         lend_spare_columns(&mut widths, &[8, 8]);
         assert_eq!(widths, [6, 6]);
+    }
+
+    #[test]
+    fn a_narrow_screen_prompts_with_the_directory_name_alone() {
+        let cwd = Path::new("/home/piotr/peter-commander");
+        assert_eq!(command_prompt(cwd, 49), "/home/piotr/peter-commander> ");
+        assert_eq!(command_prompt(cwd, 48), "peter-commander> ");
+        assert_eq!(command_prompt(Path::new("/"), 40), "/> ");
     }
 
     #[test]
