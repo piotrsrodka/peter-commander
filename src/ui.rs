@@ -722,11 +722,33 @@ fn draw_dialog_box(
         Style::default().fg(pal.border_fg),
     ));
 
+    // On a screen too short for the whole box, the outer pad goes first,
+    // then lines of the middle sections, so the frame, the heading and the
+    // buttons/footer stay whole.
+    let screen_height = frame.area().height;
+    let kept = fit_sections(
+        &sections.iter().map(Vec::len).collect::<Vec<_>>(),
+        screen_height.saturating_sub(2) as usize,
+    );
+    let sections: Vec<Vec<DialogLine>> = sections
+        .into_iter()
+        .zip(kept)
+        .filter(|(_, keep)| *keep > 0)
+        .map(|(mut section, keep)| {
+            section.truncate(keep);
+            section
+        })
+        .collect();
     let divider_count = sections.len().saturating_sub(1);
     let content_height: usize = sections.iter().map(Vec::len).sum();
-    let box_height = (content_height + divider_count + 2) as u16;
-    let total_height = (box_height + 2 * OUTER_PAD_Y).min(frame.area().height);
-    let height = total_height.saturating_sub(2 * OUTER_PAD_Y);
+    let box_height = ((content_height + divider_count + 2) as u16).min(screen_height);
+    let pad_y = if box_height + 2 * OUTER_PAD_Y <= screen_height {
+        OUTER_PAD_Y
+    } else {
+        0
+    };
+    let total_height = box_height + 2 * pad_y;
+    let height = box_height;
 
     let outer_area = Rect {
         x: (frame.area().width.saturating_sub(total_width)) / 2,
@@ -736,7 +758,7 @@ fn draw_dialog_box(
     };
     let area = Rect {
         x: outer_area.x + OUTER_PAD_X,
-        y: outer_area.y + OUTER_PAD_Y,
+        y: outer_area.y + pad_y,
         width,
         height,
     };
@@ -802,7 +824,8 @@ fn draw_dialog_box(
     // top border consumes row 0.
     let buf = frame.buffer_mut();
     let border_style = Style::default().fg(pal.border_fg).bg(pal.bg);
-    for row in divider_rows {
+    // Only rows inside the border: a divider never takes its place.
+    for row in divider_rows.into_iter().filter(|&row| row + 2 < height) {
         let y = area.y + 1 + row;
         if let Some(cell) = buf.cell_mut((area.x, y)) {
             cell.set_symbol("╟").set_style(border_style);
@@ -811,6 +834,34 @@ fn draw_dialog_box(
             cell.set_symbol("╢").set_style(border_style);
         }
     }
+}
+
+/// How many lines of each section (`lens`, top to bottom) fit in `room`
+/// rows, the dividers between them counted: lines go from the end of the
+/// longest section between the first and the last, which are kept to the
+/// end (only the last when there are two). A section left with no lines
+/// takes its divider with it.
+fn fit_sections(lens: &[usize], room: usize) -> Vec<usize> {
+    let mut kept = lens.to_vec();
+    let needed = |kept: &[usize]| {
+        let lines: usize = kept.iter().sum();
+        let sections = kept.iter().filter(|&&n| n > 0).count();
+        lines + sections.saturating_sub(1)
+    };
+    let last = lens.len().saturating_sub(1);
+    let protected = |idx: usize| idx == last || (idx == 0 && lens.len() >= 3);
+    while needed(&kept) > room {
+        // The longest unprotected section; then the first, then the last.
+        let pick = (0..kept.len())
+            .filter(|&idx| !protected(idx) && kept[idx] > 0)
+            .max_by_key(|&idx| (kept[idx], std::cmp::Reverse(idx)))
+            .or_else(|| (0..kept.len()).find(|&idx| kept[idx] > 0));
+        match pick {
+            Some(idx) => kept[idx] -= 1,
+            None => break,
+        }
+    }
+    kept
 }
 
 fn item_summary(items: &[(String, PathBuf)]) -> String {
@@ -3693,6 +3744,94 @@ mod tests {
             })
             .collect();
         assert!(corners.windows(2).all(|w| w[0] == w[1]), "{corners:?}");
+    }
+
+    /// The F1 box's rows (as text, the box's own cells only) on a screen
+    /// `width`x`height`, every page.
+    fn help_box_rows(width: u16, height: u16) -> Vec<Vec<String>> {
+        use crate::app::App;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new().unwrap();
+        app.help_open = true;
+        (0..HELP_PAGE_COUNT)
+            .map(|page| {
+                app.help_page = page;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                let text = buffer_text(terminal.backend().buffer());
+                let lines: Vec<&str> = text.lines().collect();
+                let top = lines.iter().position(|l| l.contains('\u{2554}')).unwrap();
+                let left = lines[top].chars().position(|c| c == '\u{2554}').unwrap();
+                let right = lines[top].chars().position(|c| c == '\u{2557}').unwrap();
+                let mut rows: Vec<String> = lines[top..]
+                    .iter()
+                    .map(|l| l.chars().skip(left).take(right - left + 1).collect())
+                    .collect();
+                // Up to the bottom border, if there is one.
+                if let Some(bottom) = rows.iter().position(|row| row.starts_with('\u{255a}')) {
+                    rows.truncate(bottom + 1);
+                }
+                rows
+            })
+            .collect()
+    }
+
+    /// Top border, heading, divider, …, divider, footer, bottom border.
+    fn assert_whole_help_box(rows: &[String]) {
+        let all = rows.join("\n");
+        let bottom = rows
+            .iter()
+            .position(|row| row.starts_with('\u{255a}'))
+            .unwrap_or_else(|| panic!("no bottom border:\n{all}"));
+        assert!(rows[bottom].ends_with('\u{255d}'), "{all}");
+        assert!(
+            rows[0].starts_with('\u{2554}') && rows[0].contains("Help"),
+            "{all}"
+        );
+        assert!(rows[1].contains(PROGRAM_NAME), "{all}");
+        assert!(rows[2].starts_with('\u{255f}'), "{all}");
+        assert!(rows[bottom - 1].contains("any other key closes"), "{all}");
+        assert!(rows[bottom - 2].starts_with('\u{255f}'), "{all}");
+        // Nothing else teed in between, and every row inside is walled.
+        for row in &rows[3..bottom - 2] {
+            assert!(
+                row.starts_with('\u{2551}') && row.ends_with('\u{2551}'),
+                "{all}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_keeps_its_frame_and_footer_on_short_screens() {
+        for height in [24, 25, 12, 7] {
+            for rows in help_box_rows(80, height) {
+                assert_whole_help_box(&rows);
+                assert!(rows.len() <= height as usize);
+            }
+        }
+        // Tall enough: every line of the tallest page, nothing cut.
+        let rows = &help_box_rows(80, 40)[0];
+        assert_whole_help_box(rows);
+        let tallest = HELP_PAGES.iter().map(|(_, l)| l.len()).max().unwrap();
+        assert_eq!(rows.len(), tallest + 6);
+    }
+
+    #[test]
+    fn short_screens_cut_the_middle_section_first() {
+        // Fits: untouched.
+        assert_eq!(fit_sections(&[1, 18, 1], 22), vec![1, 18, 1]);
+        assert_eq!(fit_sections(&[1, 18, 1], 21), vec![1, 17, 1]);
+        // The longest middle one gives way first, down to the next longest.
+        assert_eq!(fit_sections(&[1, 3, 5, 1], 11), vec![1, 3, 3, 1]);
+        assert_eq!(fit_sections(&[1, 3, 5, 1], 9), vec![1, 2, 2, 1]);
+        // Two sections: the body gives way to the buttons.
+        assert_eq!(fit_sections(&[10, 1], 5), vec![3, 1]);
+        // An emptied section takes its divider: then the first, the last.
+        assert_eq!(fit_sections(&[1, 2, 1], 3), vec![1, 0, 1]);
+        assert_eq!(fit_sections(&[2, 2, 1], 2), vec![0, 0, 1]);
+        assert_eq!(fit_sections(&[1, 2, 1], 0), vec![0, 0, 0]);
     }
 
     /// An app editing a file holding `text`, drawn on an 80x24 screen.
