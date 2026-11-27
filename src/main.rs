@@ -40,7 +40,8 @@ use crossterm::event::{
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -416,12 +417,26 @@ fn run(
             let _ = terminal.clear();
         }
 
-        terminal.draw(|frame| {
-            ui::draw(frame, &mut app);
-            if let Some(console) = &console {
-                console.adapt(frame.buffer_mut());
-            }
-        })?;
+        // One finished frame at a time: a terminal that knows synchronized
+        // updates shows nothing of a redraw until it's done, so resizing
+        // (which clears the whole screen first) doesn't flicker. Others
+        // ignore it; the Linux console is left out to be safe.
+        let sync = console.is_none();
+        if sync {
+            terminal.backend_mut().execute(BeginSynchronizedUpdate)?;
+        }
+        let drawn = terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+                if let Some(console) = &console {
+                    console.adapt(frame.buffer_mut());
+                }
+            })
+            .map(|_| ());
+        if sync {
+            terminal.backend_mut().execute(EndSynchronizedUpdate)?;
+        }
+        drawn?;
 
         // Redraw more often while a Copy/Move is running, so its progress
         // bar moves smoothly,
