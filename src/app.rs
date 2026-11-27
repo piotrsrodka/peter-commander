@@ -2922,7 +2922,8 @@ impl App {
     }
 
     /// File > Extract: the whole archive under the cursor beside it, in a
-    /// directory named after it (`foo.tar.gz` → `foo/`) — through the Copy
+    /// directory named after it (`foo.tar.gz` → `foo/`), or as the one
+    /// directory or file it holds, if that's all there is — through the Copy
     /// dialog, so the target can be changed and nothing is overwritten
     /// unasked.
     fn request_extract(&mut self) {
@@ -2944,9 +2945,17 @@ impl App {
             .file_name()
             .map(|name| crate::archive::extract_dir_name(&name.to_string_lossy()))
             .unwrap_or_default();
-        // The archive's own path stands for all of it (see
-        // `Archive::inner_of`).
-        let items = vec![(name, path)];
+        // An archive of one directory or file (as Pack makes of one) gives
+        // just that, not a directory more around it. Otherwise the archive's
+        // own path stands for all of it (see `Archive::inner_of`).
+        let top: Vec<_> = archive.list("").map(Iterator::collect).unwrap_or_default();
+        let items = match top.as_slice() {
+            [only] => vec![(
+                only.name().to_string(),
+                crate::archive::join_path(&path, only.name()),
+            )],
+            _ => vec![(name, path)],
+        };
         let dest_dir = self.active_pane_ref().real_dir().to_path_buf();
         let mut transfer = Transfer::new(DialogKind::Extract, items, dest_dir);
         transfer.from = Some(archive);
@@ -4169,9 +4178,15 @@ impl App {
             return;
         }
         // Extract goes into a directory: a file (or a link) of its name in
-        // the way is never extracted into, nor replaced.
+        // the way is never extracted into, nor replaced. (An archive of one
+        // file gives that file, asked about as Copy would.)
         if kind == DialogKind::Extract
-            && let [(name, _)] = items.as_slice()
+            && let [(name, src)] = items.as_slice()
+            && from.as_ref().is_none_or(|archive| {
+                archive
+                    .inner_of(src)
+                    .is_none_or(|inner| archive.is_dir(&inner))
+            })
             && let Ok(meta) = std::fs::symlink_metadata(dest_dir.join(name))
             && !meta.is_dir()
         {
@@ -6488,6 +6503,73 @@ mod tests {
             b"zipped top"
         );
         assert!(app.left.marked.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_gives_an_archive_of_one_directory_as_that_directory() {
+        let dir = fs_ops::test_dir("pc_test_archive_extract_one_dir");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("out")).unwrap();
+        crate::archive::tests::zip_with(
+            &dir.join("left/Zlecenie.zip"),
+            &[("Zlecenie/a.txt", b"a"), ("Zlecenie/sub/b.txt", b"b")],
+        );
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("out"));
+        select(&mut app, "Zlecenie.zip");
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        let Dialog::Transfer(transfer) = &app.dialog else {
+            panic!("the Copy dialog, as Extract");
+        };
+        assert_eq!(
+            transfer.field.text(),
+            dir.join("left/Zlecenie").display().to_string()
+        );
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("left/Zlecenie/a.txt")).unwrap(),
+            b"a"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("left/Zlecenie/sub/b.txt")).unwrap(),
+            b"b"
+        );
+        assert!(!dir.join("left/Zlecenie/Zlecenie").exists());
+        assert_eq!(app.left.selected_entry().unwrap().name, "Zlecenie");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_gives_an_archive_of_one_file_as_that_file() {
+        let dir = fs_ops::test_dir("pc_test_archive_extract_one_file");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("out")).unwrap();
+        crate::archive::tests::zip_with(&dir.join("left/notes.txt.zip"), &[("notes.txt", b"n")]);
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("out"));
+        select(&mut app, "notes.txt.zip");
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(std::fs::read(dir.join("left/notes.txt")).unwrap(), b"n");
+        assert_eq!(app.left.selected_entry().unwrap().name, "notes.txt");
+
+        // There already: asked about as Copy would, Cancel first.
+        std::fs::write(dir.join("left/notes.txt"), "mine").unwrap();
+        select(&mut app, "notes.txt.zip");
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            overwrite_conflicts(&app),
+            Some(vec!["notes.txt".to_string()])
+        );
+        assert!(app.dialog_cancel_focused, "Cancel is the default");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
