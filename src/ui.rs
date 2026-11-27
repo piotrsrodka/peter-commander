@@ -4046,6 +4046,23 @@ fn draw_about(frame: &mut Frame, classic_style: bool) {
     draw_dialog_frame(frame, classic_style, "About", sections, false);
 }
 
+/// A tile whose key and label don't fit (`needs`) gets
+/// columns from the tile with the most to spare, one at a time, while any
+/// has some — Rename and Delete before a four-letter label keeps its blank.
+fn lend_spare_columns(widths: &mut [u16], needs: &[u16]) {
+    let spare = |widths: &[u16], i: usize| widths[i].saturating_sub(needs[i]);
+    while let Some(short) = (0..widths.len()).find(|&i| widths[i] < needs[i]) {
+        let Some(lender) = (0..widths.len())
+            .filter(|&i| spare(widths, i) > 0)
+            .max_by_key(|&i| spare(widths, i))
+        else {
+            break;
+        };
+        widths[lender] -= 1;
+        widths[short] += 1;
+    }
+}
+
 fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
     // Same reasoning as draw_command_line: the 1-column indent and the
     // gaps between tiles are real painted spaces (styled with the row's
@@ -4058,13 +4075,20 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     // Same as draw_command_line: the leading indent looks off-balance once
     // the row has its own solid background (classic mode), so skip it there.
-    let indent = if app.classic_style { 0u16 } else { 1u16 };
+    // Below 80 columns the tiles need every column: no indent, no gaps,
+    // each key's number set straight after the label before it.
+    let narrow = area.width < 80;
+    let indent = if app.classic_style || narrow {
+        0u16
+    } else {
+        1u16
+    };
 
     // Spread the tiles evenly across the full width instead of packing them
     // to the left; on a narrow terminal the tail simply gets clipped, same
     // as before. A 1-column gap between tiles (not before F1) needs
     // reserving len-1 columns up front.
-    let gaps = FN_KEYS.len() as u16 - 1;
+    let gaps = if narrow { 0 } else { FN_KEYS.len() as u16 - 1 };
     let usable = area.width.saturating_sub(indent + gaps);
     let base_width = usable / FN_KEYS.len() as u16;
     let remainder = (usable % FN_KEYS.len() as u16) as usize;
@@ -4111,6 +4135,14 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         })
         .collect();
+    {
+        let needs: Vec<u16> = FN_KEYS
+            .iter()
+            .zip(&tiles)
+            .map(|(fn_key, (label, _))| (fn_key.key.len() + label.chars().count()) as u16)
+            .collect();
+        lend_spare_columns(&mut tile_widths, &needs);
+    }
 
     app.fn_key_tiles.clear();
     let mut x = area.x + indent;
@@ -4120,7 +4152,7 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
         Vec::new()
     };
     for (idx, fn_key) in FN_KEYS.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && !narrow {
             spans.push(Span::styled(" ", gap_style));
             x += 1;
         }
@@ -4161,6 +4193,9 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             },
         ));
         let label_width = tile_widths[idx].saturating_sub(fn_key.key.len() as u16) as usize;
+        // A label still too long for its tile is cut rather than pushing
+        // the keys after it off their tiles (and off the screen).
+        let label: String = label.chars().take(label_width).collect();
         spans.push(Span::styled(
             format!("{label:<label_width$}"),
             Style::default().fg(label_fg).bg(label_bg),
@@ -4428,6 +4463,48 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert_eq!(app.left_list_state.offset(), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_label_too_long_for_its_tile_borrows_from_the_most_spare() {
+        // F1Help, F2Rename, F3View, F4Edit at 7 columns each.
+        let mut widths = [7, 7, 7, 7];
+        lend_spare_columns(&mut widths, &[6, 8, 6, 6]);
+        assert_eq!(widths, [7, 8, 7, 6]);
+        // Not enough anywhere: as many as there are, then cut.
+        let mut widths = [6, 6];
+        lend_spare_columns(&mut widths, &[8, 8]);
+        assert_eq!(widths, [6, 6]);
+    }
+
+    #[test]
+    fn below_80_columns_the_key_bar_drops_its_gaps() {
+        use crate::app::App;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new().unwrap();
+        app.classic_style = false;
+        let bar = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..width)
+                .map(|x| buf[(x, 23)].symbol())
+                .collect::<String>()
+        };
+        let wide = bar(&mut app, 80);
+        assert!(wide.starts_with(" F1"), "{wide:?}");
+        assert!(wide.trim_end().ends_with(" F10Quit"), "{wide:?}");
+        let narrow = bar(&mut app, 70);
+        assert!(narrow.starts_with("F1Help F2RenameF3View"), "{narrow:?}");
+        assert!(narrow.contains("F8DeleteF9Menu"), "{narrow:?}");
+        assert!(narrow.trim_end().ends_with("F10Quit"), "{narrow:?}");
+        assert!(
+            app.fn_key_tiles
+                .windows(2)
+                .all(|t| t[0].0.right() == t[1].0.x)
+        );
     }
 
     #[test]
