@@ -22,6 +22,7 @@ use crate::pane::{Pane, SortKey};
 use crate::preview::{self, PreviewContent};
 use crate::transfer::{TextField, Transfer};
 use ratatui_image::Image;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.editor.as_ref().is_some_and(|editor| editor.full_screen) {
@@ -423,15 +424,13 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Alt+F1    Left = Right   Point left pane at right pane's dir",
             "Alt+F2    Right = Left   Point right pane at left pane's dir",
             "Alt+F/O/C Menu           Open the File/Options/Command menu",
+            "Ctrl+G    Git Changes    The repo's changes (see the Git page)",
             "",
             "Tab       Switch the active pane",
             "Up/Down   Move the selection",
             "Home/End  Jump to the top/bottom of the listing",
             "PgUp/PgDn Move by one screenful",
             "Insert    Mark/unmark the entry and move down",
-            "",
-            "In a git repo: M/A/R/?/U by changed names (a dir: under it),",
-            "ignored dimmed; branch and changes below. Settings: Git status.",
         ],
     ),
     (
@@ -500,6 +499,28 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "",
             "Links, devices and names that would land outside the target",
             "(absolute or with ..) are left out, never extracted.",
+        ],
+    ),
+    (
+        "Git",
+        &[
+            "In a git repo changed names get a letter: M modified, A added,",
+            "R renamed, D deleted, ? untracked, U conflict (a directory:",
+            "what changed under it); ignored ones are dimmed. The row below",
+            "shows the branch and the repo's changes. Settings: Git status.",
+            "",
+            "Ctrl+G    Git Changes   The pane lists the repo's changed files",
+            "          (or Command > Git Changes) under Staged, Changes and",
+            "          Untracked; a file both staged and changed is in both.",
+            "Enter     Go to file    The listing, in its directory, on it",
+            "F3        Diff          Coloured diff in the other pane:",
+            "                        staged, unstaged, or a new file added",
+            "F4        Edit          Edit the file, while it's there",
+            "Esc       Back          The listing as it was (Ctrl+G as well)",
+            "",
+            "F3 on a changed file in the listing shows its diff with HEAD.",
+            "Copy, Move, Delete and the like are greyed out in the view,",
+            "which follows git by itself every couple of seconds.",
         ],
     ),
 ];
@@ -2062,6 +2083,14 @@ mod classic {
     /// Git-ignored entries: the inactive border's darker turquoise, a step
     /// back from the file text.
     pub const GIT_IGNORED_FG: Color = INACTIVE_BORDER_FG;
+    /// A diff on the blue: DOS's light green and a softened light red,
+    /// readable without shouting; hunk headers in the darker cyan of the
+    /// inactive border, a step back from the turquoise text, and notes in
+    /// the F-key numbers' grey.
+    pub const DIFF_ADDED_FG: Color = Color::Rgb(0x55, 0xFF, 0x55);
+    pub const DIFF_REMOVED_FG: Color = Color::Rgb(0xFF, 0x87, 0x87);
+    pub const DIFF_HUNK_FG: Color = INACTIVE_BORDER_FG;
+    pub const DIFF_NOTE_FG: Color = FN_KEY_NUM_FG;
     pub const HIGHLIGHT_BG: Color = Color::Rgb(0, 170, 170);
     pub const HIGHLIGHT_FG: Color = Color::Rgb(0, 0, 0);
 
@@ -2174,6 +2203,9 @@ fn draw_pane(
     list_state: &mut ListState,
     look: PaneLook,
 ) {
+    if let Some(changes) = &pane.changes {
+        return draw_changes_pane(frame, area, pane, changes, is_active, look);
+    }
     let PaneLook {
         classic_style,
         show_totals,
@@ -2188,20 +2220,7 @@ fn draw_pane(
         .as_ref()
         .filter(|_| show_git && !pane.in_archive());
     let marks = git.and(pane.git.marks(pane.real_dir()));
-    let border_style = if classic_style {
-        let fg = if is_active {
-            classic::ACTIVE_BORDER_FG
-        } else {
-            classic::INACTIVE_BORDER_FG
-        };
-        Style::default().fg(fg).add_modifier(Modifier::BOLD)
-    } else if is_active {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
+    let border_style = pane_border_style(is_active, classic_style);
 
     // The title is just the pane's own directory — it used to fold in the
     // selected entry's name too, which meant it changed on every Up/Down
@@ -2464,17 +2483,6 @@ fn draw_pane(
     frame.render_stateful_widget(list, list_area, list_state);
 
     if show_footer {
-        let divider_y = list_area.y + list_area.height;
-        let status_y = divider_y + 1;
-        frame.render_widget(
-            Paragraph::new("─".repeat(inner.width as usize)).style(border_style),
-            Rect {
-                x: inner.x,
-                y: divider_y,
-                width: inner.width,
-                height: 1,
-            },
-        );
         let status_style = match status_kind {
             StatusKind::Marked => Style::default().fg(MARKED_FG).add_modifier(Modifier::BOLD),
             // Plain text: the repo's state is worth a look, not an alarm.
@@ -2491,25 +2499,7 @@ fn draw_pane(
                 StatusKind::Marked | StatusKind::Git => Alignment::Center,
                 StatusKind::Entry => Alignment::Left,
             });
-        frame.render_widget(
-            status_paragraph,
-            Rect {
-                x: inner.x,
-                y: status_y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-
-        // Tee the divider into the pane's own left/right border, matching
-        // the dialogs' section separators.
-        let buf = frame.buffer_mut();
-        if let Some(cell) = buf.cell_mut((area.x, divider_y)) {
-            cell.set_symbol("├").set_style(border_style);
-        }
-        if let Some(cell) = buf.cell_mut((area.x + area.width.saturating_sub(1), divider_y)) {
-            cell.set_symbol("┤").set_style(border_style);
-        }
+        draw_pane_footer(frame, area, list_area, status_paragraph, border_style);
     }
 
     if show_headers {
@@ -2522,6 +2512,277 @@ fn draw_pane(
             pad,
             border_style,
         );
+    }
+}
+
+/// A pane's border: bright while it's the active one.
+fn pane_border_style(is_active: bool, classic_style: bool) -> Style {
+    if classic_style {
+        let fg = if is_active {
+            classic::ACTIVE_BORDER_FG
+        } else {
+            classic::INACTIVE_BORDER_FG
+        };
+        Style::default().fg(fg).add_modifier(Modifier::BOLD)
+    } else if is_active {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
+/// The pane's status row under the list (`list_area`), with a divider above
+/// it teed into the pane's border, as the dialogs' section separators are.
+fn draw_pane_footer(
+    frame: &mut Frame,
+    area: Rect,
+    list_area: Rect,
+    status: Paragraph,
+    border_style: Style,
+) {
+    let divider_y = list_area.y + list_area.height;
+    let row = |y| Rect {
+        x: list_area.x,
+        y,
+        width: list_area.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new("─".repeat(list_area.width as usize)).style(border_style),
+        row(divider_y),
+    );
+    frame.render_widget(status, row(divider_y + 1));
+    let buf = frame.buffer_mut();
+    if let Some(cell) = buf.cell_mut((area.x, divider_y)) {
+        cell.set_symbol("├").set_style(border_style);
+    }
+    if let Some(cell) = buf.cell_mut((area.x + area.width.saturating_sub(1), divider_y)) {
+        cell.set_symbol("┤").set_style(border_style);
+    }
+}
+
+/// A Changes view row's path, as pieces of text and whether each is dimmed:
+/// the directory part is, the file's name isn't; a rename is `old → new`.
+fn change_row_pieces(row: &crate::git_diff::ChangeRow) -> Vec<(String, bool)> {
+    let path = |path: &str, pieces: &mut Vec<(String, bool)>| {
+        // A whole directory (`newdir/`) is a name of its own.
+        let bare = path.strip_suffix('/').unwrap_or(path);
+        match bare.rfind('/') {
+            Some(idx) => {
+                pieces.push((path[..=idx].to_string(), true));
+                pieces.push((path[idx + 1..].to_string(), false));
+            }
+            None => pieces.push((path.to_string(), false)),
+        }
+    };
+    let mut pieces = Vec::new();
+    if let Some(orig) = &row.orig_path {
+        pieces.push((format!("{orig} \u{2192} "), true));
+    }
+    path(&row.path, &mut pieces);
+    pieces
+}
+
+/// `pieces` cut to `width` cells from the left, `…` first when anything
+/// went: the file's name is what stays in sight.
+fn fit_pieces_tail(pieces: Vec<(String, bool)>, width: usize) -> Vec<(String, bool)> {
+    let total: usize = pieces.iter().map(|(text, _)| text.width()).sum();
+    if total <= width {
+        return pieces;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut kept = Vec::new();
+    for (text, dim) in pieces.into_iter().rev() {
+        if room == 0 {
+            break;
+        }
+        let mut tail = String::new();
+        for c in text.chars().rev() {
+            let w = c.width().unwrap_or(0);
+            if w > room {
+                room = 0;
+                break;
+            }
+            room -= w;
+            tail.insert(0, c);
+        }
+        kept.insert(0, (tail, dim));
+    }
+    let first_dim = kept.first().is_some_and(|(_, dim)| *dim);
+    if width > 0 {
+        kept.insert(0, ("\u{2026}".to_string(), first_dim));
+    }
+    kept
+}
+
+/// Ctrl+G's Changes view in place of the pane's listing: the repo's name
+/// and branch as its title, then the Staged, Changes and Untracked groups,
+/// each under a header with its count, a row a path with its status
+/// letter. The status row is the branch line, as in the listing.
+fn draw_changes_pane(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    changes: &crate::pane::ChangesView,
+    is_active: bool,
+    look: PaneLook,
+) {
+    use crate::git_diff::Group;
+    let classic_style = look.classic_style;
+    let border_style = pane_border_style(is_active, classic_style);
+    let status = pane.git.view.as_ref().map(|view| &view.status);
+    let label = "[Git Changes]";
+    let inside = usize::from(area.width.saturating_sub(2));
+    let title = status
+        .map(|status| {
+            let name = status.root.file_name().map_or_else(
+                || status.root.to_string_lossy(),
+                |name| name.to_string_lossy(),
+            );
+            match status.branch_label(true) {
+                Some(branch) => format!("{name} ({branch})"),
+                None => name.into_owned(),
+            }
+        })
+        .unwrap_or_default();
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    if inside >= label.len() + 1 + MIN_TITLE_PATH {
+        block = block
+            .title(fit_path_title(&title, inside - label.len() - 1))
+            .title_top(
+                Line::from(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(SORT_INDICATOR_FG)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+    } else {
+        block = block.title(fit_path_title(&title, inside));
+    }
+    if classic_style {
+        block = block.style(Style::default().bg(classic::BG));
+    }
+    let inner = block.inner(area);
+    let show_footer = look.show_totals && inner.height >= 3;
+    let list_area = Rect {
+        height: inner.height - if show_footer { 2 } else { 0 },
+        ..inner
+    };
+    frame.render_widget(block, area);
+
+    let file_fg = if classic_style {
+        classic::FILE_FG
+    } else {
+        Color::Reset
+    };
+    let dim_fg = if classic_style {
+        classic::GIT_IGNORED_FG
+    } else {
+        Color::DarkGray
+    };
+    let width = usize::from(inner.width);
+    // The rows with their group headers, and where the cursor's row is.
+    let mut lines: Vec<Line> = Vec::new();
+    let mut cursor_line = None;
+    for group in Group::ALL {
+        let rows: Vec<(usize, &crate::git_diff::ChangeRow)> = changes
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.group == group)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(Span::styled(
+            fit_name(&format!(" {} ({})", group.title(), rows.len()), width),
+            Style::default()
+                .fg(SORT_INDICATOR_FG)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (idx, row) in rows {
+            let is_cursor = idx == changes.selected;
+            if is_cursor {
+                cursor_line = Some(lines.len());
+            }
+            // " M " before the path.
+            let pieces = fit_pieces_tail(change_row_pieces(row), width.saturating_sub(3));
+            let used: usize = 3 + pieces.iter().map(|(text, _)| text.width()).sum::<usize>();
+            let pad = " ".repeat(width.saturating_sub(used));
+            let line = if is_cursor && is_active {
+                let style = if classic_style {
+                    Style::default()
+                        .bg(classic::HIGHLIGHT_BG)
+                        .fg(classic::HIGHLIGHT_FG)
+                } else {
+                    Style::default().bg(Color::Blue).fg(Color::White)
+                }
+                .add_modifier(Modifier::BOLD);
+                let text: String = pieces.into_iter().map(|(text, _)| text).collect();
+                Line::from(Span::styled(format!(" {} {text}{pad}", row.letter), style))
+            } else {
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        row.letter.to_string(),
+                        Style::default().fg(git_marker_fg(row.kind, classic_style)),
+                    ),
+                    Span::raw(" "),
+                ];
+                spans.extend(pieces.into_iter().map(|(text, dim)| {
+                    Span::styled(
+                        text,
+                        Style::default().fg(if dim { dim_fg } else { file_fg }),
+                    )
+                }));
+                Line::from(spans)
+            };
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        let note = if changes.is_waiting() {
+            " Reading\u{2026}"
+        } else {
+            " No changes"
+        };
+        lines.push(Line::from(Span::styled(note, Style::default().fg(dim_fg))));
+    }
+
+    // Scrolled only as far as the cursor needs, its group's header kept in
+    // sight above the group's first row.
+    let height = usize::from(list_area.height);
+    let mut offset = changes.offset.get();
+    if let Some(at) = cursor_line {
+        let sel = changes.selected;
+        let first_in_group = sel == 0 || changes.rows[sel - 1].group != changes.rows[sel].group;
+        let top = if first_in_group { at - 1 } else { at };
+        if top < offset {
+            offset = top;
+        } else if at >= offset + height {
+            offset = at + 1 - height;
+        }
+    }
+    offset = offset.min(lines.len().saturating_sub(height));
+    changes.offset.set(offset);
+    let shown: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
+    frame.render_widget(Paragraph::new(shown), list_area);
+
+    if show_footer {
+        let text = status
+            .map(|status| status.status_line(width))
+            .unwrap_or_default();
+        let style = Style::default().fg(file_fg);
+        let status = Paragraph::new(text)
+            .style(style)
+            .alignment(Alignment::Center);
+        draw_pane_footer(frame, area, list_area, status, border_style);
     }
 }
 
@@ -2661,13 +2922,24 @@ fn draw_preview_pane(
         classic_style,
         covered,
     } = look;
-    let title = match source.selected_entry() {
-        Some(entry) if entry.name != ".." => source
+    let title = match (source.selected_change_file(), source.selected_entry()) {
+        (Some((file, _)), _) => file.to_string_lossy().to_string(),
+        (None, Some(entry)) if entry.name != ".." => source
             .shown_path()
             .join(&entry.name)
             .to_string_lossy()
             .to_string(),
         _ => source.shown_path().to_string_lossy().to_string(),
+    };
+    // A diff says which.
+    let label = match preview::diff_request(source) {
+        Some(request) if !request.path.ends_with('/') => match request.kind {
+            crate::git_diff::DiffKind::Staged => "Staged diff",
+            crate::git_diff::DiffKind::Worktree => "Diff",
+            crate::git_diff::DiffKind::Head => "Diff with HEAD",
+            crate::git_diff::DiffKind::Untracked => "New file",
+        },
+        _ => "Preview",
     };
 
     let border_style = if classic_style {
@@ -2690,7 +2962,7 @@ fn draw_preview_pane(
             .borders(Borders::ALL)
             .border_style(border_style),
         &title,
-        "Preview",
+        label,
         area.width,
     );
     if classic_style {
@@ -2769,8 +3041,15 @@ fn draw_preview_pane(
             format!("Cannot preview: {err}"),
             Style::default().fg(Color::Red),
         ))],
-        PreviewContent::Text(text_lines) => {
+        content @ (PreviewContent::Text(_) | PreviewContent::Diff(_)) => {
             is_text = true;
+            let (text_lines, classes) = match &content {
+                PreviewContent::Text(lines) => (lines.as_slice(), None),
+                PreviewContent::Diff(diff) => {
+                    (diff.lines.as_slice(), Some(diff.classes.as_slice()))
+                }
+                _ => (&[][..], None),
+            };
             let cols = inner.width as usize;
             let height = inner.height as usize;
             let wrap_at = wrap.then(|| editor::wrap_width_for(cols));
@@ -2780,6 +3059,9 @@ fn draw_preview_pane(
             // As in the editor: the current match is the selection.
             let selection = find.and_then(|find| find.text.selection());
             let find_style = |line: usize, col: usize| {
+                if let Some(classes) = classes {
+                    return diff_line_style(classes[line], classic_style, text_style);
+                }
                 let pos = Pos::new(line, col);
                 if selection.is_some_and(|(start, end)| start <= pos && pos < end) {
                     return editor_look.selected;
@@ -2854,6 +3136,27 @@ fn draw_preview_pane(
         {
             frame.set_cursor_position(cursor);
         }
+    }
+}
+
+/// A diff line's colour: muted, from the palette in use — added green,
+/// removed red, hunk headers cyan, file headers bold, notes dimmed.
+fn diff_line_style(
+    class: crate::git_diff::LineClass,
+    classic_style: bool,
+    text_style: Style,
+) -> Style {
+    use crate::git_diff::LineClass;
+    let fg = |default: Color, classic: Color| {
+        Style::default().fg(if classic_style { classic } else { default })
+    };
+    match class {
+        LineClass::FileHeader => text_style.add_modifier(Modifier::BOLD),
+        LineClass::Hunk => fg(Color::Cyan, classic::DIFF_HUNK_FG),
+        LineClass::Added => fg(Color::Green, classic::DIFF_ADDED_FG),
+        LineClass::Removed => fg(Color::Red, classic::DIFF_REMOVED_FG),
+        LineClass::Context => text_style,
+        LineClass::Note => fg(Color::DarkGray, classic::DIFF_NOTE_FG),
     }
 }
 
@@ -4913,6 +5216,81 @@ mod tests {
 
     const GIT_SAMPLE: &[u8] = b"# branch.oid abc\0# branch.head master\0# branch.ab +2 -0\0\
 1 .M N... 1 1 1 a a a.rs\0? new.txt\0! target/\0! x.log\0";
+
+    #[test]
+    fn the_changes_view_lists_groups_under_headers_and_keeps_names_in_sight() {
+        use ratatui::backend::TestBackend;
+        let dir = std::env::temp_dir().join("pc_ui_changes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = b"# branch.oid abc\0# branch.head master\0# branch.ab +2 -0\0\
+1 M. N... 1 1 1 a a a.rs\0\
+1 .M N... 1 1 1 a a very/long/directory/name/that/goes/on/file.rs\0\
+2 R. N... 1 1 1 a a R100 new.rs\0old.rs\0"
+            .to_vec();
+        for n in 0..20 {
+            bytes.extend(format!("? u{n:02}.txt\0").into_bytes());
+        }
+        let mut status = crate::git::parse_status(&bytes);
+        status.root = dir.join("myrepo");
+        let mut pane = Pane::new(dir.clone(), false).unwrap();
+        pane.git.set_view(&dir, status, "");
+        pane.open_changes();
+        let look = PaneLook {
+            classic_style: false,
+            show_totals: true,
+            show_headers: true,
+            show_git: true,
+        };
+        let draw = |pane: &Pane| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 14)).unwrap();
+            let mut state = ListState::default();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = draw(&pane);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("myrepo (master \u{2191}2)"), "{text}");
+        assert!(lines[0].contains("[Git Changes]"), "{text}");
+        assert!(lines[1].starts_with("\u{2502} Staged (2)"), "{text}");
+        assert!(lines[2].starts_with("\u{2502} M a.rs"), "{text}");
+        assert!(lines[3].contains("R old.rs \u{2192} new.rs"), "{text}");
+        assert!(lines[4].contains(" Changes (1)"), "{text}");
+        // A long path keeps its end.
+        assert!(
+            lines[5].contains(" M \u{2026}") && lines[5].contains("on/file.rs"),
+            "{text}"
+        );
+        assert!(lines[6].contains(" Untracked (20)"), "{text}");
+        assert!(lines[12].contains("master \u{2191}2 \u{b7} 2 M"), "{text}");
+        // Down to the last row and back up: the first header is in sight.
+        pane.move_to_bottom();
+        let text = draw(&pane);
+        assert!(text.contains("? u19.txt"), "{text}");
+        assert!(!text.contains("Staged"), "{text}");
+        pane.move_to_top();
+        let text = draw(&pane);
+        assert!(
+            text.lines().nth(1).unwrap().contains("Staged (2)"),
+            "{text}"
+        );
+        // The first Untracked row brings its header along.
+        let first_untracked = 3;
+        pane.move_to_bottom();
+        draw(&pane);
+        for _ in 0..first_untracked {
+            pane.move_up();
+        }
+        pane.changes.as_mut().unwrap().selected = first_untracked;
+        let text = draw(&pane);
+        assert!(
+            text.lines().nth(1).unwrap().contains("Untracked (20)"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The row (as text) holding `name`, and its cells.
     fn row_with(buf: &Buffer, name: &str) -> (String, u16) {

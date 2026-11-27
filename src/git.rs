@@ -80,6 +80,9 @@ pub struct Change {
     pub worktree: char,
     /// Where a renamed or copied path came from.
     pub orig_path: Option<String>,
+    /// The object id in the index (empty where there's none): staging a
+    /// part of a file that stays `MM` changes this and nothing else.
+    pub index_oid: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -134,6 +137,10 @@ impl RepoStatus {
         let mut counts: HashMap<Kind, usize> = HashMap::new();
         for change in self.changes.values() {
             *counts.entry(change.kind).or_default() += 1;
+            // A staged removal of a file that's still there: untracked too.
+            if change.kind != Kind::Untracked && change.worktree == '?' {
+                *counts.entry(Kind::Untracked).or_default() += 1;
+            }
         }
         Kind::COUNTER_ORDER
             .into_iter()
@@ -372,6 +379,7 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
                         index,
                         worktree,
                         orig_path: None,
+                        index_oid: parts[6].to_string(),
                     };
                     insert(&mut status.changes, parts[7], change);
                 }
@@ -388,6 +396,7 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
                         index,
                         worktree,
                         orig_path: orig,
+                        index_oid: parts[6].to_string(),
                     };
                     insert(&mut status.changes, parts[8], change);
                 }
@@ -401,6 +410,7 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
                         index,
                         worktree,
                         orig_path: None,
+                        index_oid: String::new(),
                     };
                     insert(&mut status.changes, parts[9], change);
                 }
@@ -411,6 +421,7 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
                     index: '?',
                     worktree: '?',
                     orig_path: None,
+                    index_oid: String::new(),
                 };
                 insert(&mut status.changes, rest, change);
             }
@@ -455,14 +466,25 @@ fn kind_of(x: char, y: char, renamed: bool) -> Kind {
     }
 }
 
-/// A path listed twice (`git rm --cached` gives both a deletion and an
-/// untracked file) keeps the stronger of the two.
+/// A path listed twice: `git rm --cached` gives both a staged deletion and
+/// an untracked file, which become one change — the tracked one, with `?`
+/// for its work tree letter, so both show (counted as both too). Otherwise
+/// the stronger of the two stays.
 fn insert(changes: &mut BTreeMap<String, Change>, path: &str, change: Change) {
-    match changes.get(path) {
-        Some(old) if old.kind >= change.kind => {}
-        _ => {
-            changes.insert(path.to_string(), change);
+    let Some(old) = changes.get_mut(path) else {
+        changes.insert(path.to_string(), change);
+        return;
+    };
+    match (old.kind == Kind::Untracked, change.kind == Kind::Untracked) {
+        (false, true) => old.worktree = '?',
+        (true, false) => {
+            *old = Change {
+                worktree: '?',
+                ..change
+            }
         }
+        _ if change.kind > old.kind => *old = change,
+        _ => {}
     }
 }
 
@@ -502,6 +524,8 @@ pub struct PaneGit {
     /// The directory this was asked for; its entries' marks only hold
     /// while the pane is still there.
     pub dir: PathBuf,
+    /// That directory's path from the repo root (`""` or ending in `/`).
+    pub prefix: String,
     pub status: Arc<RepoStatus>,
     pub marks: DirMarks,
 }
@@ -539,6 +563,7 @@ pub fn query(dir: &Path) -> Option<PaneGit> {
     let marks = status.marks_for(&prefix);
     Some(PaneGit {
         dir: dir.to_path_buf(),
+        prefix,
         status: Arc::new(status),
         marks,
     })
@@ -604,6 +629,11 @@ pub struct GitState {
     /// The directory last asked about.
     asked_for: Option<PathBuf>,
     pending: Option<Pending>,
+    /// Goes up whenever the repo's status comes out different from the
+    /// one before: what's shown from it (a diff) is then out of date.
+    pub generation: u64,
+    /// When the last `git status` finished.
+    finished_at: Option<Instant>,
 }
 
 impl GitState {
@@ -614,6 +644,12 @@ impl GitState {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Nothing running, and the last answer this old (or none yet): for
+    /// asking again now and then while the Changes view is open.
+    pub fn idle_for(&self, at_least: Duration) -> bool {
+        self.pending.is_none() && self.finished_at.is_none_or(|at| at.elapsed() >= at_least)
     }
 
     /// No status yet, but one is on its way for what looks like a repo.
@@ -632,8 +668,17 @@ impl GitState {
         }
         if let Some(pending) = self.pending.take_if(|p| p.handle.is_finished()) {
             let result = pending.handle.join().ok().flatten();
+            self.finished_at = Some(Instant::now());
             // One for a directory already left is of no use.
             if pending.dir == cwd {
+                let same = match (&self.view, &result) {
+                    (Some(old), Some(new)) => old.status == new.status,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    self.generation += 1;
+                }
                 self.view = result;
             }
         } else if self
@@ -684,9 +729,11 @@ impl GitState {
         let marks = status.marks_for(prefix);
         self.view = Some(PaneGit {
             dir: dir.to_path_buf(),
+            prefix: prefix.to_string(),
             status: Arc::new(status),
             marks,
         });
+        self.generation += 1;
         self.asked_for = Some(dir.to_path_buf());
         self.dirty = false;
     }
@@ -742,6 +789,7 @@ mod tests {
             Some("old.txt")
         );
         assert!(!status.changes.contains_key("old.txt"));
+        assert_eq!(status.changes["src/a.rs"].index_oid, "789819");
         assert_eq!(status.ignored.len(), 4);
         assert!(status.ignored.contains("target/"));
     }
@@ -864,9 +912,22 @@ u UU N... 1 1 1 1 a a a x.rs\0u UU N... 1 1 1 1 a a a y.rs\0? n\0",
     }
 
     #[test]
-    fn a_staged_removal_of_a_kept_file_keeps_the_deletion() {
-        let status = parse_status(b"1 D. N... 100644 000000 000000 aaa 000 f\0? f\0");
-        assert_eq!(status.changes["f"].kind, Kind::Deleted);
+    fn a_staged_removal_of_a_kept_file_is_both_deleted_and_untracked() {
+        for bytes in [
+            &b"1 D. N... 100644 000000 000000 aaa 000 f\0? f\0"[..],
+            // `\x31` is the next record's `1`, after the NUL.
+            &b"? f\0\x31 D. N... 100644 000000 000000 aaa 000 f\0"[..],
+        ] {
+            let status = parse_status(bytes);
+            let change = &status.changes["f"];
+            // The marker stays the deletion; the letters keep both.
+            assert_eq!(change.kind, Kind::Deleted);
+            assert_eq!((change.index, change.worktree), ('D', '?'));
+            assert_eq!(
+                status.counts(),
+                vec![(Kind::Deleted, 1), (Kind::Untracked, 1)]
+            );
+        }
     }
 
     #[test]

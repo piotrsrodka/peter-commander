@@ -350,6 +350,10 @@ pub struct PreviewFind {
     source: std::rc::Rc<Vec<String>>,
 }
 
+/// What the quick view is of: a path, and in the Changes view the group its
+/// row is in.
+type PreviewKey = (PathBuf, Option<crate::git_diff::Group>);
+
 /// What the other pane showed before F4 put the editor there, brought back
 /// when it closes: typically F3's quick view of the same file, scrolled
 /// where it was.
@@ -473,7 +477,7 @@ pub struct App {
     /// The path the preview was last built for, so a change in selection
     /// (arrow keys, entering a directory, cd, ...) can reset the scroll
     /// position for the newly previewed entry.
-    last_preview_target: Option<PathBuf>,
+    last_preview_target: Option<PreviewKey>,
     /// Pictures for the quick-view pane.
     pub image_preview: ImagePreview,
     /// Whether F3 (View) shows the internal quick preview or shells out to
@@ -965,6 +969,21 @@ impl App {
             return false;
         }
 
+        // The Changes view: Enter goes to the file, F3 shows its diff, F4
+        // edits it while it's there.
+        if let Some(changes) = &self.active_pane_ref().changes {
+            match action {
+                Action::Open | Action::View => return changes.selected_row().is_some(),
+                Action::Edit => {
+                    return self
+                        .active_pane_ref()
+                        .selected_change_file()
+                        .is_some_and(|(file, _)| file.is_file());
+                }
+                _ => {}
+            }
+        }
+
         match action {
             // Also enabled for executables: Open runs `open_selected`,
             // which already runs them directly (same as pressing Enter),
@@ -1011,6 +1030,7 @@ impl App {
             | Action::ShowTerminal
             | Action::ShowLogs
             | Action::OpenEditor
+            | Action::GitChanges
             | Action::Quit => true,
         }
     }
@@ -1381,10 +1401,19 @@ impl App {
     /// Called once per input loop iteration rather than at every individual
     /// call site that can move the selection, so nothing is missed.
     pub fn sync_preview_scroll(&mut self) {
-        let target = self.active_pane_ref().preview_target();
+        let pane = self.active_pane_ref();
+        let target = pane.preview_target();
         // A file in an archive still being read for a preview that's moved
-        // on, or closed, is read no further.
+        // on, or closed, is read no further; a diff neither.
         preview::cancel_read_unless(target.as_deref().filter(|_| self.quick_view));
+        let diff = preview::diff_request(pane);
+        preview::cancel_diff_unless(diff.as_ref().filter(|_| self.quick_view));
+        // In the Changes view a path can have two rows (staged, and
+        // changed since), each with its own diff.
+        let target = match pane.selected_change_file() {
+            Some((file, group)) => Some((file, Some(group))),
+            None => target.map(|target| (target, None)),
+        };
         if target != self.last_preview_target {
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
@@ -1432,8 +1461,12 @@ impl App {
             return;
         }
         let enabled = self.git_status;
+        let mut lost = false;
         for pane in [&mut self.left, &mut self.right] {
-            pane.poll_git(enabled);
+            lost |= pane.poll_git(enabled);
+        }
+        if lost {
+            self.notice_when_free("Not a git repository".to_string());
         }
     }
 
@@ -1846,6 +1879,10 @@ impl App {
     ///   change it. F5 copies out of it.
     /// - With the other pane inside an archive: Copy, Move and Extract,
     ///   which would write into it.
+    /// - In the Changes view (Ctrl+G), which lists paths across the repo,
+    ///   not the directory: what works on the listing, its marks or its
+    ///   sort; and from the other pane, Copy, Move and Extract into the
+    ///   directory it hides.
     pub fn ruled_out(&self, action: Action) -> Option<String> {
         let targets_other_pane = matches!(action, Action::Copy | Action::Move | Action::Extract);
         if (self.editor.is_some() || self.quick_view) && targets_other_pane {
@@ -1885,6 +1922,34 @@ impl App {
             let verb = action.label();
             return Some(format!(
                 "{verb}: the other pane is inside an archive, which is read-only"
+            ));
+        }
+        let on_listing = changes_pane
+            || targets_other_pane
+            || matches!(
+                action,
+                Action::Copy
+                    | Action::SelectFile
+                    | Action::SelectFiles
+                    | Action::UnselectFiles
+                    | Action::InvertSelection
+                    | Action::QuickSearch
+                    | Action::SortByName
+                    | Action::SortByExtension
+                    | Action::SortBySize
+                    | Action::SortByDate
+            );
+        // F4 edits the file a row is of, while it's there.
+        if self.active_pane_ref().in_changes() && on_listing && action != Action::Edit {
+            let verb = action.label();
+            return Some(format!(
+                "{verb} works on the file list: Esc or Ctrl+G goes back to it"
+            ));
+        }
+        if self.inactive_pane_ref().in_changes() && targets_other_pane {
+            let verb = action.label();
+            return Some(format!(
+                "{verb} needs the other pane, which shows Git Changes: close them there first (Ctrl+G)"
             ));
         }
         None
@@ -2045,6 +2110,10 @@ impl App {
         match action {
             Action::Open => self.open_selected()?,
             Action::Rename if self.editor_has_focus() => self.request_rename_edited_file(),
+            // A row of the Changes view, beside the editor or not.
+            Action::Edit if !self.editor_has_focus() && self.active_pane_ref().in_changes() => {
+                self.edit_change()
+            }
             // The file list has the keyboard beside the editor: F3 closes
             // the editor for the quick view, F4 opens (or goes back to) the
             // file under the cursor, and Copy/Move, whose target is the
@@ -2089,6 +2158,7 @@ impl App {
             Action::ShowTerminal => self.request_reveal_terminal(),
             Action::ShowLogs => self.logs_open = true,
             Action::About => self.about_open = true,
+            Action::GitChanges => self.toggle_changes(),
             Action::QuickSearch => {
                 self.quick_search = Some(String::new());
             }
@@ -2272,6 +2342,10 @@ impl App {
     /// exFAT, NTFS mounts) mark every file executable. Anything else does
     /// nothing, same as before.
     pub fn open_selected(&mut self) -> Result<()> {
+        if self.active_pane_ref().in_changes() {
+            self.go_to_change();
+            return Ok(());
+        }
         if self.show_image_on_console() {
             return Ok(());
         }
@@ -2560,7 +2634,7 @@ impl App {
 
     fn leave_for_quick_view(&mut self) {
         self.drop_editor();
-        if self.active_pane_ref().selected_entry().is_some() {
+        if self.has_preview_subject() {
             self.quick_view = true;
             self.preview_focus = false;
             self.preview_scroll = 0;
@@ -2753,8 +2827,9 @@ impl App {
             return;
         }
         // A file in an archive isn't on disk for a pager to read: it's
-        // always the built-in view there.
-        if !self.internal_preview && !self.active_pane_ref().in_archive() {
+        // always the built-in view there, as a diff is.
+        let pane = self.active_pane_ref();
+        if !self.internal_preview && !pane.in_archive() && !pane.in_changes() {
             self.request_external(ExternalRequest::View, "view");
             return;
         }
@@ -2764,11 +2839,120 @@ impl App {
             self.preview_find = None;
             return;
         }
-        if self.active_pane_ref().selected_entry().is_none() {
+        if !self.has_preview_subject() {
             return;
         }
         self.quick_view = true;
         self.preview_scroll = 0;
+    }
+
+    /// Whether the active pane has something under its cursor for the
+    /// quick view to show: an entry, or a row of the Changes view.
+    fn has_preview_subject(&self) -> bool {
+        let pane = self.active_pane_ref();
+        match &pane.changes {
+            Some(changes) => changes.selected_row().is_some(),
+            None => pane.selected_entry().is_some(),
+        }
+    }
+
+    /// Ctrl+G (Command > Git Changes): the active pane lists the repo's
+    /// changes, or goes back to its directory. Outside a repo (or with
+    /// git off, or in an archive) a note says why not.
+    fn toggle_changes(&mut self) {
+        self.end_quick_search();
+        let git_status = self.git_status;
+        let pane = self.active_pane();
+        if pane.in_changes() {
+            pane.close_changes();
+            return;
+        }
+        let note = if !git_status {
+            Some("Git Changes needs git status: turn it on in Settings (Ctrl+S)")
+        } else if pane.in_archive() {
+            Some("Not a git repository: this is inside an archive")
+        } else if pane.git.view.is_none() && !pane.git.is_pending() {
+            Some("Not a git repository")
+        } else {
+            None
+        };
+        match note {
+            Some(note) => self.set_notice(note.to_string()),
+            None => pane.open_changes(),
+        }
+    }
+
+    /// Enter in the Changes view: back to the listing, in the directory of
+    /// the file under the cursor, on it. A deleted file's directory (or
+    /// the nearest one still there) is shown, saying the file is gone.
+    fn go_to_change(&mut self) {
+        let pane = self.active_pane_ref();
+        let (Some(row), Some(root)) = (pane.selected_change(), pane.repo_root()) else {
+            return;
+        };
+        let shown = row.path.clone();
+        let file = root.join(row.bare_path());
+        let root = root.to_path_buf();
+        let exists = std::fs::symlink_metadata(&file).is_ok();
+        let Some(mut dir) = file.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        while !dir.is_dir() && dir.starts_with(&root) && dir != root {
+            let Some(up) = dir.parent() else { break };
+            dir = up.to_path_buf();
+        }
+        let pane = self.active_pane();
+        pane.close_changes();
+        let moved = if fs_ops::is_same_path(pane.real_dir(), &dir) {
+            None
+        } else {
+            match pane.change_dir(&dir) {
+                Ok(message) => message,
+                Err(err) => Some(format!("Cannot open directory: {err:#}")),
+            }
+        };
+        if let Some(message) = moved {
+            self.set_error(message);
+            return;
+        }
+        if exists {
+            if let Some(name) = file.file_name() {
+                let name = name.to_string_lossy().into_owned();
+                self.active_pane().select_name(&name);
+            }
+        } else {
+            self.set_notice(format!("{shown} is deleted: showing where it was"));
+        }
+    }
+
+    /// F4 in the Changes view: the file under the cursor in the editor,
+    /// while there's one on disk.
+    fn edit_change(&mut self) {
+        let Some((file, _)) = self.active_pane_ref().selected_change_file() else {
+            return;
+        };
+        if !file.is_file() {
+            let what = if file.is_dir() {
+                "a directory"
+            } else {
+                "deleted"
+            };
+            self.set_notice(format!("Cannot edit {}: it is {what}", file.display()));
+            return;
+        }
+        if !self.builtin_editor {
+            self.external_request = Some(ExternalRequest::Edit(file));
+            return;
+        }
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.path == file || fs_ops::is_same_path(&editor.path, &file))
+        {
+            self.list_focus = false;
+            return;
+        }
+        self.edit_path(file);
     }
 
     /// On a bare Linux console, queues the full-screen viewer for the selected
@@ -3796,7 +3980,9 @@ impl App {
             self.quick_view = false;
             self.preview_focus = false;
             self.preview_find = None;
+            return;
         }
+        self.active_pane().close_changes();
     }
 
     pub fn command_line_clear(&mut self) {
@@ -5826,5 +6012,214 @@ mod tests {
         assert_eq!(parse_cd_argument("cdiff a b"), None);
         assert_eq!(parse_cd_argument("ls -la"), None);
         assert_eq!(parse_cd_argument("echo cd"), None);
+    }
+
+    /// A repo-ish directory and an app on it whose left pane has a status
+    /// as git would give it — never asked of git itself: no `poll_git`.
+    fn app_in_repo(name: &str) -> (App, PathBuf) {
+        let base = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "top.txt", "new.txt", "same.txt"] {
+            std::fs::write(base.join(file), "x\n").unwrap();
+        }
+        let mut app = app_with_panes(&base, &base);
+        let mut status = crate::git::parse_status(
+            b"# branch.oid abc\0# branch.head main\0\
+1 .M N... 1 1 1 a a src/a.rs\0\
+1 MM N... 1 1 1 a a src/b.rs\0\
+1 M. N... 1 1 1 a a top.txt\0\
+1 .D N... 1 1 0 a a gone/x.rs\0\
+1 D. N... 1 0 0 a 0 same.txt\0\
+? same.txt\0\
+? new.txt\0",
+        );
+        status.root = base.clone();
+        app.left.git.set_view(&base, status, "");
+        (app, base)
+    }
+
+    fn change_rows(app: &App) -> Vec<String> {
+        app.left
+            .changes
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| format!("{:?} {} {}", row.group, row.letter, row.path))
+            .collect()
+    }
+
+    fn select_change(app: &mut App, group: crate::git_diff::Group, path: &str) {
+        let changes = app.left.changes.as_mut().unwrap();
+        changes.selected = changes
+            .rows
+            .iter()
+            .position(|row| row.group == group && row.path == path)
+            .unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_lists_the_changes_and_esc_goes_back_to_the_same_place() {
+        let (mut app, base) = app_in_repo("pc_test_changes_toggle");
+        select(&mut app, "top.txt");
+        let listed_at = app.left.selected;
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(app.left.in_changes());
+        assert_eq!(
+            change_rows(&app),
+            [
+                "Staged D same.txt",
+                "Staged M src/b.rs",
+                "Staged M top.txt",
+                "Changes D gone/x.rs",
+                "Changes M src/a.rs",
+                "Changes M src/b.rs",
+                "Untracked ? new.txt",
+                "Untracked ? same.txt",
+            ]
+        );
+        // The keys move through the rows, not the listing behind them.
+        app.left.move_down();
+        app.left.move_to_bottom();
+        app.left.toggle_mark_selected();
+        assert_eq!(app.left.changes.as_ref().unwrap().selected, 7);
+        assert_eq!(app.left.selected, listed_at);
+        assert!(app.left.marked.is_empty());
+        assert!(app.left.selected_entry().is_none());
+        assert!(app.left.marked_items().is_empty());
+        // What works on the listing is greyed out, and only says so.
+        for action in [
+            Action::Copy,
+            Action::Move,
+            Action::Delete,
+            Action::Rename,
+            Action::MkDir,
+            Action::QuickSearch,
+            Action::SortBySize,
+            Action::SelectFiles,
+        ] {
+            assert!(!app.action_enabled(action), "{action:?}");
+        }
+        assert!(app.action_enabled(Action::View));
+        assert!(app.action_enabled(Action::Edit), "new.txt is there");
+        app.run_action(Action::Delete).unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.error_dialog.take().unwrap().contains("Ctrl+G"));
+        // The other pane can't copy into the directory it hides either.
+        app.active = Side::Right;
+        assert!(!app.action_enabled(Action::Copy));
+        assert!(app.ruled_out(Action::Copy).unwrap().contains("Git Changes"));
+        app.active = Side::Left;
+        // F3 shows the diff in the quick view; Esc closes it first.
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view);
+        app.escape();
+        assert!(!app.quick_view && app.left.in_changes());
+        app.escape();
+        assert!(!app.left.in_changes());
+        assert_eq!(app.left.selected, listed_at);
+        assert_eq!(app.left.real_dir(), base);
+        // Ctrl+G again closes it too.
+        app.run_action(Action::GitChanges).unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.left.in_changes());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn enter_on_a_change_goes_to_its_file() {
+        use crate::git_diff::Group;
+        let (mut app, base) = app_in_repo("pc_test_changes_enter");
+        app.run_action(Action::GitChanges).unwrap();
+        select_change(&mut app, Group::Changes, "src/a.rs");
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_changes());
+        assert!(fs_ops::is_same_path(app.left.real_dir(), &base.join("src")));
+        assert_eq!(app.left.selected_entry().unwrap().name, "a.rs");
+        assert!(app.error_dialog.is_none());
+
+        // A deleted file in a directory gone too: the nearest one there,
+        // with a note.
+        app.left.change_dir(&base).unwrap();
+        let mut status = (*app.left.git.view.as_ref().unwrap().status).clone();
+        status.root = base.clone();
+        app.left.git.set_view(&base, status, "");
+        app.run_action(Action::GitChanges).unwrap();
+        select_change(&mut app, Group::Changes, "gone/x.rs");
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_changes());
+        assert!(fs_ops::is_same_path(app.left.real_dir(), &base));
+        assert!(
+            app.error_dialog
+                .take()
+                .unwrap()
+                .contains("gone/x.rs is deleted")
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_outside_a_repo_says_so_and_a_move_closes_the_view() {
+        let (mut app, base) = app_in_repo("pc_test_changes_norepo");
+        app.right.git = Default::default();
+        app.active = Side::Right;
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.right.in_changes());
+        assert_eq!(
+            app.error_dialog.take().as_deref(),
+            Some("Not a git repository")
+        );
+        assert!(app.error_dialog_is_notice);
+        app.git_status = false;
+        app.active = Side::Left;
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.left.in_changes());
+        assert!(app.error_dialog.take().unwrap().contains("Settings"));
+        app.git_status = true;
+        // Changing directory (cd, Alt+F1…) leaves the view.
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(app.left.in_changes());
+        app.left.change_dir(Path::new("src")).unwrap();
+        assert!(!app.left.in_changes());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn f3_shows_the_diff_for_the_row_and_for_a_changed_file_in_the_listing() {
+        use crate::git_diff::{DiffKind, Group};
+        let (mut app, base) = app_in_repo("pc_test_changes_diff");
+        let request = |app: &App| {
+            preview::diff_request(&app.left).map(|request| (request.kind, request.path))
+        };
+        // In the listing: a changed file against HEAD; a new one, an
+        // unchanged one and a directory as before.
+        select(&mut app, "top.txt");
+        assert_eq!(request(&app), Some((DiffKind::Head, "top.txt".into())));
+        for name in ["new.txt", "same.txt", "src"] {
+            select(&mut app, name);
+            assert_eq!(request(&app), None, "{name}");
+        }
+        // In the Changes view, each group its own; an MM file has two.
+        app.run_action(Action::GitChanges).unwrap();
+        app.quick_view = true;
+        select_change(&mut app, Group::Staged, "src/b.rs");
+        assert_eq!(request(&app), Some((DiffKind::Staged, "src/b.rs".into())));
+        app.sync_preview_scroll();
+        app.preview_scroll = 5;
+        select_change(&mut app, Group::Changes, "src/b.rs");
+        assert_eq!(request(&app), Some((DiffKind::Worktree, "src/b.rs".into())));
+        app.sync_preview_scroll();
+        assert_eq!(app.preview_scroll, 0, "another row, another diff");
+        select_change(&mut app, Group::Untracked, "new.txt");
+        assert_eq!(request(&app), Some((DiffKind::Untracked, "new.txt".into())));
+        // An untracked file's diff is read from it, no git needed.
+        match settled_preview(&app) {
+            preview::PreviewContent::Diff(diff) => {
+                assert_eq!(diff.lines, ["new file: new.txt", "@@ -0,0 +1,1 @@", "+x"]);
+            }
+            _ => panic!("not a diff"),
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

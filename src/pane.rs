@@ -7,6 +7,8 @@ use std::time::SystemTime;
 use anyhow::Result;
 
 use crate::archive::{self, Archive};
+use crate::git::RepoStatus;
+use crate::git_diff::{self, ChangeRow, Group};
 
 /// Whether `path` counts as "executable" — the same thing Enter checks to
 /// decide whether to run it. On Unix this is the permission bit; Windows
@@ -213,6 +215,68 @@ impl Location {
     }
 }
 
+/// Ctrl+G: the repo's changes listed in the pane instead of its directory,
+/// as VS Code's Source Control lists them (see `git_diff::change_rows`).
+/// The directory listing stays as it was behind it, cursor and all, for
+/// Esc to go back to.
+#[derive(Debug, Default)]
+pub struct ChangesView {
+    pub rows: Vec<ChangeRow>,
+    /// Into `rows`; the group headers between them aren't rows.
+    pub selected: usize,
+    /// The status the rows are from: a new one rebuilds them.
+    built_from: Option<Arc<RepoStatus>>,
+    /// The first row shown, kept from one frame to the next so the list
+    /// scrolls only as the cursor needs (see `ui::draw_changes_pane`).
+    pub offset: std::cell::Cell<usize>,
+}
+
+impl ChangesView {
+    /// Whether git has answered yet.
+    pub fn is_waiting(&self) -> bool {
+        self.built_from.is_none()
+    }
+
+    pub fn selected_row(&self) -> Option<&ChangeRow> {
+        self.rows.get(self.selected)
+    }
+
+    /// The rows from `status`, unless they're from it already — the
+    /// cursor on the same path in the same group if it's still there,
+    /// else where it was.
+    fn update(&mut self, status: &Arc<RepoStatus>) {
+        if self
+            .built_from
+            .as_ref()
+            .is_some_and(|built| Arc::ptr_eq(built, status))
+        {
+            return;
+        }
+        let was = self.selected_row().map(|row| (row.group, row.path.clone()));
+        self.rows = git_diff::change_rows(status);
+        self.built_from = Some(Arc::clone(status));
+        if let Some((group, path)) = was
+            && let Some(idx) = self
+                .rows
+                .iter()
+                .position(|row| row.group == group && row.path == path)
+        {
+            self.selected = idx;
+        }
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Moves the cursor by `step` rows, held to the list.
+    fn step(&mut self, step: isize) {
+        let last = self.rows.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(step).min(last);
+    }
+}
+
+/// How often the Changes view asks git again while it's open: a file saved
+/// in another directory changes nothing the pane would notice.
+const CHANGES_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug)]
 pub struct Pane {
     pub location: Location,
@@ -242,6 +306,8 @@ pub struct Pane {
     /// as it is now: it's listed from the old index until the app has a
     /// new one made in the background (`take_reindex_wanted`).
     reindex_wanted: bool,
+    /// Ctrl+G's Changes view, while it's shown instead of the listing.
+    pub changes: Option<ChangesView>,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -287,6 +353,7 @@ impl Pane {
             unlisted: false,
             git: Default::default(),
             reindex_wanted: false,
+            changes: None,
         };
         pane.reload()?;
         Ok(pane)
@@ -307,6 +374,7 @@ impl Pane {
             unlisted: true,
             git: Default::default(),
             reindex_wanted: false,
+            changes: None,
         }
     }
 
@@ -335,9 +403,78 @@ impl Pane {
     /// `GitState::poll` for the directory the pane is in. Inside an archive
     /// there's nothing for git to look at: its markers and row go, and come
     /// back on the way out.
-    pub fn poll_git(&mut self, enabled: bool) {
+    ///
+    /// The Changes view follows each new status, and asks for one now and
+    /// then while it's open. Returns `true` when it had to close because
+    /// git says there's no repo here.
+    pub fn poll_git(&mut self, enabled: bool) -> bool {
         let enabled = enabled && !self.in_archive();
+        // Git status turned off: nothing to list, and nothing to say.
+        if !enabled {
+            self.changes = None;
+        }
+        if self.changes.is_some() && self.git.idle_for(CHANGES_REFRESH) {
+            self.git.mark_dirty();
+        }
         self.git.poll(self.location.real_dir(), enabled);
+        self.sync_changes()
+    }
+
+    /// The Changes view brought up to date with the pane's git status;
+    /// `true` if it closed for want of one.
+    fn sync_changes(&mut self) -> bool {
+        let Some(changes) = &mut self.changes else {
+            return false;
+        };
+        match &self.git.view {
+            Some(view) => {
+                changes.update(&view.status);
+                false
+            }
+            None if self.git.is_pending() => false,
+            None => {
+                self.changes = None;
+                true
+            }
+        }
+    }
+
+    /// Whether the Changes view is shown in place of the listing.
+    pub fn in_changes(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    /// Ctrl+G: the Changes view, from the status there is (or the one on
+    /// its way), and a fresh status asked for.
+    pub fn open_changes(&mut self) {
+        self.changes = Some(ChangesView::default());
+        self.git.mark_dirty();
+        self.sync_changes();
+    }
+
+    /// Back to the listing, as it was.
+    pub fn close_changes(&mut self) {
+        self.changes = None;
+    }
+
+    /// The Changes view's row under the cursor.
+    pub fn selected_change(&self) -> Option<&ChangeRow> {
+        self.changes.as_ref()?.selected_row()
+    }
+
+    /// The repo's top, as git spells it, for the Changes view's paths.
+    pub fn repo_root(&self) -> Option<&Path> {
+        self.git
+            .view
+            .as_ref()
+            .map(|view| view.status.root.as_path())
+    }
+
+    /// The file on disk of the Changes view's row under the cursor (it may
+    /// be gone: a deletion), and which group the row is in.
+    pub fn selected_change_file(&self) -> Option<(PathBuf, Group)> {
+        let row = self.selected_change()?;
+        Some((self.repo_root()?.join(row.bare_path()), row.group))
     }
 
     /// Lists the pane's place again. An archive that can't be read any more
@@ -531,7 +668,7 @@ impl Pane {
     pub fn apply_sort(&mut self, key: SortKey, reversed: bool) -> Result<()> {
         self.sort_key = key;
         self.sort_reversed = reversed;
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
+        let selected_name = self.listing_entry().map(|e| e.name.clone());
         self.reload()?;
         if let Some(name) = selected_name {
             self.select_name(&name);
@@ -619,7 +756,7 @@ impl Pane {
     /// `reload`, with the cursor kept on the same entry rather than the same
     /// row — which, sorted by size or date, a file just written may leave.
     pub fn reload_keeping_selection(&mut self) -> Result<()> {
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
+        let selected_name = self.listing_entry().map(|e| e.name.clone());
         self.reload()?;
         if let Some(name) = selected_name {
             self.select_name(&name);
@@ -655,7 +792,7 @@ impl Pane {
     /// `query`, ignoring case. ".." never matches.
     pub fn find_match(&self, query: &str, start: usize, forward: bool) -> Option<usize> {
         let len = self.entries.len();
-        if len == 0 || query.is_empty() {
+        if len == 0 || query.is_empty() || self.in_changes() {
             return None;
         }
         let query = query.to_lowercase();
@@ -673,7 +810,19 @@ impl Pane {
             })
     }
 
+    /// The entry under the cursor — none while the Changes view is shown
+    /// instead: nothing that acts on the selection can then reach the
+    /// listing behind it (see `listing_entry`).
     pub fn selected_entry(&self) -> Option<&Entry> {
+        if self.in_changes() {
+            return None;
+        }
+        self.listing_entry()
+    }
+
+    /// The listing's entry under the cursor, shown or not: for keeping it
+    /// there across a reload.
+    fn listing_entry(&self) -> Option<&Entry> {
         self.entries.get(self.selected)
     }
 
@@ -705,6 +854,9 @@ impl Pane {
         let Location::Dir(dir) = &self.location else {
             return Vec::new();
         };
+        if self.in_changes() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .filter(|e| self.marked.contains(&e.name))
@@ -837,33 +989,55 @@ impl Pane {
         }
     }
 
+    // The cursor moves through the Changes view's rows while it's shown,
+    // the keys and the mouse wheel alike.
+
     pub fn move_up(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            return changes.step(-1);
+        }
         if self.selected > 0 {
             self.selected -= 1;
         }
     }
 
     pub fn move_down(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            return changes.step(1);
+        }
         if self.selected + 1 < self.entries.len() {
             self.selected += 1;
         }
     }
 
     pub fn move_to_top(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            changes.selected = 0;
+            return;
+        }
         self.selected = 0;
     }
 
     pub fn move_to_bottom(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            return changes.step(isize::MAX);
+        }
         self.selected = self.entries.len().saturating_sub(1);
     }
 
     /// PgUp: moves up roughly one screenful (`page` rows).
     pub fn move_page_up(&mut self, page: usize) {
+        if let Some(changes) = &mut self.changes {
+            return changes.step(-(page.min(isize::MAX as usize) as isize));
+        }
         self.selected = self.selected.saturating_sub(page);
     }
 
     /// PgDown: moves down roughly one screenful (`page` rows).
     pub fn move_page_down(&mut self, page: usize) {
+        if let Some(changes) = &mut self.changes {
+            return changes.step(page.min(isize::MAX as usize) as isize);
+        }
         let last = self.entries.len().saturating_sub(1);
         self.selected = (self.selected + page).min(last);
     }
@@ -913,6 +1087,8 @@ impl Pane {
         {
             self.selected = index;
         }
+        // The Changes view is of where the pane was.
+        self.changes = None;
         Ok(None)
     }
 
@@ -1398,5 +1574,28 @@ mod tests {
         assert_eq!(pane.mark_matching("*", true), 1);
         assert!(!pane.marked.contains("adir"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_changes_view_keeps_its_cursor_on_the_same_path_across_updates() {
+        let status = |bytes: &[u8]| Arc::new(crate::git::parse_status(bytes));
+        let mut view = ChangesView::default();
+        assert!(view.is_waiting());
+        view.update(&status(b"1 .M N... 1 1 1 a a a\0? b\0? c\0"));
+        assert!(!view.is_waiting());
+        view.step(1);
+        assert_eq!(view.selected_row().unwrap().path, "b");
+        // `a` committed: still on `b`, now the first row.
+        view.update(&status(b"? b\0? c\0"));
+        assert_eq!(view.selected, 0);
+        assert_eq!(view.selected_row().unwrap().path, "b");
+        // `b` gone too: the row that took its place.
+        view.update(&status(b"? c\0"));
+        assert_eq!(view.selected_row().unwrap().path, "c");
+        view.update(&status(b""));
+        assert_eq!(view.selected_row(), None);
+        view.step(-1);
+        view.step(isize::MAX);
+        assert_eq!(view.selected, 0);
     }
 }

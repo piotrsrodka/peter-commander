@@ -7,6 +7,7 @@ mod editor;
 mod editor_spec_tests;
 mod fs_ops;
 mod git;
+mod git_diff;
 mod image_preview;
 mod job;
 mod linux_console;
@@ -1368,6 +1369,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         KeyCode::Char('b') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.run_action(Action::ShowProgress)?;
         }
+        KeyCode::Char('g') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.run_action(Action::GitChanges)?;
+        }
         KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.run_action(Action::Settings)?;
         }
@@ -1751,6 +1755,35 @@ mod tests {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }
+    }
+
+    #[test]
+    fn ctrl_g_toggles_the_changes_view_and_enter_and_esc_leave_it() {
+        let base = std::env::temp_dir().join("pc_test_ctrl_g");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/a.rs"), "x").unwrap();
+        let mut app = App::new().unwrap();
+        app.left = pane::Pane::new(base.clone(), false).unwrap();
+        app.active = app::Side::Left;
+        let mut status =
+            git::parse_status(b"1 .M N... 1 1 1 a a src/a.rs\0? x\0? y\0# branch.head main\0");
+        status.root = base.clone();
+        app.left.git.set_view(&base, status, "");
+        ctrl(&mut app, 'g');
+        assert!(app.left.in_changes());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.left.in_changes());
+        ctrl(&mut app, 'g');
+        ctrl(&mut app, 'g');
+        assert!(!app.left.in_changes());
+        // Typed text and Enter: the command line comes first.
+        ctrl(&mut app, 'g');
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Enter);
+        assert!(fs_ops::is_same_path(app.left.real_dir(), &base.join("src")));
+        assert_eq!(app.left.selected_entry().unwrap().name, "a.rs");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

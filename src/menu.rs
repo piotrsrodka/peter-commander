@@ -24,6 +24,9 @@ pub enum Action {
     SortBySize,
     SortByDate,
     ShowProgress,
+    /// Command > Git Changes (Ctrl+G): the repo's changes listed in the
+    /// active pane, and back.
+    GitChanges,
     RenameSelected,
     SelectFile,
     SelectFiles,
@@ -71,6 +74,7 @@ impl Action {
             Action::SortBySize => "Sort by Size",
             Action::SortByDate => "Sort by Date",
             Action::ShowProgress => "Show Progress",
+            Action::GitChanges => "Git Changes",
             Action::RenameSelected => "Rename Selected",
             Action::SelectFile => "Select File",
             Action::SelectFiles => "Select Files",
@@ -102,6 +106,7 @@ impl Action {
             Action::ShowLogs => Some("Ctrl+L"),
             Action::Settings => Some("Ctrl+S"),
             Action::ShowProgress => Some("Ctrl+B"),
+            Action::GitChanges => Some("Ctrl+G"),
             Action::QuickSearch => Some("Ctrl+F"),
             Action::Save => Some("Ctrl+S"),
             Action::Close => Some("Esc"),
@@ -165,6 +170,7 @@ const COMMAND: MenuCategory = MenuCategory {
     items: &[
         Action::OpenEditor,
         Action::QuickSearch,
+        Action::GitChanges,
         Action::Separator,
         Action::SortByName,
         Action::SortByExtension,

@@ -70,6 +70,11 @@ cargo install peter-commander
   under it), ignored files dimmed, and in the pane's status row the branch
   with ahead/behind counts and the repo's changes (`git: master ↑2 · 5 modified ·
   2 untracked`) (Settings, on by default; needs `git` in `PATH`)
+- Git Changes (Ctrl+G, or Command > Git Changes): the pane lists the repo's
+  changed files, as VS Code's Source Control does, under Staged, Changes and
+  Untracked; F3 shows a row's diff in colour (staged, unstaged, or a new file
+  in full), Enter goes to the file in its directory, Esc goes back. F3 on a
+  changed file in the normal listing shows its diff with HEAD
 - Configurable settings: hidden files, F3 preview mode, F4 editor and its
   focus mode, trash
 

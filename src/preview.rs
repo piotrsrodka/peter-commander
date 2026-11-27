@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::archive::{Archive, Background};
 use crate::editor::{self, LineLayout};
+use crate::git_diff::{self, DiffKind, DiffRequest, DiffText};
 use crate::pane::Pane;
 
 /// How much of a file's start is read for the quick-view preview and to
@@ -45,8 +46,11 @@ pub enum PreviewContent {
     Text(Rc<Vec<String>>),
     Error(String),
     /// A file in an archive still being read, off the UI thread (see
-    /// `read_archive_file`).
+    /// `read_archive_file`), or a diff still coming (`read_diff`).
     Loading,
+    /// A changed file's diff, coloured by its lines' classes; scrolled and
+    /// wrapped as `Text` is.
+    Diff(Rc<DiffText>),
 }
 
 impl PreviewContent {
@@ -55,6 +59,16 @@ impl PreviewContent {
         match self {
             PreviewContent::Text(lines) => Some(PreviewContent::Text(Rc::clone(lines))),
             PreviewContent::Binary(size) => Some(PreviewContent::Binary(*size)),
+            PreviewContent::Diff(diff) => Some(PreviewContent::Diff(Rc::clone(diff))),
+            _ => None,
+        }
+    }
+
+    /// The lines of text there are to lay out: a text file's, or a diff's.
+    fn text_lines(&self) -> Option<&[String]> {
+        match self {
+            PreviewContent::Text(lines) => Some(lines),
+            PreviewContent::Diff(diff) => Some(&diff.lines),
             _ => None,
         }
     }
@@ -66,9 +80,8 @@ impl PreviewContent {
 
     pub fn line_count(&self) -> usize {
         match self {
-            PreviewContent::Text(lines) => lines.len(),
             PreviewContent::Directory(entries) => entries.len(),
-            _ => 0,
+            other => other.text_lines().map_or(0, <[String]>::len),
         }
     }
 
@@ -78,18 +91,16 @@ impl PreviewContent {
     /// Scroll clamping (so the last line lands at the bottom instead of
     /// getting cut off) needs this, not the count of lines.
     pub fn screen_row_count(&self, width: usize, wrap: bool) -> usize {
-        match self {
-            PreviewContent::Text(lines) if wrap => {
-                lines.iter().map(|line| rows_of(line, width).len()).sum()
-            }
+        match self.text_lines() {
+            Some(lines) if wrap => lines.iter().map(|line| rows_of(line, width).len()).sum(),
             _ => self.line_count(),
         }
     }
 
     /// The screen row at which text line `line` starts, in the same terms.
     pub fn first_row_of(&self, line: usize, width: usize, wrap: bool) -> usize {
-        match self {
-            PreviewContent::Text(lines) if wrap => lines
+        match self.text_lines() {
+            Some(lines) if wrap => lines
                 .iter()
                 .take(line)
                 .map(|line| rows_of(line, width).len())
@@ -102,8 +113,8 @@ impl PreviewContent {
     /// `first_row_of`), for keeping the same place when wrapping is
     /// switched.
     pub fn line_at_row(&self, row: usize, width: usize, wrap: bool) -> usize {
-        match self {
-            PreviewContent::Text(lines) if wrap => {
+        match self.text_lines() {
+            Some(lines) if wrap => {
                 let mut seen = 0;
                 for (idx, line) in lines.iter().enumerate() {
                     seen += rows_of(line, width).len();
@@ -120,17 +131,15 @@ impl PreviewContent {
     /// Cells the widest text line takes unwrapped: how far the preview can
     /// scroll sideways.
     pub fn widest_line(&self) -> usize {
-        match self {
-            PreviewContent::Text(lines) => lines
-                .iter()
-                .map(|line| {
-                    let layout = LineLayout::new(line, None);
-                    layout.x_of(0, layout.chars.len())
-                })
-                .max()
-                .unwrap_or(0),
-            _ => 0,
-        }
+        self.text_lines()
+            .into_iter()
+            .flatten()
+            .map(|line| {
+                let layout = LineLayout::new(line, None);
+                layout.x_of(0, layout.chars.len())
+            })
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -140,6 +149,17 @@ pub fn rows_of(line: &str, width: usize) -> Vec<usize> {
 }
 
 pub fn build_preview(pane: &Pane) -> PreviewContent {
+    // A changed file's diff, in the Changes view or the listing; a whole
+    // new directory there is listed.
+    if let Some(request) = diff_request(pane) {
+        if request.kind == DiffKind::Untracked && request.path.ends_with('/') {
+            return match list_dir(&request.file(), pane.hide_hidden) {
+                Ok(entries) => PreviewContent::Directory(entries),
+                Err(err) => PreviewContent::Error(err.to_string()),
+            };
+        }
+        return read_diff(request, pane.git.generation);
+    }
     let Some(entry) = pane.selected_entry() else {
         return PreviewContent::Empty;
     };
@@ -255,6 +275,7 @@ const READ_GRACE: Duration = Duration::from_millis(30);
 /// loop then redraws more often, to show it as soon as it's there.
 pub fn is_loading() -> bool {
     ARCHIVE_READ.with(|cell| cell.borrow().is_some())
+        || DIFF_READ.with(|cell| cell.borrow().is_some())
 }
 
 /// Stops reading a file in an archive for the preview unless it's the one
@@ -336,6 +357,129 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
     };
     LAST_ARCHIVE_FILE
         .with(|cell| *cell.borrow_mut() = Some(((Arc::clone(archive), inner.to_string()), copy)));
+    content
+}
+
+/// The diff F3 shows for what's under the pane's cursor, if it's one: a
+/// row of the Changes view, or in the listing a file git has as changed
+/// (against HEAD). A new file there, and anything unchanged, keeps the
+/// plain preview.
+pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
+    let view = pane.git.view.as_ref()?;
+    if pane.in_changes() {
+        let row = pane.selected_change()?;
+        return Some(DiffRequest {
+            root: view.status.root.clone(),
+            kind: row.diff_kind(),
+            path: row.path.clone(),
+            orig_path: row.orig_path.clone(),
+        });
+    }
+    if pane.in_archive() {
+        return None;
+    }
+    let marks = pane.git.marks(pane.real_dir())?;
+    let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
+    if marks.kind_of(&entry.name)? == crate::git::Kind::Untracked {
+        return None;
+    }
+    let path = format!("{}{}", view.prefix, entry.name);
+    let change = view.status.changes.get(&path);
+    // Removed from the index but still here, untracked: what's on disk is
+    // the file, not a deletion.
+    if change.is_some_and(|change| change.worktree == '?') {
+        return None;
+    }
+    let orig_path = change.and_then(|change| change.orig_path.clone());
+    Some(DiffRequest {
+        root: view.status.root.clone(),
+        kind: DiffKind::Head,
+        path,
+        orig_path,
+    })
+}
+
+/// A diff as asked for: the request, the status it was asked under (see
+/// `GitState::generation`), and how the file looked then — a change to
+/// either asks git again.
+type DiffKey = (DiffRequest, u64, Option<(Option<SystemTime>, u64)>);
+
+type DiffResult = Result<Rc<DiffText>, String>;
+
+thread_local! {
+    /// The diff last shown, failures too: asked for on every redraw.
+    static LAST_DIFF: RefCell<Option<(DiffKey, DiffResult)>> = const { RefCell::new(None) };
+    /// The diff being got, on a thread of its own, if any: only the one
+    /// last asked for.
+    static DIFF_READ: RefCell<Option<(DiffKey, Background<DiffText>)>> = const { RefCell::new(None) };
+}
+
+/// Stops getting a diff unless it's for `request` (the cursor moved on, or
+/// the quick view closed): what it finds is dropped, never shown.
+pub fn cancel_diff_unless(request: Option<&DiffRequest>) {
+    DIFF_READ.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|((asked, _, _), _)| Some(asked) != request)
+        {
+            *slot = None;
+        }
+    });
+}
+
+fn diff_content(result: &DiffResult) -> PreviewContent {
+    match result {
+        Ok(diff) => PreviewContent::Diff(Rc::clone(diff)),
+        Err(message) => PreviewContent::Error(message.clone()),
+    }
+}
+
+/// The diff `request` asks for, got off the UI thread: `Loading` until it's
+/// there — or, when it's the same file's diff asked again (it or the repo
+/// changed), the one shown before, so it doesn't flash.
+fn read_diff(request: DiffRequest, generation: u64) -> PreviewContent {
+    let stamp = fs::symlink_metadata(request.file())
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()));
+    let key: DiffKey = (request, generation, stamp);
+    let last = LAST_DIFF.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(at, _)| at.0 == key.0)
+            .map(|(at, result)| (*at == key, diff_content(result)))
+    });
+    if let Some((true, content)) = last {
+        return content;
+    }
+    let result = DIFF_READ.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match slot.take() {
+            Some((at, reading)) if at == key => {
+                let result = reading.try_take();
+                if result.is_none() {
+                    *slot = Some((at, reading));
+                }
+                result
+            }
+            // Another one's: dropped, which lets go of it.
+            _ => {
+                let request = key.0.clone();
+                let reading = Background::spawn(move |_| git_diff::run(&request));
+                let result = reading.wait(READ_GRACE);
+                if result.is_none() {
+                    *slot = Some((key.clone(), reading));
+                }
+                result
+            }
+        }
+    });
+    let Some(result) = result else {
+        return last.map_or(PreviewContent::Loading, |(_, content)| content);
+    };
+    let result = result.map(Rc::new).map_err(|err| format!("{err:#}"));
+    let content = diff_content(&result);
+    LAST_DIFF.with(|cell| *cell.borrow_mut() = Some((key, result)));
     content
 }
 
