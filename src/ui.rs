@@ -120,9 +120,17 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
     // -2 for the pane's own top/bottom border, and 2 more for the divider +
     // status footer row when that's on (see `draw_pane`), so PgUp/PgDn page
     // by exactly what's actually visible in the file listing.
-    let look = PaneLook::of(app);
+    let mut look = PaneLook {
+        columns_width: panes[0].width.min(panes[1].width).saturating_sub(2),
+        ..PaneLook::of(app)
+    };
+    // Down to one row for the listing, the status row (and the line above
+    // it) gives its two back; it returns, as set, once there's room.
+    let header_rows = u16::from(look.show_headers);
+    if look.show_totals && panes[0].height.saturating_sub(2 + header_rows + 2) <= 1 {
+        look.show_totals = false;
+    }
     let footer_rows = if look.show_totals { 2 } else { 0 };
-    let header_rows = if look.show_headers { 1 } else { 0 };
     app.pane_visible_lines = panes[0]
         .height
         .saturating_sub(2 + footer_rows + header_rows) as usize;
@@ -2204,8 +2212,6 @@ fn menu_border_style(classic_style: bool) -> Style {
 /// shown as separate Date and Time columns when column headers are on.
 const DATE_PART_WIDTH: usize = 8;
 const TIME_PART_WIDTH: usize = 5;
-/// Width of a formatted date/time like "20-09-26 15:57".
-const DATE_COLUMN_WIDTH: usize = DATE_PART_WIDTH + 1 + TIME_PART_WIDTH;
 /// Width the size column is right-aligned to.
 const SIZE_COLUMN_WIDTH: usize = 10;
 /// Above this, the size column shows megabytes instead of a raw byte count
@@ -2236,46 +2242,118 @@ fn format_size(bytes: u64) -> String {
         with_thousands_separators(bytes)
     }
 }
-/// Never shrink the name column below this, even on a very narrow pane —
-/// beyond this point there just isn't a sane layout, so let the line clip
-/// instead of producing a useless sliver of a name column.
-const MIN_NAME_COLUMN_WIDTH: usize = 8;
+/// Before a pane drops a column, the name column must keep at least this
+/// much: a narrower pane hides Time, then Date, then Size — whole columns,
+/// least useful first — and gives the name what they freed. 12 is the most
+/// the 80-column terminal's panes (38 cells inside) still leave the name
+/// with every column shown, so the default layout keeps all four.
+const MIN_NAME_COLUMN_WIDTH: usize = 12;
 
 /// A pane is wide enough for the Size, Date and Time columns to get a cell
 /// of margin on each side when the name column keeps at least this much.
 const WIDE_PANE_NAME_WIDTH: usize = 20;
 
-/// The margin, in cells, before the Size, Date and Time values (none
-/// after them): one where the pane is wide enough, so the values don't
-/// touch the column line on their left, and none where every cell is
-/// needed for the name.
-fn column_pad(inner_width: u16) -> usize {
-    let padded = SIZE_COLUMN_WIDTH + DATE_COLUMN_WIDTH + 2 + 3;
-    usize::from(inner_width as usize >= padded + WIDE_PANE_NAME_WIDTH)
+/// Which listing columns a pane shows and how wide its name column is,
+/// worked out once from the pane's content width (borders excluded) so the
+/// rows, the column headers, the column lines and the status line all
+/// agree. The name always shows; Size, Date and Time are dropped whole,
+/// Time first, when the pane is too narrow for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    /// The margin, in cells, before each shown Size, Date and Time value
+    /// (none after them): one where the pane is wide enough for every
+    /// column and a roomy name, so the values don't touch the column line
+    /// on their left; none where every cell is needed.
+    pad: usize,
+    /// The name column's width: whatever the shown columns leave.
+    name: usize,
+    size: bool,
+    date: bool,
+    time: bool,
 }
 
-/// How wide the name column should be so the full row (name + size + date)
-/// exactly fills `inner_width` (the pane's content width, borders already
-/// excluded) — rather than a fixed width that wastes space on a wide pane
-/// or overflows on a narrow one. `pad` is from `column_pad`.
-fn name_column_width(inner_width: u16, pad: usize) -> usize {
-    // 2 spaces, before the size column and before the date, plus the
-    // margins before the size, date and time.
-    let fixed_width = SIZE_COLUMN_WIDTH + DATE_COLUMN_WIDTH + 2 + 3 * pad;
-    (inner_width as usize)
-        .saturating_sub(fixed_width)
-        .max(MIN_NAME_COLUMN_WIDTH)
-}
+impl Columns {
+    /// `shared_width` (`u16::MAX` for none) limits which columns show, as
+    /// the narrower pane's width does for both; the name still takes all
+    /// of `inner_width` the shown columns leave.
+    fn for_width(inner_width: u16, shared_width: u16) -> Self {
+        let inner = inner_width as usize;
+        let fits = inner_width.min(shared_width) as usize;
+        let layout = |pad, size, date, time| Columns {
+            pad,
+            name: 0,
+            size,
+            date,
+            time,
+        };
+        // Widest first: every column with margins, then without, then
+        // fewer columns, until the name keeps its minimum.
+        let candidates = [
+            (layout(1, true, true, true), WIDE_PANE_NAME_WIDTH),
+            (layout(0, true, true, true), MIN_NAME_COLUMN_WIDTH),
+            (layout(0, true, true, false), MIN_NAME_COLUMN_WIDTH),
+            (layout(0, true, false, false), MIN_NAME_COLUMN_WIDTH),
+        ];
+        let columns = candidates
+            .into_iter()
+            .find(|(columns, min_name)| fits >= columns.fixed_width() + min_name)
+            .map_or(layout(0, false, false, false), |(columns, _)| columns);
+        Columns {
+            name: inner.saturating_sub(columns.fixed_width()),
+            ..columns
+        }
+    }
 
-/// One listing row's columns: the fitted name, then the size right-aligned
-/// and the date and time (from `format_modified`, or empty), each with
-/// `pad` cells of margin before it.
-fn listing_cells(name: &str, size: &str, modified: &str, pad: usize) -> String {
-    let p = " ".repeat(pad);
-    let (date, time) = modified.split_once(' ').unwrap_or(("", ""));
-    format!(
-        "{name} {p}{size:>SIZE_COLUMN_WIDTH$} {p}{date:<DATE_PART_WIDTH$} {p}{time:<TIME_PART_WIDTH$}"
-    )
+    /// The shown Size, Date and Time columns, in order, with their widths.
+    fn extra(self) -> impl Iterator<Item = (usize, usize)> {
+        [
+            (self.size, SIZE_COLUMN_WIDTH),
+            (self.date, DATE_PART_WIDTH),
+            (self.time, TIME_PART_WIDTH),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, (shown, _))| shown)
+        .map(|(idx, (_, width))| (idx + 1, width))
+    }
+
+    /// Everything but the name: each shown column, plus the column line
+    /// (a space in the row) and the margin before it.
+    fn fixed_width(self) -> usize {
+        self.extra().map(|(_, width)| 1 + self.pad + width).sum()
+    }
+
+    /// Where the column lines go, counted from the content's left edge:
+    /// one just before each shown Size, Date and Time column.
+    fn lines(self) -> Vec<usize> {
+        let mut x = self.name;
+        self.extra()
+            .map(|(_, width)| {
+                let line = x;
+                x += 1 + self.pad + width;
+                line
+            })
+            .collect()
+    }
+
+    /// One listing row's cells: the fitted name, then the shown columns —
+    /// the size right-aligned, the date and time (from `format_modified`,
+    /// or empty) — each with `pad` cells of margin before it.
+    fn cells(self, name: &str, size: &str, modified: &str) -> String {
+        let (date, time) = modified.split_once(' ').unwrap_or(("", ""));
+        let p = " ".repeat(self.pad);
+        let mut row = name.to_string();
+        if self.size {
+            row.push_str(&format!(" {p}{size:>SIZE_COLUMN_WIDTH$}"));
+        }
+        if self.date {
+            row.push_str(&format!(" {p}{date:<DATE_PART_WIDTH$}"));
+        }
+        if self.time {
+            row.push_str(&format!(" {p}{time:<TIME_PART_WIDTH$}"));
+        }
+        row
+    }
 }
 
 /// Truncates a name to fit the name column, appending an ellipsis, instead
@@ -2463,6 +2541,10 @@ struct PaneLook {
     show_headers: bool,
     /// Git markers, branch and change counts, in a work tree.
     show_git: bool,
+    /// The narrower pane's content width: both panes show the columns
+    /// that fit there, so they don't go out of step when the screen's
+    /// width is odd.
+    columns_width: u16,
 }
 
 impl PaneLook {
@@ -2472,6 +2554,7 @@ impl PaneLook {
             show_totals: app.pane_totals,
             show_headers: app.column_headers,
             show_git: app.git_status,
+            columns_width: u16::MAX,
         }
     }
 }
@@ -2527,6 +2610,7 @@ fn draw_pane(
         show_totals,
         show_headers,
         show_git,
+        columns_width,
     } = look;
     // `App::poll_git` keeps no status with the setting off (but for the
     // Changes view's own, not drawn here) or inside an archive; checked
@@ -2557,8 +2641,8 @@ fn draw_pane(
     }
 
     // -2 for the pane's own left/right border.
-    let pad = column_pad(area.width.saturating_sub(2));
-    let name_width = name_column_width(area.width.saturating_sub(2), pad);
+    let columns = Columns::for_width(area.width.saturating_sub(2), columns_width);
+    let name_width = columns.name;
     // In a work tree the name column ends in a space and the git marker,
     // kept while the pane moves between directories so the layout doesn't
     // jump each time; outside one, it's all name.
@@ -2653,7 +2737,7 @@ fn draw_pane(
             // Padded even when empty (".." has no date), so every row — and
             // the cursor bar on it — spans the full width.
             if git.is_none() {
-                let label = listing_cells(&name, &size_label, &date, pad);
+                let label = columns.cells(&name, &size_label, &date);
                 return ListItem::new(Line::from(Span::styled(label, style)));
             }
             let kind = marks.and_then(|m| m.kind_of(&entry.name));
@@ -2669,7 +2753,7 @@ fn draw_pane(
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{name} "), style),
                 Span::styled(marker.to_string(), marker_style),
-                Span::styled(listing_cells("", &size_label, &date, pad), style),
+                Span::styled(columns.cells("", &size_label, &date), style),
             ]))
         })
         .collect();
@@ -2740,7 +2824,7 @@ fn draw_pane(
                 };
                 let date = format_modified(entry.modified);
                 let name = fit_name(&entry.name, name_width);
-                listing_cells(&name, &size, &date, pad)
+                columns.cells(&name, &size, &date)
             }
             _ => {
                 let (files, dirs) = pane.totals();
@@ -2776,7 +2860,7 @@ fn draw_pane(
     frame.render_widget(block, area);
     if let Some(header_area) = header_area {
         frame.render_widget(
-            Paragraph::new(column_header_line(pane, name_width, pad)),
+            Paragraph::new(column_header_line(pane, columns)),
             header_area,
         );
     }
@@ -2820,15 +2904,7 @@ fn draw_pane(
     }
 
     if show_headers {
-        draw_column_separators(
-            frame,
-            area,
-            list_area,
-            header_area,
-            name_width,
-            pad,
-            border_style,
-        );
+        draw_column_separators(frame, area, list_area, header_area, columns, border_style);
     }
 }
 
@@ -3113,8 +3189,7 @@ fn draw_column_separators(
     area: Rect,
     list_area: Rect,
     header_area: Option<Rect>,
-    name_width: usize,
-    pad: usize,
+    columns: Columns,
     border_style: Style,
 ) {
     let top = header_area.map_or(list_area.y, |header| header.y);
@@ -3123,15 +3198,14 @@ fn draw_column_separators(
     let bottom = list_area.y + list_area.height;
     let border_fg = border_style.fg.unwrap_or(Color::Reset);
     let right_edge = area.x + area.width.saturating_sub(1);
-    let size_end = name_width + 1 + pad + SIZE_COLUMN_WIDTH;
-    let columns = [
-        list_area.x + name_width as u16,
-        list_area.x + size_end as u16,
-        list_area.x + (size_end + 1 + pad + DATE_PART_WIDTH) as u16,
-    ];
+    let lines = columns.lines();
 
     let buf = frame.buffer_mut();
-    for x in columns.into_iter().filter(|&x| x < right_edge) {
+    for x in lines
+        .into_iter()
+        .map(|x| list_area.x + x as u16)
+        .filter(|&x| x < right_edge)
+    {
         for y in top..bottom {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.set_symbol("│").set_fg(border_fg);
@@ -3156,24 +3230,30 @@ fn draw_column_separators(
 /// each centered over its column (same widths as the rows below), the
 /// sorted column followed by the sort arrow — sorting by type marks the Name
 /// column, since the extension is part of the name, and sorting by date
-/// (date and time together) marks Date.
-fn column_header_line(pane: &Pane, name_width: usize, pad: usize) -> Line<'static> {
+/// (date and time together) marks Date. A pane too narrow for a column
+/// has no header for it either; when that's the sorted column, the arrow
+/// moves to Name, with the sort's own label, so it's still shown.
+fn column_header_line(pane: &Pane, columns: Columns) -> Line<'static> {
+    let shown: Vec<(usize, usize)> = std::iter::once((0, columns.name))
+        .chain(columns.extra())
+        .collect();
     let sorted_column = match pane.sort_key {
         SortKey::Name | SortKey::Extension => 0,
         SortKey::Size => 1,
         SortKey::Modified => 2,
     };
-    let columns = [
-        ("Name", name_width),
-        ("Size", SIZE_COLUMN_WIDTH),
-        ("Date", DATE_PART_WIDTH),
-        ("Time", TIME_PART_WIDTH),
-    ];
+    let sorted_column = if shown.iter().any(|&(idx, _)| idx == sorted_column) {
+        sorted_column
+    } else {
+        0
+    };
+    let labels = ["Name", "Size", "Date", "Time"];
     let mut spans = Vec::new();
-    for (idx, (label, width)) in columns.into_iter().enumerate() {
+    for (idx, width) in shown {
+        let label = labels[idx];
         if idx > 0 {
             // The column line, then the margin the values below have.
-            spans.push(Span::raw(" ".repeat(1 + pad)));
+            spans.push(Span::raw(" ".repeat(1 + columns.pad)));
         }
         let text = if idx == sorted_column {
             let arrow = if pane.sort_descending() {
@@ -4299,32 +4379,121 @@ mod tests {
     #[test]
     fn wide_panes_give_size_date_and_time_a_left_margin() {
         // Just narrow enough for none, and wide enough for one.
-        let narrow = SIZE_COLUMN_WIDTH + DATE_COLUMN_WIDTH + 2 + 3 + WIDE_PANE_NAME_WIDTH - 1;
-        assert_eq!(column_pad(narrow as u16), 0);
-        assert_eq!(column_pad(narrow as u16 + 1), 1);
+        let all = SIZE_COLUMN_WIDTH + DATE_PART_WIDTH + TIME_PART_WIDTH + 3;
+        let narrow = all + 3 + WIDE_PANE_NAME_WIDTH - 1;
+        assert_eq!(Columns::for_width(narrow as u16, u16::MAX).pad, 0);
+        assert_eq!(Columns::for_width(narrow as u16 + 1, u16::MAX).pad, 1);
 
         let date = "20-09-26 15:57";
+        let full = |pad| Columns {
+            pad,
+            name: 1,
+            size: true,
+            date: true,
+            time: true,
+        };
         assert_eq!(
-            listing_cells("a", "1,234", date, 0),
+            full(0).cells("a", "1,234", date),
             "a      1,234 20-09-26 15:57"
         );
         assert_eq!(
-            listing_cells("a", "1,234", date, 1),
+            full(1).cells("a", "1,234", date),
             "a       1,234  20-09-26  15:57"
         );
         // ".." has no date, and its row is as wide as the others.
         assert_eq!(
-            listing_cells("a", "", "", 1).chars().count(),
-            listing_cells("a", "1,234", date, 1).chars().count()
+            full(1).cells("a", "", "").chars().count(),
+            full(1).cells("a", "1,234", date).chars().count()
         );
+    }
 
-        // Every row still fills the pane exactly, margins or not.
-        for inner in [38u16, 52, 53, 120] {
-            let pad = column_pad(inner);
-            let name = fit_name("x", name_column_width(inner, pad));
-            let row = listing_cells(&name, "1", date, pad);
+    #[test]
+    fn narrow_panes_drop_time_then_date_then_size() {
+        let date = "20-09-26 15:57";
+        // (inner width, pad, size, date, time, name width)
+        let cases = [
+            (120, 1, true, true, true, 91),
+            (49, 1, true, true, true, 20),
+            (48, 0, true, true, true, 22),
+            // The 80-column terminal's panes: everything, as always.
+            (38, 0, true, true, true, 12),
+            (37, 0, true, true, false, 17),
+            (32, 0, true, true, false, 12),
+            (31, 0, true, false, false, 20),
+            (23, 0, true, false, false, 12),
+            (22, 0, false, false, false, 22),
+            (5, 0, false, false, false, 5),
+        ];
+        for (inner, pad, size, shows_date, time, name) in cases {
+            let columns = Columns::for_width(inner, u16::MAX);
+            assert_eq!(
+                columns,
+                Columns {
+                    pad,
+                    name,
+                    size,
+                    date: shows_date,
+                    time,
+                },
+                "inner {inner}"
+            );
+            // A row fills the pane exactly, never running past it.
+            let row = columns.cells(&fit_name("x", columns.name), "1", date);
             assert_eq!(row.chars().count(), inner as usize, "inner {inner}");
+            // A column line in the space before each shown column.
+            for x in columns.lines() {
+                assert_eq!(row.chars().nth(x), Some(' '), "inner {inner}: {row:?}");
+            }
+            assert_eq!(
+                columns.lines().len(),
+                [size, shows_date, time].iter().filter(|&&c| c).count()
+            );
         }
+    }
+
+    #[test]
+    fn column_headers_go_with_their_columns() {
+        let mut pane = Pane::new(dir_with_file("pc_ui_column_headers"), false).unwrap();
+        let header = |pane: &Pane, inner| {
+            let columns = Columns::for_width(inner, u16::MAX);
+            let line = column_header_line(pane, columns);
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            (columns, text)
+        };
+        for inner in [120u16, 38, 37, 31, 22] {
+            let (columns, text) = header(&pane, inner);
+            // As wide as the rows, with the same column lines.
+            assert_eq!(text.chars().count(), inner as usize, "{text:?}");
+            for x in columns.lines() {
+                assert_eq!(text.chars().nth(x), Some(' '), "{text:?}");
+            }
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let expected: &[&str] = match inner {
+                120 | 38 => &["Name", "\u{2191}", "Size", "Date", "Time"],
+                37 => &["Name", "\u{2191}", "Size", "Date"],
+                31 => &["Name", "\u{2191}", "Size"],
+                _ => &["Name", "\u{2191}"],
+            };
+            assert_eq!(words, expected, "inner {inner}");
+        }
+        // Sorted by a hidden column: the arrow moves to Name, labelled.
+        pane.sort_key = SortKey::Modified;
+        let arrow = if pane.sort_descending() {
+            "\u{2193}"
+        } else {
+            "\u{2191}"
+        };
+        let (_, text) = header(&pane, 31);
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["Date", arrow, "Size"]
+        );
+        let (_, text) = header(&pane, 38);
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["Name", "Size", "Date", arrow, "Time"]
+        );
+        std::fs::remove_dir_all(pane.real_dir()).unwrap();
     }
 
     fn buffer_text(buf: &Buffer) -> String {
@@ -4475,6 +4644,38 @@ mod tests {
         let mut widths = [6, 6];
         lend_spare_columns(&mut widths, &[8, 8]);
         assert_eq!(widths, [6, 6]);
+    }
+
+    #[test]
+    fn a_pane_down_to_one_row_drops_its_status_row() {
+        use crate::app::App;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new().unwrap();
+        app.pane_totals = true;
+        app.column_headers = true;
+        let rows = |app: &mut App, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            app.pane_visible_lines
+        };
+        // 7 rows of pane: borders, header, status row and its line leave 2.
+        assert_eq!(rows(&mut app, 10), 2);
+        // 6 would leave 1: the status row goes, the listing gets 3.
+        assert_eq!(rows(&mut app, 9), 3);
+        assert!(app.pane_totals, "the setting stays as it was");
+        assert_eq!(rows(&mut app, 10), 2);
+    }
+
+    #[test]
+    fn both_panes_drop_a_column_together() {
+        // 31 and 32 cells inside: Date fits only the wider one alone.
+        let narrow = Columns::for_width(31, 31);
+        let wide = Columns::for_width(32, 31);
+        assert_eq!((narrow.date, wide.date), (false, false));
+        assert_eq!(wide.name, narrow.name + 1);
+        assert!(Columns::for_width(32, u16::MAX).date);
     }
 
     #[test]
@@ -5605,6 +5806,7 @@ mod tests {
             show_totals: true,
             show_headers: false,
             show_git: true,
+            columns_width: u16::MAX,
         };
         // 0: wide enough for the path and the branch wherever the temp
         // directory is (long on macOS and Windows).
@@ -5648,6 +5850,7 @@ mod tests {
             show_totals: true,
             show_headers: true,
             show_git: true,
+            columns_width: u16::MAX,
         };
         let draw = |pane: &Pane| {
             let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 14)).unwrap();
@@ -5728,6 +5931,7 @@ mod tests {
             show_totals: true,
             show_headers: false,
             show_git: true,
+            columns_width: u16::MAX,
         };
         let width = dir.to_string_lossy().chars().count() as u16 + 50;
         let draw = |pane: &Pane| {
@@ -5790,8 +5994,7 @@ mod tests {
         assert_eq!(new.chars().nth(marker_x), Some('?'));
         assert_eq!(plain.chars().nth(marker_x), Some(' '));
         let inner = buf.area.width - 2;
-        let name_width = name_column_width(inner, column_pad(inner));
-        assert_eq!(marker_x, name_width, "{a}");
+        assert_eq!(marker_x, Columns::for_width(inner, u16::MAX).name, "{a}");
         assert_eq!(buf[(marker_x as u16, a_y)].fg, Color::Yellow);
         assert_eq!(buf[(marker_x as u16, new_y)].fg, Color::DarkGray);
         let (_, target_y) = row_with(&buf, "target");
@@ -5868,7 +6071,7 @@ mod tests {
         assert!(!text.lines().next().unwrap().contains("8c6c905"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // Without a status: rows exactly as listing_cells makes them.
+        // Without a status: rows exactly as `Columns::cells` makes them.
         let mut pane = Pane::new(dir_with_file("pc_ui_git_none"), false).unwrap();
         pane.selected = 1;
         let look = PaneLook {
@@ -5876,6 +6079,7 @@ mod tests {
             show_totals: true,
             show_headers: false,
             show_git: true,
+            columns_width: u16::MAX,
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 8)).unwrap();
@@ -5885,11 +6089,11 @@ mod tests {
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
         let entry = &pane.entries[1];
-        let row = listing_cells(
-            &fit_name(&entry.name, name_column_width(68, column_pad(68))),
+        let columns = Columns::for_width(68, u16::MAX);
+        let row = columns.cells(
+            &fit_name(&entry.name, columns.name),
             &format_size(entry.size),
             &format_modified(entry.modified),
-            column_pad(68),
         );
         assert!(text.contains(&row), "{text}");
         assert!(!text.contains("No changes"));
