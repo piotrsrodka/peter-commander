@@ -405,14 +405,15 @@ impl Pane {
     /// back on the way out.
     ///
     /// The Changes view follows each new status, and asks for one now and
-    /// then while it's open. Returns `true` when it had to close because
-    /// git says there's no repo here.
+    /// then while it's open — with the git status setting (`enabled`) off
+    /// too: the status is then the view's own, dropped once it closes.
+    /// Returns `true` when it had to close because git says there's no
+    /// repo here.
     pub fn poll_git(&mut self, enabled: bool) -> bool {
-        let enabled = enabled && !self.in_archive();
-        // Git status turned off: nothing to list, and nothing to say.
-        if !enabled {
+        if self.in_archive() {
             self.changes = None;
         }
+        let enabled = (enabled || self.changes.is_some()) && !self.in_archive();
         if self.changes.is_some() && self.git.idle_for(CHANGES_REFRESH) {
             self.git.mark_dirty();
         }
@@ -431,11 +432,19 @@ impl Pane {
                 changes.update(&view.status);
                 false
             }
-            None if self.git.is_pending() => false,
+            None if self.git.is_waiting() => false,
             None => {
                 self.changes = None;
                 true
             }
+        }
+    }
+
+    /// Takes the status the other pane just got, if it's for the same repo
+    /// (see `GitState::accept_shared`).
+    pub fn share_git(&mut self, shared: &crate::git::PaneGit) {
+        if !self.in_archive() && self.git.accept_shared(self.location.real_dir(), shared) {
+            self.sync_changes();
         }
     }
 
@@ -445,7 +454,8 @@ impl Pane {
     }
 
     /// Ctrl+G: the Changes view, from the status there is (or the one on
-    /// its way), and a fresh status asked for.
+    /// its way), and a fresh status asked for — even with the git status
+    /// setting off, just for the view.
     pub fn open_changes(&mut self) {
         self.changes = Some(ChangesView::default());
         self.git.mark_dirty();

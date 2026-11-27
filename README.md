@@ -69,12 +69,14 @@ cargo install peter-commander
   A added, R renamed, ? untracked, U conflict; a directory shows what changed
   under it), ignored files dimmed, and in the pane's status row the branch
   with ahead/behind counts and the repo's changes (`git: master ↑2 · 5 modified ·
-  2 untracked`) (Settings, on by default; needs `git` in `PATH`)
+  2 untracked`) (Settings, on by default; needs `git` in `PATH`); kept up to
+  date when you `git add`, commit or check out elsewhere, e.g. in a terminal
 - Git Changes (Ctrl+G, or Command > Git Changes): the pane lists the repo's
   changed files, as VS Code's Source Control does, under Staged, Changes and
   Untracked; F3 shows a row's diff in colour (staged, unstaged, or a new file
   in full), Enter goes to the file in its directory, Esc goes back. F3 on a
-  changed file in the normal listing shows its diff with HEAD
+  changed file in the normal listing shows its diff with HEAD. Works with the
+  Git status setting off too
 - Configurable settings: hidden files, F3 preview mode, F4 editor and its
   focus mode, trash
 

@@ -519,8 +519,8 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Esc       Back          The listing as it was (Ctrl+G as well)",
             "",
             "F3 on a changed file in the listing shows its diff with HEAD.",
-            "Copy, Move, Delete and the like are greyed out in the view,",
-            "which follows git by itself every couple of seconds.",
+            "Copy, Move, Delete and the like are greyed out in the view. It",
+            "follows git by itself, and works with Git status off as well.",
         ],
     ),
 ];
@@ -2212,8 +2212,9 @@ fn draw_pane(
         show_headers,
         show_git,
     } = look;
-    // `App::poll_git` keeps no status with the setting off or inside an
-    // archive; checked here too so either takes effect in the same frame.
+    // `App::poll_git` keeps no status with the setting off (but for the
+    // Changes view's own, not drawn here) or inside an archive; checked
+    // here too so either takes effect in the same frame.
     let git = pane
         .git
         .view

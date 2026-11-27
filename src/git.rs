@@ -103,6 +103,8 @@ pub struct RepoStatus {
     /// Commits ahead of and behind the upstream (0 without one).
     pub ahead: u32,
     pub behind: u32,
+    /// The upstream branch as git names it (`origin/main`), if there's one.
+    pub upstream: Option<String>,
     /// Every changed path, from the repo root with `/` separators, deleted
     /// ones included. An untracked directory git collapses into one entry
     /// keeps its trailing `/`.
@@ -358,6 +360,8 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
                     } else {
                         status.head = Head::Branch(value.to_string());
                     }
+                } else if let Some(value) = rest.strip_prefix("branch.upstream ") {
+                    status.upstream = Some(value.to_string());
                 } else if let Some(value) = rest.strip_prefix("branch.ab ") {
                     let mut counts = value.split(' ');
                     let ahead = counts.next().and_then(|n| n.strip_prefix('+'));
@@ -488,18 +492,124 @@ fn insert(changes: &mut BTreeMap<String, Change>, path: &str, change: Change) {
     }
 }
 
-/// `git rev-parse --is-inside-work-tree --show-toplevel --show-prefix`
-/// output: the work tree's top and the directory's path from it (`""` or
-/// ending in `/`), or `None` outside a work tree (in `.git`, a bare repo).
-pub fn parse_rev_parse(bytes: &[u8]) -> Option<(PathBuf, String)> {
+/// What `git rev-parse` says about a directory in a work tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevParse {
+    /// The work tree's top.
+    pub root: PathBuf,
+    /// The directory's path from it (`""` or ending in `/`).
+    pub prefix: String,
+    /// Git's own directory for this work tree (`.git`, or where a `.git`
+    /// file in a worktree or submodule points), if git said.
+    pub git_dir: Option<PathBuf>,
+    /// The directory the refs are in, shared by all of a repo's worktrees
+    /// — as git gives it, possibly relative to the directory asked about.
+    pub common_dir: Option<PathBuf>,
+}
+
+/// `git rev-parse --is-inside-work-tree --show-toplevel --absolute-git-dir
+/// --git-common-dir --show-prefix` output, or `None` outside a work tree
+/// (in `.git`, a bare repo). The prefix comes last as it's the line that
+/// may be empty; a git dir missing only means nothing is watched.
+pub fn parse_rev_parse(bytes: &[u8]) -> Option<RevParse> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.lines();
     if lines.next()? != "true" {
         return None;
     }
     let root = lines.next().filter(|line| !line.is_empty())?;
+    let mut path = || {
+        lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+    };
+    let git_dir = path();
+    let common_dir = path();
     let prefix = lines.next().unwrap_or("");
-    Some((PathBuf::from(root), prefix.to_string()))
+    Some(RevParse {
+        root: PathBuf::from(root),
+        prefix: prefix.to_string(),
+        git_dir,
+        common_dir,
+    })
+}
+
+/// A file's modification time and length, or `None` while it isn't there
+/// (or can't be looked at) — which compares like any other value, so a
+/// file that's missing for good never reads as changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// Git's own files that change when the status may have — looked at
+/// twice a second (a `stat` each, no git run) to tell when to ask git
+/// again (`GitState::check_watched`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watched {
+    files: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+impl Watched {
+    /// Each of `paths` as it is now, added once.
+    fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if !self.files.iter().any(|(have, _)| *have == path) {
+                let stamp = FileStamp::of(&path);
+                self.files.push((path, stamp));
+            }
+        }
+    }
+
+    /// Whether any of the files is different from when it was looked at.
+    pub fn changed(&self) -> bool {
+        self.files
+            .iter()
+            .any(|(path, stamp)| FileStamp::of(path) != *stamp)
+    }
+}
+
+/// The files of the git dir (this work tree's) and of the common one (the
+/// repo's) that change with what `git status` says, whatever the branch:
+/// `index` (`git add`, `git commit`, a checkout), `HEAD` (a checkout or
+/// switch), `logs/HEAD` (anything moving HEAD, `reset --soft` too, or a
+/// commit on a detached HEAD), and where refs are kept packed.
+fn repo_files(git_dir: &Path, common_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        git_dir.join("index"),
+        git_dir.join("HEAD"),
+        git_dir.join("logs").join("HEAD"),
+        common_dir.join("packed-refs"),
+        common_dir.join("reftable").join("tables.list"),
+    ]
+}
+
+/// The refs a commit, push or fetch moves, for ahead/behind: the
+/// branch's own, and its upstream's (a remote-tracking one, or a local
+/// branch).
+fn ref_files(common_dir: &Path, status: &RepoStatus) -> Vec<PathBuf> {
+    let refs = common_dir.join("refs");
+    let mut files = Vec::new();
+    if let Head::Branch(name) = &status.head {
+        files.push(refs.join("heads").join(name));
+    }
+    if let Some(upstream) = &status.upstream {
+        files.push(refs.join("remotes").join(upstream));
+        files.push(refs.join("heads").join(upstream));
+    }
+    files
 }
 
 /// Runs git in `dir`, its output if it worked. Never takes the index lock
@@ -528,20 +638,34 @@ pub struct PaneGit {
     pub prefix: String,
     pub status: Arc<RepoStatus>,
     pub marks: DirMarks,
+    /// Git's files as they were when this was asked for.
+    pub watched: Watched,
+    /// When git was asked: of two statuses, the one asked later holds.
+    pub asked_at: Instant,
 }
 
 /// Everything git says about `dir`, or `None` if it isn't in a work tree
 /// (or git isn't there, or fails).
 pub fn query(dir: &Path) -> Option<PaneGit> {
-    let (root, prefix) = parse_rev_parse(&run_git(
+    let asked_at = Instant::now();
+    let rev = parse_rev_parse(&run_git(
         dir,
         &[
             "rev-parse",
             "--is-inside-work-tree",
             "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
             "--show-prefix",
         ],
     )?)?;
+    // Looked at before `git status` runs, so a change made while it runs
+    // still shows as one next time.
+    let common_dir = rev.common_dir.as_ref().map(|common| dir.join(common));
+    let mut watched = Watched::default();
+    if let (Some(git_dir), Some(common_dir)) = (&rev.git_dir, &common_dir) {
+        watched.add(repo_files(git_dir, common_dir));
+    }
     // Untracked files spelled out explicitly: a repo set to hide them
     // (`status.showUntrackedFiles=no`) would hide the ignored ones too.
     let Some(output) = run_git(
@@ -559,13 +683,20 @@ pub fn query(dir: &Path) -> Option<PaneGit> {
         return None;
     };
     let mut status = parse_status(&output);
-    status.root = root;
-    let marks = status.marks_for(&prefix);
+    status.root = rev.root;
+    // Which refs those are is only known now; a commit made meanwhile
+    // changed the index and `logs/HEAD` too, looked at before.
+    if let Some(common_dir) = &common_dir {
+        watched.add(ref_files(common_dir, &status));
+    }
+    let marks = status.marks_for(&rev.prefix);
     Some(PaneGit {
         dir: dir.to_path_buf(),
-        prefix,
+        prefix: rev.prefix,
         status: Arc::new(status),
         marks,
+        watched,
+        asked_at,
     })
 }
 
@@ -634,6 +765,8 @@ pub struct GitState {
     pub generation: u64,
     /// When the last `git status` finished.
     finished_at: Option<Instant>,
+    /// A status of its own just came, for `take_fresh` to hand on.
+    fresh: bool,
 }
 
 impl GitState {
@@ -644,6 +777,67 @@ impl GitState {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// A status is running, or due at the next `poll`.
+    pub fn is_waiting(&self) -> bool {
+        self.pending.is_some() || self.dirty
+    }
+
+    /// Asks again at the next `poll` when git's files (the index, HEAD,
+    /// the branch's ref…) changed since the status there is — a `git add`
+    /// or a commit in a terminal, say. Only a few `stat`s; nothing while a
+    /// status is on its way anyway. `true` if it's going to ask.
+    pub fn check_watched(&mut self) -> bool {
+        if self.pending.is_some() || self.dirty {
+            return false;
+        }
+        let changed = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.watched.changed());
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// The status that came in at the last `poll` (once), for the other
+    /// pane to take too if it's in the same repo.
+    pub fn take_fresh(&mut self) -> Option<PaneGit> {
+        if !std::mem::take(&mut self.fresh) {
+            return None;
+        }
+        self.view.clone()
+    }
+
+    /// Takes `shared`, a status the other pane got, when it's for the repo
+    /// this pane's status is from and newer — its entries looked up for
+    /// this pane's own directory. `cwd` is where the pane is: a status for
+    /// a directory left is waiting for its own. `true` if it took it.
+    pub fn accept_shared(&mut self, cwd: &Path, shared: &PaneGit) -> bool {
+        let Some(view) = &self.view else {
+            return false;
+        };
+        if view.dir != cwd
+            || view.status.root != shared.status.root
+            || view.asked_at >= shared.asked_at
+        {
+            return false;
+        }
+        if *view.status != *shared.status {
+            self.generation += 1;
+        }
+        let prefix = view.prefix.clone();
+        self.view = Some(PaneGit {
+            dir: view.dir.clone(),
+            marks: shared.status.marks_for(&prefix),
+            prefix,
+            status: Arc::clone(&shared.status),
+            watched: shared.watched.clone(),
+            asked_at: shared.asked_at,
+        });
+        true
     }
 
     /// Nothing running, and the last answer this old (or none yet): for
@@ -664,13 +858,21 @@ impl GitState {
             self.view = None;
             self.pending = None;
             self.asked_for = None;
+            self.fresh = false;
+            // Asked again anyway once it's back on: `asked_for` is gone.
+            self.dirty = false;
             return;
         }
         if let Some(pending) = self.pending.take_if(|p| p.handle.is_finished()) {
             let result = pending.handle.join().ok().flatten();
             self.finished_at = Some(Instant::now());
-            // One for a directory already left is of no use.
-            if pending.dir == cwd {
+            // One for a directory already left is of no use, nor one older
+            // than the status the other pane handed over meanwhile.
+            let outdated = self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.asked_at > pending.started);
+            if pending.dir == cwd && !outdated {
                 let same = match (&self.view, &result) {
                     (Some(old), Some(new)) => old.status == new.status,
                     (None, None) => true,
@@ -679,6 +881,7 @@ impl GitState {
                 if !same {
                     self.generation += 1;
                 }
+                self.fresh = result.is_some();
                 self.view = result;
             }
         } else if self
@@ -732,10 +935,21 @@ impl GitState {
             prefix: prefix.to_string(),
             status: Arc::new(status),
             marks,
+            watched: Watched::default(),
+            asked_at: Instant::now(),
         });
         self.generation += 1;
         self.asked_for = Some(dir.to_path_buf());
         self.dirty = false;
+    }
+
+    /// For tests: the status there is watches `paths`, as they are now.
+    #[cfg(test)]
+    pub fn watch(&mut self, paths: &[PathBuf]) {
+        if let Some(view) = &mut self.view {
+            view.watched = Watched::default();
+            view.watched.add(paths.iter().cloned());
+        }
     }
 }
 
@@ -1066,20 +1280,216 @@ u UU N... 1 1 1 1 a b c d/y/conflict\0";
 
     #[test]
     fn rev_parse_inside_and_outside_a_work_tree() {
+        let rev = |root: &str, git: Option<&str>, common: Option<&str>, prefix: &str| RevParse {
+            root: PathBuf::from(root),
+            prefix: prefix.to_string(),
+            git_dir: git.map(PathBuf::from),
+            common_dir: common.map(PathBuf::from),
+        };
         assert_eq!(
-            parse_rev_parse(b"true\n/home/u/repo\nsrc/\n"),
-            Some((PathBuf::from("/home/u/repo"), "src/".into()))
+            parse_rev_parse(b"true\n/home/u/repo\n/home/u/repo/.git\n../.git\nsrc/\n"),
+            Some(rev(
+                "/home/u/repo",
+                Some("/home/u/repo/.git"),
+                Some("../.git"),
+                "src/"
+            ))
         );
+        // A worktree, at its top: its own git dir, the repo's refs.
         assert_eq!(
-            parse_rev_parse(b"true\nC:/Users/u/repo\n\n"),
-            Some((PathBuf::from("C:/Users/u/repo"), String::new()))
+            parse_rev_parse(
+                b"true\nC:/Users/u/wt\nC:/Users/u/repo/.git/worktrees/wt\nC:/Users/u/repo/.git\n\n"
+            ),
+            Some(rev(
+                "C:/Users/u/wt",
+                Some("C:/Users/u/repo/.git/worktrees/wt"),
+                Some("C:/Users/u/repo/.git"),
+                ""
+            ))
         );
+        // No git dir said: a status still, nothing watched.
         assert_eq!(
             parse_rev_parse(b"true\n/r\n"),
-            Some((PathBuf::from("/r"), String::new()))
+            Some(rev("/r", None, None, ""))
         );
         // Inside `.git`, or a bare repo.
         assert_eq!(parse_rev_parse(b"false\n\n"), None);
         assert_eq!(parse_rev_parse(b""), None);
+    }
+
+    #[test]
+    fn the_watched_files_are_the_index_head_and_the_refs() {
+        let git = Path::new("/r/.git/worktrees/wt");
+        let common = Path::new("/r/.git");
+        let files = repo_files(git, common);
+        for want in [
+            git.join("index"),
+            git.join("HEAD"),
+            git.join("logs").join("HEAD"),
+            common.join("packed-refs"),
+        ] {
+            assert!(files.contains(&want), "{}", want.display());
+        }
+        let mut status = parse_status(SAMPLE);
+        assert_eq!(
+            ref_files(common, &status),
+            [
+                common.join("refs/heads").join("main"),
+                common.join("refs/remotes").join("origin/main"),
+                common.join("refs/heads").join("origin/main"),
+            ]
+        );
+        // Detached, no upstream: no ref of a branch to watch.
+        status.head = Head::Detached("abc1234".into());
+        status.upstream = None;
+        assert!(ref_files(common, &status).is_empty());
+    }
+
+    /// A scratch directory with a fake git dir in it.
+    fn fake_git_dir(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".git/logs")).unwrap();
+        std::fs::write(base.join(".git/index"), "one").unwrap();
+        std::fs::write(base.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        base
+    }
+
+    #[test]
+    fn a_watched_file_changing_appearing_or_going_is_a_change() {
+        let base = fake_git_dir("pc_git_watched");
+        let git = base.join(".git");
+        let mut watched = Watched::default();
+        watched.add(repo_files(&git, &git));
+        // Missing ones (packed-refs, logs/HEAD) stay missing: no change.
+        assert!(!watched.changed());
+        assert!(!watched.changed());
+        // A longer index (the same clock tick would keep its time).
+        std::fs::write(git.join("index"), "two!").unwrap();
+        assert!(watched.changed());
+        let mut watched = Watched::default();
+        watched.add(repo_files(&git, &git));
+        std::fs::write(git.join("logs/HEAD"), "x").unwrap();
+        assert!(watched.changed(), "appeared");
+        let mut watched = Watched::default();
+        watched.add(repo_files(&git, &git));
+        std::fs::remove_file(git.join("HEAD")).unwrap();
+        assert!(watched.changed(), "went");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_changed_index_asks_git_again() {
+        let base = fake_git_dir("pc_git_index_changed");
+        let mut state = GitState::default();
+        let status = RepoStatus {
+            root: base.clone(),
+            ..RepoStatus::default()
+        };
+        state.set_view(&base, status, "");
+        state.watch(&[base.join(".git/index")]);
+        state.poll(&base, true);
+        assert!(!state.check_watched());
+        assert!(!state.is_pending(), "nothing changed: no git run");
+        std::fs::write(base.join(".git/index"), "changed").unwrap();
+        assert!(state.check_watched());
+        state.poll(&base, true);
+        assert!(state.is_pending());
+        // While that one runs, no other.
+        assert!(!state.check_watched());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A status for `dir`, as if git had been asked at `asked_at`.
+    fn view_at(dir: &Path, status: &Arc<RepoStatus>, prefix: &str, asked_at: Instant) -> PaneGit {
+        PaneGit {
+            dir: dir.to_path_buf(),
+            prefix: prefix.to_string(),
+            marks: status.marks_for(prefix),
+            status: Arc::clone(status),
+            watched: Watched::default(),
+            asked_at,
+        }
+    }
+
+    #[test]
+    fn a_newer_status_from_the_other_pane_is_taken_for_this_ones_directory() {
+        let root = PathBuf::from("/home/u/repo");
+        let old = Arc::new(RepoStatus {
+            root: root.clone(),
+            ..parse_status(b"# branch.head main\0")
+        });
+        let new = Arc::new(RepoStatus {
+            root: root.clone(),
+            ..parse_status(b"# branch.head main\0? src/deep/u.rs\0")
+        });
+        let src = root.join("src");
+        let start = Instant::now();
+        let mut state = GitState {
+            view: Some(view_at(&src, &old, "src/", start)),
+            ..GitState::default()
+        };
+        // Older, or from another repo, or for a directory left: not taken.
+        let shared = view_at(&root, &new, "", start);
+        assert!(!state.accept_shared(&src, &shared));
+        let later = start + Duration::from_millis(5);
+        let other = Arc::new(RepoStatus {
+            root: PathBuf::from("/home/u/other"),
+            ..(*new).clone()
+        });
+        assert!(!state.accept_shared(&src, &view_at(&root, &other, "", later)));
+        assert!(!state.accept_shared(&root, &view_at(&root, &new, "", later)));
+        assert_eq!(state.generation, 0);
+        // Newer, same repo: its marks for this pane's own directory.
+        assert!(state.accept_shared(&src, &view_at(&root, &new, "", later)));
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.dir, src);
+        assert_eq!(view.prefix, "src/");
+        assert_eq!(view.marks.kind_of("deep"), Some(Kind::Untracked));
+        assert_eq!(state.generation, 1);
+        // The same status again changes nothing that's shown.
+        let again = later + Duration::from_millis(5);
+        assert!(state.accept_shared(&src, &view_at(&root, &new, "", again)));
+        assert_eq!(state.generation, 1);
+        // And it isn't handed back as this pane's own.
+        assert!(state.take_fresh().is_none());
+    }
+
+    #[test]
+    fn a_status_asked_before_one_taken_from_the_other_pane_is_dropped() {
+        let dir = PathBuf::from("/home/u/repo");
+        let mine = Arc::new(RepoStatus {
+            root: dir.clone(),
+            ..parse_status(b"# branch.head old\0")
+        });
+        let shared = Arc::new(RepoStatus {
+            root: dir.clone(),
+            ..parse_status(b"# branch.head new\0")
+        });
+        let started = Instant::now();
+        let slow = view_at(&dir, &mine, "", started);
+        let mut state = GitState {
+            asked_for: Some(dir.clone()),
+            view: Some(view_at(
+                &dir,
+                &shared,
+                "",
+                started + Duration::from_millis(5),
+            )),
+            pending: Some(Pending {
+                dir: dir.clone(),
+                looks_like_repo: true,
+                started,
+                handle: thread::spawn(move || Some(slow)),
+            }),
+            ..GitState::default()
+        };
+        while !state.pending.as_ref().unwrap().handle.is_finished() {
+            thread::yield_now();
+        }
+        state.poll(&dir, true);
+        let view = state.view.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&view.status, &shared));
+        assert!(state.take_fresh().is_none());
     }
 }

@@ -1374,6 +1374,9 @@ impl App {
                 }
             }
         }
+        if !self.editor_only {
+            self.check_git_files();
+        }
         self.check_edited_file(false);
         if !busy && let Some(note) = self.pending_notice.take() {
             self.set_notice(note);
@@ -1465,6 +1468,17 @@ impl App {
         for pane in [&mut self.left, &mut self.right] {
             lost |= pane.poll_git(enabled);
         }
+        // A pane's new status is the other's too where they're in the same
+        // repo (the Changes view's every couple of seconds, say): its marks
+        // and branch row follow without a `git status` of its own.
+        let left = self.left.git.take_fresh();
+        let right = self.right.git.take_fresh();
+        if let Some(fresh) = left {
+            self.right.share_git(&fresh);
+        }
+        if let Some(fresh) = right {
+            self.left.share_git(&fresh);
+        }
         if lost {
             self.notice_when_free("Not a git repository".to_string());
         }
@@ -1473,6 +1487,26 @@ impl App {
     /// Whether a `git status` is still running for either pane.
     pub fn git_pending(&self) -> bool {
         self.left.git.is_pending() || self.right.git.is_pending()
+    }
+
+    /// Each pane in a repo asks git again when git's own files changed
+    /// (`GitState::check_watched`) — a `git add` or a commit elsewhere —
+    /// but only one of two panes in the same repo: the other takes its
+    /// answer (`poll_git`).
+    fn check_git_files(&mut self) {
+        let mut asking: Option<PathBuf> = None;
+        for pane in [&mut self.left, &mut self.right] {
+            if pane.in_archive() {
+                continue;
+            }
+            let root = pane.repo_root().map(Path::to_path_buf);
+            if root.is_some() && root == asking {
+                continue;
+            }
+            if pane.git.check_watched() {
+                asking = root;
+            }
+        }
     }
 
     /// Both panes ask git again (after something outside the app, like
@@ -2857,8 +2891,10 @@ impl App {
     }
 
     /// Ctrl+G (Command > Git Changes): the active pane lists the repo's
-    /// changes, or goes back to its directory. Outside a repo (or with
-    /// git off, or in an archive) a note says why not.
+    /// changes, or goes back to its directory. Outside a repo (or in an
+    /// archive) a note says why not. With the git status setting off it
+    /// asks git just for the view; whether it's a repo is told once git
+    /// answers (`poll_git`).
     fn toggle_changes(&mut self) {
         self.end_quick_search();
         let git_status = self.git_status;
@@ -2867,11 +2903,9 @@ impl App {
             pane.close_changes();
             return;
         }
-        let note = if !git_status {
-            Some("Git Changes needs git status: turn it on in Settings (Ctrl+S)")
-        } else if pane.in_archive() {
+        let note = if pane.in_archive() {
             Some("Not a git repository: this is inside an archive")
-        } else if pane.git.view.is_none() && !pane.git.is_pending() {
+        } else if git_status && pane.git.view.is_none() && !pane.git.is_pending() {
             Some("Not a git repository")
         } else {
             None
@@ -6171,18 +6205,74 @@ mod tests {
             Some("Not a git repository")
         );
         assert!(app.error_dialog_is_notice);
-        app.git_status = false;
         app.active = Side::Left;
-        app.run_action(Action::GitChanges).unwrap();
-        assert!(!app.left.in_changes());
-        assert!(app.error_dialog.take().unwrap().contains("Settings"));
-        app.git_status = true;
         // Changing directory (cd, Alt+F1…) leaves the view.
         app.run_action(Action::GitChanges).unwrap();
         assert!(app.left.in_changes());
         app.left.change_dir(Path::new("src")).unwrap();
         assert!(!app.left.in_changes());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_with_git_status_off_asks_git_just_for_the_view() {
+        let base = std::env::temp_dir().join("pc_test_changes_setting_off");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut app = app_with_panes(&base, &base);
+        app.git_status = false;
+        app.poll_git();
+        assert!(app.left.git.view.is_none() && !app.left.git.is_pending());
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(app.error_dialog.is_none());
+        assert!(app.left.in_changes(), "waiting for git");
+        assert!(app.left.git.is_waiting());
+        // The other pane asks nothing.
+        assert!(!app.right.git.is_waiting());
+        // A status there, as git gives it: the view keeps it; closed, it goes.
+        let status = crate::git::RepoStatus {
+            root: base.clone(),
+            ..crate::git::parse_status(b"# branch.head main\0? n\0")
+        };
+        app.left.git = Default::default();
+        app.left.git.set_view(&base, status, "");
+        app.poll_git();
+        assert!(app.left.in_changes());
+        assert!(app.left.git.view.is_some());
+        // Not handed to the other pane, which has none of its own.
+        let view = app.left.git.view.clone().unwrap();
+        app.right.share_git(&view);
+        assert!(app.right.git.view.is_none());
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.left.in_changes());
+        app.poll_git();
+        assert!(app.left.git.view.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_changed_index_has_one_pane_ask_git_again_for_both() {
+        let (mut app, base) = app_in_repo("pc_test_git_index_stamp");
+        // Beside the listed directory, so it isn't listed anew.
+        let git_dir = base.with_extension("git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let index = git_dir.join("index");
+        std::fs::write(&index, "one").unwrap();
+        let status = (*app.left.git.view.as_ref().unwrap().status).clone();
+        app.right.change_dir(&base.join("src")).unwrap();
+        app.right.git.set_view(&base.join("src"), status, "src/");
+        for pane in [&mut app.left, &mut app.right] {
+            pane.git.watch(std::slice::from_ref(&index));
+        }
+        // Nothing changed: no git run.
+        app.refresh_from_disk();
+        assert!(!app.left.git.is_waiting() && !app.right.git.is_waiting());
+        std::fs::write(&index, "two!").unwrap();
+        app.refresh_from_disk();
+        assert!(app.left.git.is_waiting());
+        assert!(!app.right.git.is_waiting(), "takes the left pane's answer");
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&git_dir).unwrap();
     }
 
     #[test]
