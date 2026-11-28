@@ -612,6 +612,22 @@ fn ref_files(common_dir: &Path, status: &RepoStatus) -> Vec<PathBuf> {
     files
 }
 
+/// Whether `git` can be run at all (`git --version` works), asked once at
+/// startup: without it the panes' git features are off.
+pub fn available() -> bool {
+    can_run("git")
+}
+
+fn can_run(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Runs git in `dir`, its output if it worked. Never takes the index lock
 /// (`GIT_OPTIONAL_LOCKS=0`), so it can't get in the way of a git command
 /// the user is running meanwhile.
@@ -1491,5 +1507,10 @@ u UU N... 1 1 1 1 a b c d/y/conflict\0";
         let view = state.view.as_ref().unwrap();
         assert!(Arc::ptr_eq(&view.status, &shared));
         assert!(state.take_fresh().is_none());
+    }
+
+    #[test]
+    fn a_program_that_isnt_there_cant_be_run() {
+        assert!(!can_run("pc-test-no-such-program"));
     }
 }

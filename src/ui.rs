@@ -1844,6 +1844,9 @@ fn draw_input_dialog(
     draw_dialog_frame(frame, classic_style, title, sections, true);
 }
 
+/// After the git status switch's right label when git can't be run.
+const SETTING_GIT_NOT_FOUND: &str = "(git not found)";
+
 const SETTINGS_HINT: &str =
     "\u{2191}/\u{2193} move   \u{2190}/\u{2192}/Space toggle   Enter save   Esc cancel";
 
@@ -1863,9 +1866,18 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
         .max()
         .unwrap_or(0);
 
+    // A switch that can't be changed now says why after its right label.
+    let right_label = |item: &SettingItem| {
+        let label = item.sides()[1].0;
+        if app.setting_disabled(*item) {
+            format!("{label} {SETTING_GIT_NOT_FOUND}")
+        } else {
+            label.to_string()
+        }
+    };
     let right_col_width = SettingItem::ALL
         .iter()
-        .map(|item| item.sides()[1].0.chars().count())
+        .map(|item| right_label(item).chars().count())
         .max()
         .unwrap_or(0);
 
@@ -1874,7 +1886,8 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
     // the selection never resizes the box.
     let mut rows = vec![DialogLine::Text(Line::from(""))];
     rows.extend(SettingItem::ALL.iter().enumerate().map(|(idx, item)| {
-        let [(left_label, left_value), (right_label, _)] = item.sides();
+        let [(left_label, left_value), _] = item.sides();
+        let right_label = right_label(item);
         let (left_box, right_box) = if app.setting_value(*item) == left_value {
             ("[x]", "[ ]")
         } else {
@@ -1883,7 +1896,7 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
         let text = format!(
             " {left_label:<left_col_width$} {left_box}{SWITCH_TRACK}{right_box} {right_label:<right_col_width$} ",
         );
-        let (style, fill_bg) = if idx == selected {
+        let (mut style, fill_bg) = if idx == selected {
             (
                 Style::default()
                     .bg(pal.field_bg)
@@ -1894,6 +1907,14 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
         } else {
             (Style::default().bg(pal.bg).fg(pal.fg), pal.bg)
         };
+        // Greyed out like a menu item that does nothing now.
+        if app.setting_disabled(*item) {
+            style = style.fg(if app.classic_style {
+                classic::MENU_DISABLED_FG
+            } else {
+                Color::DarkGray
+            });
+        }
         DialogLine::Field {
             content: vec![Span::styled(text, style)],
             fill_bg,
@@ -2563,7 +2584,7 @@ impl PaneLook {
             classic_style: app.classic_style,
             show_totals: app.pane_totals,
             show_headers: app.column_headers,
-            show_git: app.git_status,
+            show_git: app.show_git(),
             columns_width: u16::MAX,
         }
     }
@@ -5989,6 +6010,64 @@ mod tests {
             pane.poll_git(true);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Without git the panes draw no git state, even one they still hold.
+    #[test]
+    fn no_git_status_without_git() {
+        use ratatui::backend::TestBackend;
+        let dir = std::env::temp_dir().join("pc_ui_git_none");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "x").unwrap();
+        let mut app = App::new().unwrap();
+        app.left = Pane::new(dir.clone(), false).unwrap();
+        app.right = Pane::new(dir.clone(), false).unwrap();
+        app.git_status = true;
+        app.left
+            .git
+            .set_view(&dir, crate::git::parse_status(GIT_SAMPLE), "");
+        let width = dir.to_string_lossy().chars().count() as u16 * 2 + 60;
+        let draw = |app: &mut App| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = draw(&mut app);
+        assert!(text.contains("git: master"), "{text}");
+        app.git_available = false;
+        let text = draw(&mut app);
+        assert!(!text.contains("git:"), "{text}");
+        assert!(!row_text_with(&text, "a.rs").contains(" M "), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Without git its switch is greyed out, saying why.
+    #[test]
+    fn the_git_status_setting_is_greyed_out_without_git() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new().unwrap();
+        app.run_action(Action::Settings).unwrap();
+        for classic_style in [false, true] {
+            app.classic_style = classic_style;
+            for git_available in [true, false] {
+                app.git_available = git_available;
+                let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                let buf = terminal.backend().buffer();
+                let text = buffer_text(buf);
+                let (line, y) = row_with(buf, "Show git status");
+                assert_eq!(line.contains("(git not found)"), !git_available, "{text}");
+                let at = line.find("Show git status").unwrap();
+                let x = line[..at].chars().count() as u16;
+                let dim = if classic_style {
+                    classic::MENU_DISABLED_FG
+                } else {
+                    Color::DarkGray
+                };
+                assert_eq!(buf[(x, y)].fg == dim, !git_available, "{text}");
+            }
+        }
     }
 
     fn row_text_with(text: &str, name: &str) -> String {

@@ -582,6 +582,10 @@ pub struct App {
     /// Whether panes in a git work tree show each entry's git state, and
     /// the branch and the repo's change counts in the status row.
     pub git_status: bool,
+    /// Whether `git` can be run here, found once at startup: without it
+    /// git is off for the session (no status, no Changes view, the setting
+    /// greyed out) while the saved `git_status` stays as it was.
+    pub git_available: bool,
     /// Height (in text rows) of the preview pane in the last drawn frame,
     /// so scrolling can stop once the last line reaches the bottom of the
     /// visible area instead of scrolling it away entirely.
@@ -806,6 +810,8 @@ impl App {
             use_trash,
             column_headers,
             git_status,
+            // Tests choose for themselves, whatever the host has.
+            git_available: cfg!(test) || crate::git::available(),
             preview_visible_lines: 0,
             preview_visible_width: 0,
             pane_visible_lines: 0,
@@ -1513,7 +1519,7 @@ impl App {
         if self.editor_only {
             return;
         }
-        let enabled = self.git_status;
+        let enabled = self.show_git();
         let mut lost = false;
         for pane in [&mut self.left, &mut self.right] {
             lost |= pane.poll_git(enabled);
@@ -1532,6 +1538,11 @@ impl App {
         if lost {
             self.notice_when_free("Not a git repository".to_string());
         }
+    }
+
+    /// Whether panes show git status: the setting, where git can be run.
+    pub fn show_git(&self) -> bool {
+        self.git_status && self.git_available
     }
 
     /// Whether a `git status` is still running for either pane.
@@ -2015,6 +2026,9 @@ impl App {
     /// pane's own directory, so the other pane is no business of theirs;
     /// Pack packs only files on disk, not what's inside an archive.
     pub fn ruled_out(&self, action: Action) -> Option<String> {
+        if action == Action::GitChanges && !self.git_available {
+            return Some("git not found".to_string());
+        }
         let targets_other_pane = matches!(action, Action::Copy | Action::Move);
         // "Pack...", as a verb.
         let verb = action.label().trim_end_matches("...");
@@ -2420,11 +2434,19 @@ impl App {
         }
     }
 
+    /// Whether a switch can't be changed now: git status without git.
+    pub fn setting_disabled(&self, item: SettingItem) -> bool {
+        item == SettingItem::GitStatus && !self.git_available
+    }
+
     /// Toggles the selected switch in memory only — not persisted until
     /// `settings_save`, so `settings_cancel` can still revert it.
     pub fn settings_toggle_selected(&mut self) {
         if let Dialog::Settings { selected, .. } = &self.dialog {
             let item = SettingItem::ALL[*selected];
+            if self.setting_disabled(item) {
+                return;
+            }
             let value = self.setting_value(item);
             self.set_setting_value(item, !value);
         }
@@ -2445,6 +2467,9 @@ impl App {
     fn settings_select_side(&mut self, side: usize) {
         if let Dialog::Settings { selected, .. } = &self.dialog {
             let item = SettingItem::ALL[*selected];
+            if self.setting_disabled(item) {
+                return;
+            }
             self.set_setting_value(item, item.sides()[side].1);
         }
     }
@@ -7119,6 +7144,67 @@ mod tests {
         app.left.change_dir(Path::new("src")).unwrap();
         assert!(!app.left.in_changes());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn without_git_ctrl_g_and_its_menu_item_say_git_not_found() {
+        let (mut app, base) = app_in_repo("pc_test_changes_no_git");
+        app.git_available = false;
+        assert!(
+            !app.action_enabled(Action::GitChanges),
+            "greyed in the menu"
+        );
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.left.in_changes());
+        assert!(!app.left.git.is_waiting(), "git isn't asked");
+        assert_eq!(app.error_dialog.take().as_deref(), Some("git not found"));
+        assert!(app.error_dialog_is_notice);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn without_git_no_status_is_kept_or_asked_for() {
+        let (mut app, base) = app_in_repo("pc_test_status_no_git");
+        app.git_available = false;
+        assert!(app.git_status, "the setting itself is on");
+        assert!(!app.show_git());
+        app.poll_git();
+        assert!(app.left.git.view.is_none());
+        assert!(!app.left.git.is_pending() && !app.right.git.is_pending());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn without_git_its_setting_cant_be_switched_and_stays_saved() {
+        let config = own_settings_dir("no_git");
+        let mut app = App::new().unwrap();
+        app.git_available = false;
+        assert!(app.git_status);
+        app.run_action(Action::Settings).unwrap();
+        let row = SettingItem::ALL
+            .iter()
+            .position(|item| *item == SettingItem::GitStatus)
+            .unwrap();
+        if let Dialog::Settings { selected, .. } = &mut app.dialog {
+            *selected = row;
+        }
+        assert!(app.setting_disabled(SettingItem::GitStatus));
+        app.settings_toggle_selected();
+        app.settings_select_right();
+        assert!(app.git_status, "not switched off");
+        app.settings_save();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        assert!(saved.lines().any(|l| l == "git_status=true"), "{saved}");
+        // Saved off, it stays off: nothing writes it either way.
+        app.git_status = false;
+        app.persist_settings();
+        let mut app = App::new().unwrap();
+        app.git_available = false;
+        app.persist_settings();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        assert!(saved.lines().any(|l| l == "git_status=false"), "{saved}");
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
     }
 
     #[test]
