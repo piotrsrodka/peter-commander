@@ -5179,8 +5179,9 @@ mod tests {
         app.run_action(Action::Edit).unwrap();
         keys(&mut app, "y");
         // The file's place is taken by a directory: neither writing in place
-        // nor renaming over it can work.
-        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        // nor renaming over it can work. The file is moved aside, not
+        // removed, so the directory can't get its freed inode and pass for it.
+        std::fs::rename(dir.join("a.txt"), dir.join("a.old")).unwrap();
         std::fs::create_dir(dir.join("a.txt")).unwrap();
         app.run_action(Action::Quit).unwrap();
         app.activate_unsaved_button();

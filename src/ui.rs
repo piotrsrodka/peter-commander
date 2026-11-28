@@ -5097,7 +5097,7 @@ mod tests {
         // quick search.
         app.command_line = "ls".to_string();
         let rows = short_screen(&mut app, 5);
-        assert!(rows[4].contains("> ls"), "{rows:#?}");
+        assert!(is_command_line(&rows[4]), "{rows:#?}");
         assert!(!rows[4].contains('\u{2514}'), "{rows:#?}");
         assert_eq!(app.pane_visible_lines, 3);
         app.command_line.clear();
