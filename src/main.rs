@@ -416,6 +416,13 @@ fn run(
             // a terminal this quiet isn't worth quitting over.
             let _ = terminal.clear();
         }
+        // A zoomed font (Ctrl+/Ctrl- in the terminal) means cells of another
+        // size in pixels: pictures are re-encoded for it, and whatever was
+        // drawn for the old size is wiped, even if the column and row
+        // counts stayed the same and the terminal didn't resize.
+        if app.image_preview.refresh_cell_size() {
+            let _ = terminal.clear();
+        }
 
         // One finished frame at a time: a terminal that knows synchronized
         // updates shows nothing of a redraw until it's done, so resizing
