@@ -431,6 +431,16 @@ pub struct App {
     pub menu_open: bool,
     pub menu_category: usize,
     pub menu_item: usize,
+    /// The first row the open dropdown shows, when it's taller than the
+    /// screen: a place in `menu_view`, kept in step with `menu_item` while
+    /// drawing and moved by the mouse wheel.
+    pub menu_scroll: usize,
+    /// The open dropdown's rows as last drawn, by item index: all of the
+    /// category's items, or on a short screen fewer — no separators, then
+    /// no grayed-out items either (see `ui::menu_view`).
+    pub menu_view: Vec<usize>,
+    /// How many of `menu_view` the dropdown had room for when last drawn.
+    pub menu_view_rows: usize,
     pub status_message: String,
     pub dialog: Dialog,
     /// Which button of the current dialog's `[ Primary ]  [ Cancel ]` row
@@ -758,6 +768,9 @@ impl App {
             menu_open: false,
             menu_category: 0,
             menu_item: 0,
+            menu_scroll: 0,
+            menu_view: Vec::new(),
+            menu_view_rows: 0,
             status_message: String::new(),
             dialog: Dialog::None,
             dialog_cancel_focused: false,
@@ -2170,6 +2183,8 @@ impl App {
         self.menu_open = false;
         self.menu_category = 0;
         self.menu_item = 0;
+        self.menu_scroll = 0;
+        self.menu_view.clear();
         self.menu_bar_tiles.clear();
         self.menu_item_tiles.clear();
     }
@@ -2185,6 +2200,8 @@ impl App {
         self.menu_open = true;
         self.menu_category = category.min(self.menu_bar().len() - 1);
         self.menu_item = 0;
+        self.menu_scroll = 0;
+        self.menu_view.clear();
         self.snap_menu_item_to_enabled();
     }
 
@@ -2199,12 +2216,16 @@ impl App {
             self.menu_category -= 1;
         }
         self.menu_item = 0;
+        self.menu_scroll = 0;
+        self.menu_view.clear();
         self.snap_menu_item_to_enabled();
     }
 
     pub fn menu_right(&mut self) {
         self.menu_category = (self.menu_category + 1) % self.menu_bar().len();
         self.menu_item = 0;
+        self.menu_scroll = 0;
+        self.menu_view.clear();
         self.snap_menu_item_to_enabled();
     }
 
@@ -2214,6 +2235,44 @@ impl App {
     fn snap_menu_item_to_enabled(&mut self) {
         let items = self.menu_bar()[self.menu_category].items;
         if let Some(idx) = items.iter().position(|action| self.action_enabled(*action)) {
+            self.menu_item = idx;
+        }
+    }
+
+    /// The mouse wheel over an open dropdown taller than the screen: the
+    /// view moves a row, and the selection, like a list's cursor, comes
+    /// along to the nearest enabled item still in sight, so drawing (which
+    /// keeps the selection in view) leaves the view where the wheel put it.
+    pub fn menu_wheel(&mut self, down: bool) {
+        let len = self.menu_view.len();
+        let rows = self.menu_view_rows;
+        if rows == 0 || len <= rows {
+            return;
+        }
+        let first = self.menu_scroll.min(len - rows);
+        let first = if down {
+            (first + 1).min(len - rows)
+        } else {
+            first.saturating_sub(1)
+        };
+        self.menu_scroll = first;
+        let items = self.menu_bar()[self.menu_category].items;
+        let Some(at) = self.menu_view.iter().position(|&idx| idx == self.menu_item) else {
+            return;
+        };
+        if (first..first + rows).contains(&at) {
+            return;
+        }
+        let enabled = |&&idx: &&usize| self.action_enabled(items[idx]);
+        // Off the top: the first enabled row from the top down; off the
+        // bottom, the last from the bottom up. Past the view if it shows
+        // none, and drawing then scrolls to that.
+        let found = if at < first {
+            self.menu_view[first..].iter().find(enabled)
+        } else {
+            self.menu_view[..first + rows].iter().rev().find(enabled)
+        };
+        if let Some(&idx) = found {
             self.menu_item = idx;
         }
     }

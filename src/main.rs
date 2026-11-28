@@ -844,8 +844,9 @@ fn side_at(app: &App, column: u16, row: u16) -> Option<app::Side> {
 /// Mouse support: wheel scrolls a pane (or the quick-view preview, if that's
 /// what's showing under the pointer) by exactly one row per notch, and
 /// clicking an F-key bar tile does whatever pressing that key would do.
-/// Ignored while a dialog, the pulldown menu, or help is open, matching how
-/// `handle_key` gates those same keyboard shortcuts.
+/// Ignored while a dialog or help is open, matching how `handle_key` gates
+/// those same keyboard shortcuts; with the pulldown menu open, the wheel
+/// scrolls it and a click picks an item or closes it.
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     if app.error_dialog.is_some()
         || app.job_visible
@@ -864,11 +865,16 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     }
 
     match mouse.kind {
+        // An open menu takes the wheel, wherever the pointer is, as it takes
+        // the arrows: it scrolls if it's taller than the screen.
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.menu_open => {
+            if !app.debounced_scroll() {
+                app.menu_wheel(mouse.kind == MouseEventKind::ScrollDown);
+            }
+        }
         // Only the active pane has a visible highlight, so scrolling the
         // inactive one would move its selection with no visible feedback.
-        // Blocked while the menu is open too, same as the keyboard's
-        // arrows are repurposed for menu navigation in that state.
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if !app.menu_open => {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             if app.debounced_scroll() {
                 return Ok(());
             }
@@ -1761,6 +1767,181 @@ mod tests {
             app.preview_scroll_x, 4,
             "wrapped text doesn't scroll sideways"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On a screen too short for the menu and F-key bars, clicks go by
+    /// what's drawn: nothing on the top or bottom row, until the menu is
+    /// opened over the panes, and then its bar and items take clicks.
+    #[test]
+    fn clicks_on_a_screen_without_the_bars() {
+        let (mut app, dir) = app_on_a_file("short_clicks", "x\n", false);
+        let draw_at = |app: &mut App, height| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        };
+        let draw = |app: &mut App| draw_at(app, 10);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        // Taller first, so there were bars to click before the screen shrank.
+        draw_at(&mut app, 12);
+        let quit = |app: &App, row| {
+            app.fn_key_tiles.iter().any(|(rect, action)| {
+                rect.contains(Position::new(76, row)) && *action == Some(Action::Quit)
+            })
+        };
+        assert!(quit(&app, 11));
+        draw(&mut app);
+        assert!(app.fn_key_tiles.is_empty());
+        // Row 0 is the panes' top border, the last row the command line.
+        mouse(&mut app, down, 2, 0);
+        assert!(!app.menu_open);
+        mouse(&mut app, down, 76, 9);
+        assert!(!app.menu_open && matches!(app.dialog, Dialog::None));
+        assert!(!app.should_quit);
+
+        app.open_menu();
+        draw(&mut app);
+        // "Options" on the bar drawn over the top row.
+        let (options, _) = app.menu_bar_tiles[1];
+        mouse(&mut app, down, options.x + 1, 0);
+        assert!(app.menu_open);
+        assert_eq!(app.menu_category, 1);
+        draw(&mut app);
+        let (settings, _) = app.menu_item_tiles[0];
+        mouse(&mut app, down, settings.x + 1, settings.y);
+        assert!(!app.menu_open);
+        assert!(app.dialog_is_settings());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A menu cut short by the screen takes clicks on the items it shows,
+    /// scrolled: the bottom row is the last item once the menu has
+    /// scrolled down to it.
+    #[test]
+    fn clicks_on_a_scrolled_menu_go_to_the_items_shown() {
+        let (mut app, dir) = app_on_a_file("scrolled_menu_clicks", "x\n", false);
+        let draw = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        // Command, from About up: Up wraps to Quit at the bottom.
+        app.open_menu_at(2);
+        app.menu_up();
+        draw(&mut app);
+        let items = app.menu_bar()[2].items;
+        assert_eq!(app.menu_item_tiles.len(), 7);
+        let (bottom, idx) = *app.menu_item_tiles.last().unwrap();
+        assert_eq!((bottom.y, items[idx]), (8, Action::Quit));
+        // The top row shows what's scrolled there, not the menu's first item.
+        let (top, idx) = app.menu_item_tiles[0];
+        assert_eq!(top.y, 2);
+        assert_eq!(idx, app.menu_view[app.menu_view.len() - 7]);
+        assert_ne!(items[idx], items[0]);
+        mouse(&mut app, down, bottom.x + 1, bottom.y);
+        assert!(!app.menu_open);
+        assert!(matches!(app.dialog, Dialog::ConfirmQuit));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The wheel over a menu taller than the screen moves its view a row
+    /// a notch, as far as it goes; the selection comes along to stay in
+    /// sight, drawing leaves the view where the wheel put it, and clicks go
+    /// to the items then shown.
+    #[test]
+    fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
+        let (mut app, dir) = app_on_a_file("wheel_menu", "x\n", false);
+        let draw_at = |app: &mut App, height| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        };
+        let draw = |app: &mut App| draw_at(app, 10);
+        // Notches closer together than that are taken for one.
+        let wheel = |app: &mut App, kind| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            mouse(app, kind, 40, 5);
+        };
+        let tile_ids =
+            |app: &App| -> Vec<usize> { app.menu_item_tiles.iter().map(|&(_, idx)| idx).collect() };
+
+        // A menu that fits doesn't move.
+        app.open_menu_at(2);
+        draw_at(&mut app, 24);
+        let all = tile_ids(&app);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        draw_at(&mut app, 24);
+        assert_eq!(tile_ids(&app), all);
+        assert_eq!(app.menu_item, all[0]);
+
+        // Command, 7 rows on 10: down a notch, the selection off the top
+        // goes to the new top row.
+        app.open_menu_at(2);
+        draw(&mut app);
+        let view = app.menu_view.clone();
+        assert!(view.len() > 7);
+        assert_eq!(tile_ids(&app), view[..7]);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        draw(&mut app);
+        assert_eq!(tile_ids(&app), view[1..8]);
+        assert_eq!(app.menu_item, view[1]);
+        // A click on a row other than the selection runs what it shows.
+        let items = app.menu_bar()[2].items;
+        let (row, idx) = app.menu_item_tiles[3];
+        assert_eq!(idx, view[4]);
+        assert_ne!(idx, app.menu_item);
+        assert!(matches!(
+            items[idx],
+            Action::SortByName | Action::SortByExtension | Action::SortBySize
+        ));
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 1,
+            row.y,
+        );
+        assert!(!app.menu_open);
+        assert_eq!(app.menu_item, idx);
+        app.open_menu_at(2);
+        draw(&mut app);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        draw(&mut app);
+        assert_eq!(tile_ids(&app), view[1..8]);
+        // Down to the end, and no further.
+        for _ in 0..view.len() {
+            wheel(&mut app, MouseEventKind::ScrollDown);
+        }
+        draw(&mut app);
+        let end = view.len() - 7;
+        assert_eq!(tile_ids(&app), view[end..]);
+        // Up a notch: the selection, still in sight, stays.
+        let selected = app.menu_item;
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        draw(&mut app);
+        assert_eq!(app.menu_item, selected);
+        assert_eq!(tile_ids(&app), view[end - 1..view.len() - 1]);
+        // The keyboard takes it from there.
+        app.menu_up();
+        draw(&mut app);
+        assert!(tile_ids(&app).contains(&app.menu_item));
+
+        // Down again to Quit at the bottom, and a click on it.
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        draw(&mut app);
+        let items = app.menu_bar()[2].items;
+        let (bottom, idx) = *app.menu_item_tiles.last().unwrap();
+        assert_eq!((bottom.y, items[idx]), (8, Action::Quit));
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            bottom.x + 1,
+            bottom.y,
+        );
+        assert!(!app.menu_open);
+        assert!(matches!(app.dialog, Dialog::ConfirmQuit));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

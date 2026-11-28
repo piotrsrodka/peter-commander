@@ -99,23 +99,89 @@ fn draw_editor_in(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn draw_panels(frame: &mut Frame, app: &mut App) {
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // menu bar
-            Constraint::Min(3),    // panes
-            Constraint::Length(1), // command line
-            Constraint::Length(1), // F-key bar
-        ])
-        .split(frame.area());
+/// Lowest screen height with the F-key bar at the bottom; below it its row
+/// goes to the panes.
+const KEY_BAR_MIN_HEIGHT: u16 = 12;
+/// Narrowest screen with the F-key bar: narrower, too few keys would fit
+/// to be worth the row, which goes to the panes.
+const KEY_BAR_MIN_WIDTH: u16 = 30;
+/// Lowest screen height with the menu bar always on top; below it the bar
+/// shows only while the menu is open, over the panes' top row.
+const MENU_BAR_MIN_HEIGHT: u16 = 11;
+/// Lowest screen height with the panes' status row (and the line above it).
+const PANE_STATUS_MIN_HEIGHT: u16 = 10;
+/// Lowest screen height with the panes' column headers.
+const PANE_HEADERS_MIN_HEIGHT: u16 = 7;
+/// Lowest screen height with the command line always at the bottom; below
+/// it the line shows only while there's something typed on it (or a quick
+/// search), over the panes' bottom row.
+const COMMAND_LINE_MIN_HEIGHT: u16 = 6;
 
-    draw_menu_bar(frame, root[0], app);
+/// Where the panel view's rows go on a screen this size: the shorter the
+/// screen, the more it gives up — first the F-key bar, then the menu bar,
+/// then the panes' status rows, their column headers and last the command
+/// line. A narrow screen has no F-key bar either.
+struct PanelLayout {
+    /// The top row, where the menu bar goes — always there while the menu
+    /// is open, over the panes when `menu_bar_shown` is off.
+    menu_bar: Rect,
+    menu_bar_shown: bool,
+    panes: Rect,
+    /// The command line's row — over the panes' bottom row when
+    /// `command_line_shown` is off.
+    command_line: Rect,
+    command_line_shown: bool,
+    key_bar: Option<Rect>,
+    /// Whether the panes may keep their status row.
+    pane_status: bool,
+    /// Whether the panes may keep their column headers.
+    pane_headers: bool,
+}
+
+impl PanelLayout {
+    fn of(area: Rect) -> Self {
+        let menu_bar_shown = area.height >= MENU_BAR_MIN_HEIGHT;
+        let key_bar_shown = area.height >= KEY_BAR_MIN_HEIGHT && area.width >= KEY_BAR_MIN_WIDTH;
+        let command_line_shown = area.height >= COMMAND_LINE_MIN_HEIGHT;
+        let top = u16::from(menu_bar_shown).min(area.height);
+        let bottom_rows = u16::from(command_line_shown) + u16::from(key_bar_shown);
+        let row = |y: u16| Rect {
+            y,
+            height: 1.min(area.height),
+            ..area
+        };
+        let command_line_y = area.y + area.height.saturating_sub(bottom_rows.max(1));
+        Self {
+            menu_bar: row(area.y),
+            menu_bar_shown,
+            panes: Rect {
+                y: area.y + top,
+                height: area.height.saturating_sub(top + bottom_rows),
+                ..area
+            },
+            command_line: row(command_line_y),
+            command_line_shown,
+            key_bar: key_bar_shown.then(|| row(command_line_y + 1)),
+            pane_status: area.height >= PANE_STATUS_MIN_HEIGHT,
+            pane_headers: area.height >= PANE_HEADERS_MIN_HEIGHT,
+        }
+    }
+}
+
+fn draw_panels(frame: &mut Frame, app: &mut App) {
+    let layout = PanelLayout::of(frame.area());
+
+    if layout.menu_bar_shown {
+        draw_menu_bar(frame, layout.menu_bar, app);
+    } else {
+        // Nothing to click there until the menu opens over the panes.
+        app.menu_bar_tiles.clear();
+    }
 
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(root[1]);
+        .split(layout.panes);
 
     // -2 for the pane's own top/bottom border, and 2 more for the divider +
     // status footer row when that's on (see `draw_pane`), so PgUp/PgDn page
@@ -124,12 +190,11 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         columns_width: panes[0].width.min(panes[1].width).saturating_sub(2),
         ..PaneLook::of(app)
     };
-    // Down to one row for the listing, the status row (and the line above
-    // it) gives its two back; it returns, as set, once there's room.
+    // On a short screen the status row and the headers give their rows to
+    // the listing; they return, as set, once there's room.
+    look.show_totals &= layout.pane_status;
+    look.show_headers &= layout.pane_headers;
     let header_rows = u16::from(look.show_headers);
-    if look.show_totals && panes[0].height.saturating_sub(2 + header_rows + 2) <= 1 {
-        look.show_totals = false;
-    }
     let footer_rows = if look.show_totals { 2 } else { 0 };
     app.pane_visible_lines = panes[0]
         .height
@@ -215,11 +280,30 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    draw_command_line(frame, root[2], app);
-    draw_fn_key_bar(frame, root[3], app);
+    if layout.command_line_shown {
+        draw_command_line(frame, layout.command_line, app);
+    } else if !app.command_line.is_empty() || app.quick_search.is_some() {
+        // Typing still goes to the command line; while it has something
+        // on it, it shows over the panes' bottom row, like the menu bar
+        // over their top one.
+        frame.render_widget(Clear, layout.command_line);
+        draw_command_line(frame, layout.command_line, app);
+    }
+    match layout.key_bar {
+        Some(area) => draw_fn_key_bar(frame, area, app),
+        None => app.fn_key_tiles.clear(),
+    }
 
     if app.menu_open {
-        draw_menu_dropdown(frame, root[0], app);
+        // Like NC with its bar hidden: F9 brings the bar up over the top
+        // row for as long as the menu is open.
+        if !layout.menu_bar_shown {
+            // The bar's own paragraph only restyles the cells past its
+            // titles: without this the pane border would show through.
+            frame.render_widget(Clear, layout.menu_bar);
+            draw_menu_bar(frame, layout.menu_bar, app);
+        }
+        draw_menu_dropdown(frame, layout.menu_bar, app);
     }
 }
 
@@ -2083,35 +2167,56 @@ fn draw_menu_dropdown(frame: &mut Frame, menu_bar_area: Rect, app: &mut App) {
         .max()
         .unwrap_or(4);
     let width = (row_text_width as u16) + 4;
-    let height = category.items.len() as u16 + 2;
+    // Down to the screen's bottom edge: a menu too long for that sheds its
+    // separators, then its grayed-out items, then scrolls, like a list.
+    let top_y = menu_bar_area.y + 1;
+    let room = frame.area().bottom().saturating_sub(top_y);
+    let view = menu_view(
+        category.items,
+        |action| app.action_enabled(action),
+        app.menu_item,
+        room.saturating_sub(2) as usize,
+    );
+    let actions: Vec<Action> = view.iter().map(|&idx| category.items[idx]).collect();
+    let height = (view.len() as u16 + 2).min(room);
+    let rows = height.saturating_sub(2) as usize;
+    let selected = view
+        .iter()
+        .position(|&idx| idx == app.menu_item)
+        .unwrap_or(0);
+    let first = menu_scroll(&actions, selected, app.menu_scroll, rows);
+    app.menu_scroll = first;
+    app.menu_view_rows = rows;
+    app.menu_view = view.clone();
+    let shown = first..(first + rows).min(view.len());
 
     let area = Rect {
         x: x.min(frame.area().width.saturating_sub(width)),
-        y: menu_bar_area.y + 1,
+        y: top_y,
         width,
         height,
     };
 
     // Item rows sit 1 cell in from the block's border on every side.
-    app.menu_item_tiles = (0..category.items.len())
-        .map(|idx| {
+    app.menu_item_tiles = shown
+        .clone()
+        .map(|row| {
             (
                 Rect {
                     x: area.x + 1,
-                    y: area.y + 1 + idx as u16,
+                    y: area.y + 1 + (row - first) as u16,
                     width: area.width.saturating_sub(2),
                     height: 1,
                 },
-                idx,
+                view[row],
             )
         })
         .collect();
 
-    let items: Vec<ListItem> = category
-        .items
+    let items: Vec<ListItem> = view[shown.clone()]
         .iter()
-        .enumerate()
-        .map(|(idx, action)| {
+        .map(|&idx| {
+            let action = &category.items[idx];
             if *action == Action::Separator {
                 return ListItem::new(Line::from(Span::styled(
                     "\u{2500}".repeat(area.width.saturating_sub(2) as usize),
@@ -2201,11 +2306,11 @@ fn draw_menu_dropdown(frame: &mut Frame, menu_bar_area: Rect, app: &mut App) {
     // the dialogs.
     let border_style = menu_border_style(app.classic_style);
     let buf = frame.buffer_mut();
-    for (idx, action) in category.items.iter().enumerate() {
-        if *action != Action::Separator {
+    for row in shown.clone() {
+        if actions[row] != Action::Separator {
             continue;
         }
-        let y = area.y + 1 + idx as u16;
+        let y = area.y + 1 + (row - first) as u16;
         if let Some(cell) = buf.cell_mut((area.x, y)) {
             cell.set_symbol("\u{251c}").set_style(border_style);
         }
@@ -2213,6 +2318,59 @@ fn draw_menu_dropdown(frame: &mut Frame, menu_bar_area: Rect, app: &mut App) {
             cell.set_symbol("\u{2524}").set_style(border_style);
         }
     }
+
+    // A cut-off menu marks the border on the side there's more, near the
+    // right corner, as the borders' own titles sit.
+    if rows > 0 {
+        let x = area.right().saturating_sub(3);
+        if shown.start > 0
+            && let Some(cell) = buf.cell_mut((x, area.y))
+        {
+            cell.set_symbol("\u{25b2}").set_style(border_style);
+        }
+        if shown.end < view.len()
+            && let Some(cell) = buf.cell_mut((x, area.bottom() - 1))
+        {
+            cell.set_symbol("\u{25bc}").set_style(border_style);
+        }
+    }
+}
+
+/// The rows of a dropdown with `items`, by index, for `rows` rows of room:
+/// all of them if they fit; else without the separators; else without the
+/// grayed-out items too (the selection stays, whatever it is), and what's
+/// still too long scrolls.
+fn menu_view(
+    items: &[Action],
+    enabled: impl Fn(Action) -> bool,
+    selected: usize,
+    rows: usize,
+) -> Vec<usize> {
+    let mut view: Vec<usize> = (0..items.len()).collect();
+    if view.len() > rows {
+        view.retain(|&idx| items[idx] != Action::Separator || idx == selected);
+    }
+    if view.len() > rows {
+        view.retain(|&idx| enabled(items[idx]) || idx == selected);
+    }
+    view
+}
+
+/// The first of `items` a dropdown `rows` items tall shows, scrolled from
+/// `first` only as far as it takes to keep `selected` in sight.
+fn menu_scroll(items: &[Action], selected: usize, first: usize, rows: usize) -> usize {
+    let len = items.len();
+    if rows == 0 || len <= rows {
+        return 0;
+    }
+    let last_first = len - rows;
+    let mut first = first.min(last_first);
+    if selected < first {
+        first = selected;
+    } else if selected >= first + rows {
+        first = selected + 1 - rows;
+    }
+    first.min(last_first)
 }
 
 /// The pulldown's border (and separator) colors, matching `block` in
@@ -4686,7 +4844,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_down_to_one_row_drops_its_status_row() {
+    fn the_status_row_goes_below_ten_rows() {
         use crate::app::App;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -4699,12 +4857,436 @@ mod tests {
             terminal.draw(|frame| draw(frame, app)).unwrap();
             app.pane_visible_lines
         };
-        // 7 rows of pane: borders, header, status row and its line leave 2.
-        assert_eq!(rows(&mut app, 10), 2);
-        // 6 would leave 1: the status row goes, the listing gets 3.
-        assert_eq!(rows(&mut app, 9), 3);
+        // 9 rows of pane: borders, header, status row and its line leave 4
+        // (the bars go first, see `PanelLayout`).
+        assert_eq!(rows(&mut app, 12), 4);
+        assert_eq!(rows(&mut app, 10), 4);
+        // Below that the status row goes too: 8 rows of pane, 5 listed.
+        assert_eq!(rows(&mut app, 9), 5);
         assert!(app.pane_totals, "the setting stays as it was");
-        assert_eq!(rows(&mut app, 10), 2);
+        assert_eq!(rows(&mut app, 10), 4);
+    }
+
+    /// The panel view on an 80-column screen `height` rows tall, over a
+    /// fixed directory with column headers and the status row on.
+    fn short_screen(app: &mut App, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        buffer_text(terminal.backend().buffer())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn short_screen_app(name: &str) -> (App, PathBuf) {
+        let dir = crate::fs_ops::test_dir(&format!("pc_test_ui_{name}"));
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut app = App::new().unwrap();
+        app.classic_style = false;
+        app.pane_totals = true;
+        app.column_headers = true;
+        app.left = Pane::new(dir.clone(), false).unwrap();
+        app.right = Pane::new(dir.clone(), false).unwrap();
+        app.active = Side::Left;
+        (app, dir)
+    }
+
+    #[test]
+    fn a_short_screen_gives_up_the_key_bar_then_the_menu_bar_then_the_status_row() {
+        let (mut app, dir) = short_screen_app("short_tiers");
+        let status = |rows: &[String]| rows.iter().any(|row| row.contains(" files, "));
+
+        // 12: everything, as on any taller screen.
+        let rows = short_screen(&mut app, 12);
+        assert!(rows[0].contains("File  Options  Command"), "{rows:#?}");
+        assert!(rows[11].contains("10Quit"), "{rows:#?}");
+        assert!(rows[10].contains("> "), "{rows:#?}");
+        assert!(status(&rows), "{rows:#?}");
+        assert!(!app.fn_key_tiles.is_empty() && !app.menu_bar_tiles.is_empty());
+        assert_eq!(app.left_pane_area, Rect::new(0, 1, 40, 9));
+
+        // 11: no F-key bar, its row goes to the panes.
+        let rows = short_screen(&mut app, 11);
+        assert!(rows[0].contains("File  Options  Command"), "{rows:#?}");
+        assert!(rows[10].contains("> "), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("Quit")), "{rows:#?}");
+        assert!(app.fn_key_tiles.is_empty(), "nothing to click down there");
+        assert_eq!(app.left_pane_area, Rect::new(0, 1, 40, 9));
+        assert!(status(&rows), "{rows:#?}");
+
+        // 10: no menu bar either; the panes start at the top.
+        let rows = short_screen(&mut app, 10);
+        assert!(!rows[0].contains("Options"), "{rows:#?}");
+        assert!(rows[9].contains("> "), "{rows:#?}");
+        assert!(app.menu_bar_tiles.is_empty(), "nothing to click up there");
+        assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 9));
+        assert!(status(&rows), "{rows:#?}");
+        assert_eq!(app.pane_visible_lines, 4);
+
+        // 9: and no status row; the listing gets its two rows.
+        let rows = short_screen(&mut app, 9);
+        assert!(!status(&rows), "{rows:#?}");
+        assert!(rows[8].contains("> "), "{rows:#?}");
+        assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 8));
+        assert_eq!(app.pane_visible_lines, 5);
+
+        // The quick view's text gets the same rows as the listing beside it.
+        app.quick_view = true;
+        short_screen(&mut app, 9);
+        assert_eq!(app.preview_visible_lines, 6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_menu_opens_over_the_panes_with_its_bar_hidden() {
+        let (mut app, dir) = short_screen_app("short_menu");
+        let pane_top = short_screen(&mut app, 10)[0].clone();
+        app.open_menu_at(1);
+        for classic_style in [true, false] {
+            app.classic_style = classic_style;
+            let rows = short_screen(&mut app, 10);
+            assert_eq!(rows[0].trim_end(), "  File  Options  Command", "{rows:#?}");
+        }
+        let rows = short_screen(&mut app, 10);
+        assert!(
+            rows[1].contains('\u{250c}'),
+            "the dropdown's top: {rows:#?}"
+        );
+        assert!(rows[2].contains("Settings"), "{rows:#?}");
+        assert!(app.menu_bar_tiles.iter().all(|(rect, _)| rect.y == 0));
+        assert_eq!(app.menu_bar_tiles.len(), 3);
+        assert_eq!(app.menu_item_tiles[0].0.y, 2);
+        assert!(rows[9].contains("> "), "the command line stays: {rows:#?}");
+
+        // Closed again, the panes have their top row back.
+        app.close_menu();
+        assert_eq!(short_screen(&mut app, 10)[0], pane_top);
+        assert!(app.menu_bar_tiles.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn below_30_columns_there_is_no_key_bar() {
+        let (mut app, dir) = short_screen_app("narrow_key_bar");
+        let draw_at = |app: &mut App, width: u16| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = draw_at(&mut app, 30);
+        assert!(text.lines().nth(23).unwrap().starts_with("F1"), "{text}");
+        assert!(!app.fn_key_tiles.is_empty());
+        assert_eq!(app.left_pane_area.height, 21);
+        let text = draw_at(&mut app, 29);
+        assert!(!text.contains("F1"), "{text}");
+        assert!(app.fn_key_tiles.is_empty(), "nothing to click down there");
+        assert_eq!(app.left_pane_area.height, 22);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the menu open on its last item, a drawing at `height` keeps
+    /// every item tile on the screen and the selection among them.
+    fn menu_fits(app: &mut App, height: u16) {
+        app.open_menu();
+        app.menu_up();
+        short_screen(app, height);
+        let screen = Rect::new(0, 0, 80, height);
+        assert!(
+            app.menu_item_tiles
+                .iter()
+                .all(|(rect, _)| screen.union(*rect) == screen && rect.height == 1),
+            "height {height}: {:?}",
+            app.menu_item_tiles
+        );
+        if !app.menu_item_tiles.is_empty() {
+            assert!(
+                app.menu_item_tiles
+                    .iter()
+                    .any(|(_, idx)| *idx == app.menu_item),
+                "height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_screen_height_draws() {
+        let (mut app, dir) = short_screen_app("short_sweep");
+        for case in 0..4 {
+            app.quick_view = case & 1 != 0;
+            for height in 0..=13 {
+                app.menu_open = case & 2 != 0;
+                short_screen(&mut app, height);
+            }
+        }
+        app.quick_view = false;
+        app.command_line = "ls".to_string();
+        for height in 0..=13 {
+            short_screen(&mut app, height);
+            menu_fits(&mut app, height);
+            app.close_menu();
+        }
+        app.command_line.clear();
+        app.left.select_name("a.txt");
+        app.editor = Some(Editor::open(&dir.join("a.txt")).unwrap());
+        for focus_mode in [false, true] {
+            app.editor_focus_mode = focus_mode;
+            for menu_open in [false, true] {
+                for height in 0..=13 {
+                    app.menu_open = menu_open;
+                    short_screen(&mut app, height);
+                }
+            }
+            for height in 0..=13 {
+                menu_fits(&mut app, height);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn below_seven_rows_the_column_headers_go() {
+        let (mut app, dir) = short_screen_app("short_headers");
+        // The header row, under the panes' top border.
+        let headers = |rows: &[String]| rows[1].contains("Name");
+        let rows = short_screen(&mut app, 7);
+        assert!(headers(&rows), "{rows:#?}");
+        // 6 rows of pane: borders and header leave 3.
+        assert_eq!(app.pane_visible_lines, 3);
+        let rows = short_screen(&mut app, 6);
+        assert!(!headers(&rows), "{rows:#?}");
+        // 5 rows of pane, all but the borders listed; the sort order moves
+        // onto the top border, as with the headers off.
+        assert_eq!(app.pane_visible_lines, 3);
+        assert!(rows[0].contains("[Name"), "{rows:#?}");
+        assert!(rows[1].contains(".."), "{rows:#?}");
+        assert!(app.column_headers, "the setting stays as it was");
+        assert!(headers(&short_screen(&mut app, 7)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn below_six_rows_the_command_line_shows_only_while_typed_on() {
+        let (mut app, dir) = short_screen_app("short_command_line");
+        let rows = short_screen(&mut app, 6);
+        assert!(rows[5].contains("> "), "{rows:#?}");
+        assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 5));
+        assert_eq!(app.pane_visible_lines, 3);
+
+        // 5: the panes take its row, down to the bottom border.
+        let rows = short_screen(&mut app, 5);
+        assert!(!rows.iter().any(|row| row.contains("> ")), "{rows:#?}");
+        assert!(rows[4].starts_with('\u{2514}'), "{rows:#?}");
+        assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 5));
+        assert_eq!(app.pane_visible_lines, 3);
+
+        // Typing brings it back over the panes' bottom row, and so does a
+        // quick search.
+        app.command_line = "ls".to_string();
+        let rows = short_screen(&mut app, 5);
+        assert!(rows[4].contains("> ls"), "{rows:#?}");
+        assert!(!rows[4].contains('\u{2514}'), "{rows:#?}");
+        assert_eq!(app.pane_visible_lines, 3);
+        app.command_line.clear();
+        app.quick_search = Some("a".to_string());
+        let rows = short_screen(&mut app, 5);
+        assert!(rows[4].contains("Quick search: a"), "{rows:#?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_menu_taller_than_the_screen_scrolls_to_the_selection() {
+        let (mut app, dir) = short_screen_app("menu_scroll");
+        // On a file, for more of File to be enabled than 10 rows show.
+        app.left.select_name("a.txt");
+        let file_items = app.menu_bar()[0].items.len();
+
+        // A full screen shows the whole File menu, as it always has.
+        app.open_menu();
+        let rows = short_screen(&mut app, 24);
+        assert_eq!(app.menu_item_tiles.len(), file_items);
+        assert_eq!(app.menu_item_tiles[0], (app.menu_item_tiles[0].0, 0));
+        assert_eq!(app.menu_item_tiles[0].0.y, 2);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains(['\u{25b2}', '\u{25bc}']))
+        );
+
+        for classic_style in [true, false] {
+            app.classic_style = classic_style;
+            // 10 rows: the dropdown from row 1 to the bottom, 7 items.
+            app.open_menu();
+            let rows = short_screen(&mut app, 10);
+            assert_eq!(app.menu_item_tiles.len(), 7);
+            assert_eq!(app.menu_item_tiles.last().unwrap().0.y, 8);
+            // Without the grayed-out Open (a file is selected) and lines.
+            assert!(rows[2].contains("Rename"), "{rows:#?}");
+            assert!(rows[9].contains('\u{25bc}'), "more below: {rows:#?}");
+            assert!(!rows[1].contains('\u{25b2}'), "{rows:#?}");
+
+            // Up wraps to the last item: the menu scrolls to its end.
+            app.menu_up();
+            let rows = short_screen(&mut app, 10);
+            assert_eq!(app.menu_item, file_items - 1);
+            let (last, idx) = *app.menu_item_tiles.last().unwrap();
+            assert_eq!((last.y, idx), (8, file_items - 1));
+            assert!(rows[8].contains("Invert Selection"), "{rows:#?}");
+            assert!(rows[1].contains('\u{25b2}'), "more above: {rows:#?}");
+            assert!(!rows[9].contains('\u{25bc}'), "{rows:#?}");
+            let first = app.menu_item_tiles[0].1;
+            assert_eq!(first, app.menu_view[app.menu_view.len() - 7]);
+
+            // Back up, it scrolls only once the selection passes the top.
+            loop {
+                app.menu_up();
+                short_screen(&mut app, 10);
+                if app.menu_item < first {
+                    break;
+                }
+                assert_eq!(app.menu_item_tiles[0].1, first);
+            }
+            assert_eq!(app.menu_item_tiles[0].1, app.menu_item);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The open menu's item tiles, as actions.
+    fn menu_tile_actions(app: &App) -> Vec<Action> {
+        let items = app.menu_bar()[app.menu_category].items;
+        app.menu_item_tiles
+            .iter()
+            .map(|&(_, idx)| items[idx])
+            .collect()
+    }
+
+    fn no_scroll_marks(rows: &[String]) -> bool {
+        !rows
+            .iter()
+            .any(|row| row.contains(['\u{25b2}', '\u{25bc}']))
+    }
+
+    #[test]
+    fn a_full_screen_menu_keeps_its_separators_and_grayed_out_items() {
+        let (mut app, dir) = short_screen_app("menu_full");
+        for category in [0, 2] {
+            app.open_menu_at(category);
+            let rows = short_screen(&mut app, 24);
+            let items = app.menu_bar()[category].items;
+            assert_eq!(menu_tile_actions(&app), items, "{rows:#?}");
+            assert!(no_scroll_marks(&rows), "{rows:#?}");
+            let left = app.menu_item_tiles[0].0.x as usize - 1;
+            assert!(
+                rows.iter()
+                    .any(|row| row.chars().nth(left) == Some('\u{251c}')),
+                "{rows:#?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_menu_a_little_too_tall_drops_its_separators() {
+        let (mut app, dir) = short_screen_app("menu_no_lines");
+        let items = app.menu_bar()[0].items;
+        let real = items.iter().filter(|a| **a != Action::Separator).count();
+        assert!(real < items.len());
+        // From row 1 down: all with the frame needs `items.len() + 3` rows.
+        app.open_menu();
+        short_screen(&mut app, items.len() as u16 + 3);
+        assert_eq!(menu_tile_actions(&app), items);
+        for height in real as u16 + 3..items.len() as u16 + 3 {
+            let rows = short_screen(&mut app, height);
+            let shown = menu_tile_actions(&app);
+            assert_eq!(shown.len(), real, "height {height}: {rows:#?}");
+            assert!(!shown.contains(&Action::Separator));
+            // Grayed-out items stay while they fit.
+            assert!(shown.iter().any(|a| !app.action_enabled(*a)));
+            assert!(no_scroll_marks(&rows), "{rows:#?}");
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.chars().nth(1) == Some('\u{251c}')),
+                "{rows:#?}"
+            );
+            // The rows go one after another, under the menu bar.
+            for (row, (rect, _)) in app.menu_item_tiles.iter().enumerate() {
+                assert_eq!(rect.y, 2 + row as u16);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shorter_menu_drops_its_grayed_out_items_too() {
+        let (mut app, dir) = short_screen_app("menu_no_gray");
+        let items = app.menu_bar()[0].items;
+        let real = items.iter().filter(|a| **a != Action::Separator).count();
+        let enabled: Vec<usize> = (0..items.len())
+            .filter(|&idx| app.action_enabled(items[idx]))
+            .collect();
+        assert!(enabled.len() < real, "something in File is grayed out");
+        let height = enabled.len() as u16 + 3;
+        app.open_menu();
+        let rows = short_screen(&mut app, height);
+        let tiles: Vec<usize> = app.menu_item_tiles.iter().map(|&(_, idx)| idx).collect();
+        assert_eq!(tiles, enabled, "{rows:#?}");
+        assert!(no_scroll_marks(&rows), "{rows:#?}");
+
+        // Down goes through exactly the items shown, then wraps.
+        let mut visited = vec![app.menu_item];
+        for _ in 1..enabled.len() {
+            app.menu_down();
+            short_screen(&mut app, height);
+            visited.push(app.menu_item);
+            assert!(tiles.contains(&app.menu_item));
+        }
+        assert_eq!(visited, enabled);
+        app.menu_down();
+        assert_eq!(app.menu_item, enabled[0]);
+        app.menu_up();
+        assert_eq!(app.menu_item, *enabled.last().unwrap());
+
+        // A row one shorter scrolls the shortened menu.
+        short_screen(&mut app, height - 1);
+        assert_eq!(app.menu_item_tiles.len(), enabled.len() - 1);
+        assert!(
+            app.menu_item_tiles
+                .iter()
+                .all(|&(_, idx)| enabled.contains(&idx))
+        );
+
+        // Picking an item runs that item.
+        app.open_menu();
+        while items[app.menu_item] != Action::MkDir {
+            app.menu_down();
+        }
+        short_screen(&mut app, height);
+        app.confirm_menu_selection().unwrap();
+        assert!(!app.menu_open);
+        assert!(matches!(
+            app.dialog,
+            Dialog::TextInput {
+                kind: crate::app::TextInputKind::MkDir,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_shortened_menu_keeps_a_grayed_out_selection() {
+        let items = crate::menu::MENU_BAR[0].items;
+        // Too short even without the lines: only the selection is left of
+        // a menu with nothing enabled.
+        let view = menu_view(items, |_| false, 3, 5);
+        assert_eq!(view, [3]);
+        let view = menu_view(items, |a| a != Action::Separator, 6, 100);
+        assert_eq!(view, (0..items.len()).collect::<Vec<_>>());
+        let view = menu_view(items, |a| a != Action::Separator, 6, items.len() - 1);
+        assert_eq!(view.len(), items.len() - 2, "the selected line stays");
+        assert!(view.contains(&6));
     }
 
     #[test]
