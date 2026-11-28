@@ -1,6 +1,6 @@
 # Maintainer: Piotr Srodka <piotr.srodka@hey.com>
 pkgname=peter-commander
-pkgver=0.12.0
+pkgver=0.13.0
 pkgrel=1
 pkgdesc="A dual-pane terminal file manager"
 arch=('x86_64' 'aarch64')
@@ -9,7 +9,7 @@ license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/piotrsrodka/peter-commander/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('9c08f75129b42111cea1959704540d817e1206bb862dfe964a504ac9f16ff131')
+sha256sums=('e8f419728bedc18b8e5fa57848253408f51840cd2b123dcefb1ee0348c8edaef')
 
 prepare() {
     cd "$pkgname-$pkgver"
