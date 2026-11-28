@@ -4879,6 +4879,15 @@ mod tests {
             .collect()
     }
 
+    /// The command line's row: the cwd and `> `, which a long cwd (macOS's
+    /// temp dirs) pushes off the right edge, so told by what it isn't.
+    fn is_command_line(row: &str) -> bool {
+        row.contains("> ")
+            || (row.starts_with(' ')
+                && !row.starts_with("  ")
+                && !row.contains(['│', '┌', '└', '├', '─']))
+    }
+
     fn short_screen_app(name: &str) -> (App, PathBuf) {
         let dir = crate::fs_ops::test_dir(&format!("pc_test_ui_{name}"));
         std::fs::write(dir.join("a.txt"), "x").unwrap();
@@ -4901,7 +4910,7 @@ mod tests {
         let rows = short_screen(&mut app, 12);
         assert!(rows[0].contains("File  Options  Command"), "{rows:#?}");
         assert!(rows[11].contains("10Quit"), "{rows:#?}");
-        assert!(rows[10].contains("> "), "{rows:#?}");
+        assert!(is_command_line(&rows[10]), "{rows:#?}");
         assert!(status(&rows), "{rows:#?}");
         assert!(!app.fn_key_tiles.is_empty() && !app.menu_bar_tiles.is_empty());
         assert_eq!(app.left_pane_area, Rect::new(0, 1, 40, 9));
@@ -4909,7 +4918,7 @@ mod tests {
         // 11: no F-key bar, its row goes to the panes.
         let rows = short_screen(&mut app, 11);
         assert!(rows[0].contains("File  Options  Command"), "{rows:#?}");
-        assert!(rows[10].contains("> "), "{rows:#?}");
+        assert!(is_command_line(&rows[10]), "{rows:#?}");
         assert!(!rows.iter().any(|row| row.contains("Quit")), "{rows:#?}");
         assert!(app.fn_key_tiles.is_empty(), "nothing to click down there");
         assert_eq!(app.left_pane_area, Rect::new(0, 1, 40, 9));
@@ -4918,7 +4927,7 @@ mod tests {
         // 10: no menu bar either; the panes start at the top.
         let rows = short_screen(&mut app, 10);
         assert!(!rows[0].contains("Options"), "{rows:#?}");
-        assert!(rows[9].contains("> "), "{rows:#?}");
+        assert!(is_command_line(&rows[9]), "{rows:#?}");
         assert!(app.menu_bar_tiles.is_empty(), "nothing to click up there");
         assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 9));
         assert!(status(&rows), "{rows:#?}");
@@ -4927,7 +4936,7 @@ mod tests {
         // 9: and no status row; the listing gets its two rows.
         let rows = short_screen(&mut app, 9);
         assert!(!status(&rows), "{rows:#?}");
-        assert!(rows[8].contains("> "), "{rows:#?}");
+        assert!(is_command_line(&rows[8]), "{rows:#?}");
         assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 8));
         assert_eq!(app.pane_visible_lines, 5);
 
@@ -4957,7 +4966,10 @@ mod tests {
         assert!(app.menu_bar_tiles.iter().all(|(rect, _)| rect.y == 0));
         assert_eq!(app.menu_bar_tiles.len(), 3);
         assert_eq!(app.menu_item_tiles[0].0.y, 2);
-        assert!(rows[9].contains("> "), "the command line stays: {rows:#?}");
+        assert!(
+            is_command_line(&rows[9]),
+            "the command line stays: {rows:#?}"
+        );
 
         // Closed again, the panes have their top row back.
         app.close_menu();
@@ -5070,13 +5082,13 @@ mod tests {
     fn below_six_rows_the_command_line_shows_only_while_typed_on() {
         let (mut app, dir) = short_screen_app("short_command_line");
         let rows = short_screen(&mut app, 6);
-        assert!(rows[5].contains("> "), "{rows:#?}");
+        assert!(is_command_line(&rows[5]), "{rows:#?}");
         assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 5));
         assert_eq!(app.pane_visible_lines, 3);
 
         // 5: the panes take its row, down to the bottom border.
         let rows = short_screen(&mut app, 5);
-        assert!(!rows.iter().any(|row| row.contains("> ")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| is_command_line(row)), "{rows:#?}");
         assert!(rows[4].starts_with('\u{2514}'), "{rows:#?}");
         assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 5));
         assert_eq!(app.pane_visible_lines, 3);

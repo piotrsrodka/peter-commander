@@ -6608,7 +6608,7 @@ mod tests {
         };
         assert_eq!(
             transfer.field.text(),
-            dir.join("left/Zlecenie").display().to_string()
+            dir.join("left").join("Zlecenie").display().to_string()
         );
         app.confirm_dialog().unwrap();
         wait_for_job(&mut app);
@@ -6679,7 +6679,7 @@ mod tests {
         };
         assert_eq!(
             transfer.field.text(),
-            dir.join("left/pack").display().to_string()
+            dir.join("left").join("pack").display().to_string()
         );
         app.confirm_dialog().unwrap();
         wait_for_job(&mut app);
