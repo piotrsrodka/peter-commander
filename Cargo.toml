@@ -26,9 +26,12 @@ ratatui-image = { version = "11.1.0", default-features = false, features = ["cro
 shell-words = "1.1.1"
 signal-hook = "0.4.4"
 tar = { version = "0.4.46", default-features = false }
-trash = "5.2.9"
 unicode-width = "0.2.2"
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
+
+# The trash crate has no Android backend (Termux): F8 deletes there.
+[target."cfg(not(target_os = \"android\"))".dependencies]
+trash = "5.2.9"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.190"

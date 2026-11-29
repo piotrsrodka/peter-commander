@@ -743,7 +743,8 @@ impl App {
         let use_trash = saved_settings
             .get(SettingItem::UseTrash.key())
             .copied()
-            .unwrap_or(true);
+            // Android has no trash to move files to.
+            .unwrap_or(!cfg!(target_os = "android"));
         let column_headers = saved_settings
             .get(SettingItem::ColumnHeaders.key())
             .copied()
@@ -3988,7 +3989,7 @@ impl App {
         let trashing = delete_kind != DialogKind::Delete;
         if action.deletes_file() && on_disk {
             let deleted = if trashing {
-                trash::delete(&file).map_err(anyhow::Error::from)
+                fs_ops::move_to_trash(&file)
             } else {
                 fs_ops::delete_recursive(&file)
             };
@@ -4354,7 +4355,7 @@ impl App {
         let mut errors: Vec<String> = Vec::new();
         for (name, src) in &items {
             let result = if trashing {
-                trash::delete(src).map_err(anyhow::Error::from)
+                fs_ops::move_to_trash(src)
             } else {
                 fs_ops::delete_recursive(src)
             };

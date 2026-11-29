@@ -382,6 +382,18 @@ pub fn trash_needs_copy(dir: &Path) -> bool {
     trash_dev.is_some_and(|dev| dev != dir_dev)
 }
 
+/// Moves `path` to the system trash.
+#[cfg(not(target_os = "android"))]
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    trash::delete(path).map_err(anyhow::Error::from)
+}
+
+/// Android (Termux) has no trash; Settings → "Use trash" off deletes instead.
+#[cfg(target_os = "android")]
+pub fn move_to_trash(_path: &Path) -> Result<()> {
+    bail!("no trash on Android; turn off \"Use trash\" in Settings")
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn trash_needs_copy(_dir: &Path) -> bool {
     false

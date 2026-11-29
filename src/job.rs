@@ -223,7 +223,7 @@ fn run(
             // one part-way — the crate copies first and deletes the
             // original last, so cancel waits for the item to finish
             // rather than leave a half copy in the trash.
-            DialogKind::TrashByCopy => trash::delete(src).map_err(anyhow::Error::from),
+            DialogKind::TrashByCopy => fs_ops::move_to_trash(src),
             _ => fs_ops::copy_recursive_with(src, &dest, monitor),
         };
         match result {
