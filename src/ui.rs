@@ -587,19 +587,24 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
     (
         "Archives",
         &[
-            "Enter on a .zip, .tar, .tar.gz or .tgz opens it like a",
-            "directory, read-only: the title shows e.g. foo.zip/sub/dir.",
+            "Enter on a .zip, .tar, .tar.gz/.tgz or .tar.xz/.txz opens it",
+            "like a directory, read-only: the title shows foo.zip/sub/dir.",
             "Enter goes into its directories; \"..\" at its top goes back,",
             "the cursor on the archive file.",
             "",
             "F5        Copy          Copy marked/selected out of the archive",
             "F3        View          Quick view of a file in it (text only)",
+            "F3 on a single foo.json.xz or foo.gz shows it decompressed;",
+            "Enter there only says so: it's one file, not an archive.",
+            "File > Decompress writes it out as foo.json beside it (the",
+            "path can be changed), keeping the .xz/.gz; if foo.json is",
+            "there already, it asks before replacing it.",
             "",
             "Nothing changes an archive: F2, F4, F6, F7, F8 and New File are",
             "greyed out inside one, and Copy/Move into one are too.",
             "F5 on an archive file outside it copies the file itself.",
             "",
-            "File > Extract unpacks the archive under the cursor beside it,",
+            "File > Decompress unpacks the archive under the cursor beside it,",
             "into foo/ for foo.tar.gz; one holding a single directory or",
             "file gives just that. If it's there already, it asks first.",
             "",
@@ -608,21 +613,21 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Packing",
+        "Compressing",
         &[
-            "File > Pack... packs the marked entries (or the one under the",
+            "File > Compress... packs the marked entries (or the one under the",
             "cursor) into a new archive beside them, in this directory.",
             "",
             "It's named after the entry (or this directory, for several);",
             "typing edits the name. The format row is between the name",
-            "and the buttons (Up/Down): Left/Right there pick zip, tar.gz",
-            "or tar, and the name's extension follows. The format picked",
+            "and the buttons (Up/Down): Left/Right there pick zip or",
+            "tar.gz, and the name's extension follows. The format picked",
             "is offered first next time.",
             "",
             "Directories go in with all under them, the paths starting",
             "here (photos/sub/a.jpg); dates and permissions are kept.",
-            "A tar keeps symlinks as links, a zip leaves them out; devices",
-            "and FIFOs never go in (what's left out is in the log, Ctrl+L).",
+            "A tar.gz keeps symlinks as links, a zip leaves them out;",
+            "devices and FIFOs never go in (what's left out is in the log, Ctrl+L).",
             "",
             "A name already taken asks first: Overwrite or Cancel.",
             "Cancelled or failed, nothing is written and an old file of",
@@ -1354,6 +1359,7 @@ fn draw_transfer_dialog(
     let (primary_focused, cancel_focused) = focused_buttons(transfer.editing, cancel_focused);
     if let Some(overwrite) = &transfer.overwrite
         && transfer.kind == DialogKind::Extract
+        && transfer.compressed.is_none()
     {
         // Extract's directory is there already: into it, or not at all.
         let text =
@@ -1361,22 +1367,24 @@ fn draw_transfer_dialog(
         let name = overwrite.conflicts.first().map_or("", String::as_str);
         let sections = vec![
             vec![text(format!(
-                "\"{name}\" already exists: extract into it, or edit the path"
+                "\"{name}\" already exists: decompress into it, or edit the path"
             ))],
             vec![field],
             vec![text(
                 "Files in it with the same names are replaced.".to_string(),
             )],
             vec![button_row(
-                &[("Extract", primary_focused), ("Cancel", cancel_focused)],
+                &[("Decompress", primary_focused), ("Cancel", cancel_focused)],
                 &pal,
             )],
         ];
-        draw_dialog_frame(frame, classic_style, "Extract", sections, true);
+        draw_dialog_frame(frame, classic_style, "Decompress", sections, true);
         return;
     }
     if let Some(overwrite) = &transfer.overwrite {
+        // A compressed file's own size says nothing of what it gives.
         let comparison = match overwrite.conflicts.as_slice() {
+            [_] if transfer.compressed.is_some() => None,
             [name] => overwrite
                 .items
                 .iter()
@@ -1400,7 +1408,7 @@ fn draw_transfer_dialog(
         return;
     }
     let verb = transfer.kind.verb();
-    // Extract names the archive, not the directory it goes into.
+    // Extract names the archive (or compressed file), not what it gives.
     let what = match (transfer.kind, transfer.items.as_slice()) {
         (DialogKind::Extract, [(_, archive)]) => {
             archive.file_name().map_or_else(String::new, |name| {
@@ -1436,7 +1444,7 @@ fn fit_path_start(path: &str, width: usize) -> String {
 }
 
 /// Pack: the archive's name (editable) and where it goes, the format —
-/// `(•) zip   ( ) tar.gz   ( ) tar`, Left/Right picking one while the row
+/// `(•) zip   ( ) tar.gz`, Left/Right picking one while the row
 /// has the focus — and the buttons. Once the name is taken: whether to
 /// replace that file.
 fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, cancel: bool) {
@@ -1496,7 +1504,7 @@ fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, c
     }
     let sections = vec![
         vec![
-            text(format!("Pack {} as", item_summary(&pack.items))),
+            text(format!("Compress {} as", item_summary(&pack.items))),
             field,
             text(format!(
                 "in {}",
@@ -1504,9 +1512,12 @@ fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, c
             )),
         ],
         vec![DialogLine::Text(Line::from(formats))],
-        vec![button_row(&[("Pack", primary), ("Cancel", cancel)], &pal)],
+        vec![button_row(
+            &[("Compress", primary), ("Cancel", cancel)],
+            &pal,
+        )],
     ];
-    draw_dialog_frame(frame, classic_style, "Pack", sections, true);
+    draw_dialog_frame(frame, classic_style, "Compress", sections, true);
 }
 
 /// Size and modified time of one side of an overwrite, as the listing shows
@@ -1614,7 +1625,7 @@ fn draw_quit_dialog(
             "A move to trash is running: it will stop after the current item.".to_string()
         } else {
             format!(
-                "A {} is still running and will be cancelled.",
+                "The {} job is still running and will be cancelled.",
                 job.kind.verb().to_lowercase()
             )
         };
@@ -1772,11 +1783,15 @@ fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
             progress.item.max(1)
         )
     } else if job.kind == DialogKind::Pack {
-        format!("Packing {} into", item_summary(&job.items))
+        format!("Compressing {} into", item_summary(&job.items))
     } else {
         format!(
             "{} item {} of {total_items} to",
-            if verb == "Move" { "Moving" } else { "Copying" },
+            match job.kind {
+                DialogKind::Move => "Moving",
+                DialogKind::Extract => "Decompressing",
+                _ => "Copying",
+            },
             progress.item.max(1)
         )
     };
@@ -3525,7 +3540,7 @@ fn draw_preview_pane(
             crate::git_diff::DiffKind::Head => "Diff with HEAD",
             crate::git_diff::DiffKind::Untracked => "New file",
         },
-        _ => "Preview",
+        _ => preview::compressed_kind(source).map_or("Preview", |kind| kind.view_label()),
     };
 
     let border_style = if classic_style {
@@ -5421,6 +5436,47 @@ mod tests {
         }
     }
 
+    /// File > Decompress on a single compressed file names the file, and
+    /// a file in the way is asked about as Copy would, not "into it".
+    #[test]
+    fn decompress_dialog_of_a_single_compressed_file() {
+        use crate::app::App;
+        use crate::transfer::Overwrite;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let target = Path::new("/d").join("data.json").display().to_string();
+        let mut app = App::new().unwrap();
+        let items = vec![("data.json".to_string(), PathBuf::from("/d/data.json.xz"))];
+        let mut transfer = Transfer::new(DialogKind::Extract, items.clone(), PathBuf::from("/d"));
+        transfer.compressed = Some(crate::archive::Compressed::Xz);
+        app.dialog = Dialog::Transfer(transfer);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        for expected in [
+            "Decompress \"data.json.xz\" to",
+            target.as_str(),
+            "[ Decompress ]",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+
+        if let Dialog::Transfer(transfer) = &mut app.dialog {
+            transfer.overwrite = Some(Overwrite {
+                items,
+                dest_dir: PathBuf::from("/d"),
+                conflicts: vec!["data.json".to_string()],
+            });
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        for expected in ["\"data.json\" already exists: overwrite", "[ Overwrite ]"] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+        assert!(!text.contains("decompress into it"), "{text}");
+    }
+
     #[test]
     fn author_names_drop_the_email() {
         let names = author_names();
@@ -5970,6 +6026,36 @@ mod tests {
         );
         assert!(right.ends_with("Preview\u{2510}"), "{text}");
         assert!(!text.contains("Preview:"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A single compressed file's quick view says it's decompressed, and
+    /// shows the text it unpacks to.
+    #[test]
+    fn quick_view_of_a_single_xz_says_decompressed() {
+        let (mut app, dir) = editing_app("preview_title_xz", "x\n");
+        app.editor = None;
+        app.internal_preview = true;
+        std::fs::write(
+            dir.join("data.json.xz"),
+            crate::archive::tests::xz_of(b"{\"unpacked\": true}\n"),
+        )
+        .unwrap();
+        app.left.reload().unwrap();
+        app.left.selected = app
+            .left
+            .entries
+            .iter()
+            .position(|entry| entry.name == "data.json.xz")
+            .unwrap();
+        app.run_action(Action::View).unwrap();
+        let terminal = draw_app(&mut app);
+        let text = buffer_text(terminal.backend().buffer());
+        let right = text.lines().nth(1).unwrap();
+        let right = &right[right.find('\u{2510}').unwrap()..];
+        assert!(right.contains("data.json.xz\u{2500}"), "{text}");
+        assert!(right.ends_with("xz, decompressed\u{2510}"), "{text}");
+        assert!(text.contains("{\"unpacked\": true}"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -60,7 +60,7 @@ pub fn pack(
         .iter()
         .find(|(_, src)| fs_ops::is_same_path(src, target))
     {
-        bail!("{name} is what's being packed: give the archive another name");
+        bail!("{name} is what's being compressed: give the archive another name");
     }
     let partial = partial_path(target);
     let file = create_new(&partial)?;
@@ -83,7 +83,7 @@ pub fn pack(
 
 /// A new, empty file at `path`, never through something already there (a
 /// stale partial file, or a link put in its place, is removed first).
-fn create_new(path: &Path) -> Result<File> {
+pub(crate) fn create_new(path: &Path) -> Result<File> {
     let open = || OpenOptions::new().write(true).create_new(true).open(path);
     match open() {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -106,10 +106,6 @@ fn write_archive(
         Format::Zip => Box::new(ZipSink(zip::ZipWriter::new(BufWriter::new(Quiet::new(
             file,
         ))))),
-        Format::Tar => Box::new(TarSink::new(BufWriter::new(file), |out| {
-            out.into_inner().map_err(io::IntoInnerError::into_error)?;
-            Ok(())
-        })),
         Format::TarGz => Box::new(TarSink::new(
             flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::default()),
             |gz| {
@@ -119,6 +115,10 @@ fn write_archive(
                 Ok(())
             },
         )),
+        // Not in `Format::PACKABLE`: PC only opens and extracts these.
+        Format::Tar | Format::TarXz => {
+            bail!("Compress doesn't make {} archives", format.label())
+        }
     };
     let mut walk = Walk {
         sink: sink.as_mut(),
@@ -198,7 +198,7 @@ impl Walk<'_, '_> {
                 .file(parts, &meta, &mut data)
                 .map_err(|err| anyhow!("{shown}: {err}"))?;
             if data.read != meta.len() {
-                bail!("{shown}: it got shorter while being packed");
+                bail!("{shown}: it got shorter while being compressed");
             }
             self.monitor.file_done();
         } else if kind.is_symlink() {
@@ -390,8 +390,8 @@ impl Sink for ZipSink {
 /// From which size a file goes into a zip with the Zip64 extension.
 const ZIP64_FROM: u64 = 0xFF00_0000;
 
-/// A tar, gzipped or not: `close` finishes what's under the tar itself
-/// (the gzip stream, the buffer), errors and all.
+/// A tar over `W`: `close` finishes what's under the tar itself (the gzip
+/// stream, the buffer), errors and all.
 struct TarSink<W: Write> {
     tar: tar::Builder<W>,
     close: fn(W) -> io::Result<()>,
@@ -502,7 +502,7 @@ impl PackDialog {
         self.overwrite = false;
     }
 
-    /// The next (or previous) format of the three, round.
+    /// The next (or previous) format Pack makes, round.
     pub fn step_format(&mut self, forward: bool) {
         let formats = Format::PACKABLE;
         let at = formats.iter().position(|&f| f == self.format).unwrap_or(0);
@@ -531,6 +531,12 @@ impl PackDialog {
         if let Some(named) = crate::archive::format_of(name)
             && named != self.format
         {
+            if !Format::PACKABLE.contains(&named) {
+                return Err(format!(
+                    "\"{name}\" is a {} name, which Compress doesn't make: change it",
+                    named.label()
+                ));
+            }
             return Err(format!(
                 "\"{name}\" is a {} name, but {} is chosen: change one of them",
                 named.label(),
@@ -658,15 +664,16 @@ mod tests {
     fn names_inside_are_relative_with_forward_slashes() {
         let dir = test_dir("pc_test_pack_names");
         let src = tree(&dir);
-        let target = dir.join("names.tar");
+        let target = dir.join("names.tar.gz");
         pack(
             &items(&src, &["dir"]),
             &target,
-            Format::Tar,
+            Format::TarGz,
             Monitor::default(),
         )
         .unwrap();
-        let mut tar = tar::Archive::new(File::open(&target).unwrap());
+        let gz = flate2::read::GzDecoder::new(File::open(&target).unwrap());
+        let mut tar = tar::Archive::new(gz);
         let names: Vec<String> = tar
             .entries()
             .unwrap()
@@ -777,12 +784,12 @@ mod tests {
         let src = tree(&dir);
         // Into a directory being packed, an old archive of that name
         // already there: neither it nor the one being written goes in.
-        let target = src.join("dir/sub/all.tar");
+        let target = src.join("dir/sub/all.tar.gz");
         fs::write(&target, "an old archive").unwrap();
         pack(
             &items(&src, &["dir"]),
             &target,
-            Format::Tar,
+            Format::TarGz,
             Monitor::default(),
         )
         .unwrap();
@@ -805,7 +812,7 @@ mod tests {
             Monitor::default(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("what's being packed"), "{err}");
+        assert!(err.to_string().contains("what's being compressed"), "{err}");
         assert_eq!(fs::read_to_string(src.join("top.txt")).unwrap(), "top");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -833,7 +840,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&target).unwrap(), "the old one");
         }
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
-        assert_eq!(entries.len(), 4, "src and the three old archives only");
+        assert_eq!(entries.len(), 3, "src and the two old archives only");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -888,27 +895,38 @@ mod tests {
             (dialog.format, dialog.field.text()),
             (Format::TarGz, "photos.tar.gz")
         );
-        dialog.step_format(true);
-        assert_eq!(dialog.field.text(), "photos.tar");
+        // Two formats only: on round to zip, either way.
         dialog.step_format(true);
         assert_eq!(dialog.field.text(), "photos.zip");
         dialog.step_format(false);
-        assert_eq!(dialog.field.text(), "photos.tar");
+        assert_eq!(dialog.field.text(), "photos.tar.gz");
+        dialog.step_format(false);
+        assert_eq!(dialog.field.text(), "photos.zip");
 
         // A new stem keeps following the format; an extension of its own
         // stays.
-        dialog.field = TextField::new("holiday.tar".to_string());
-        dialog.set_format(Format::Zip);
-        assert_eq!(dialog.field.text(), "holiday.zip");
+        dialog.field = TextField::new("holiday.zip".to_string());
+        dialog.set_format(Format::TarGz);
+        assert_eq!(dialog.field.text(), "holiday.tar.gz");
         dialog.field = TextField::new("holiday.bak".to_string());
-        dialog.set_format(Format::Tar);
+        dialog.set_format(Format::Zip);
         assert_eq!(dialog.field.text(), "holiday.bak");
 
         assert_eq!(dialog.target(), Ok(Path::new("/d").join("holiday.bak")));
+        dialog.set_format(Format::Zip);
         dialog.field = TextField::new("x.tgz".to_string());
-        assert!(dialog.target().is_err(), "tar, not tar.gz");
+        assert!(dialog.target().is_err(), "zip, not tar.gz");
         dialog.set_format(Format::TarGz);
         assert!(dialog.target().is_ok());
+        // Opened, but never made: refused, whatever is chosen.
+        for made_elsewhere in ["x.tar.xz", "x.tar", "X.TAR"] {
+            for chosen in Format::PACKABLE {
+                dialog.set_format(chosen);
+                dialog.field = TextField::new(made_elsewhere.to_string());
+                let refused = dialog.target().unwrap_err();
+                assert!(refused.contains("Compress doesn't make"), "{refused}");
+            }
+        }
         for bad in ["", "  ", "a/b", ".."] {
             dialog.field = TextField::new(bad.to_string());
             assert!(dialog.target().is_err(), "{bad:?}");

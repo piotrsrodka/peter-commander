@@ -21,6 +21,8 @@ crossterm = "0.29.0"
 dirs = "7.0.0"
 flate2 = "1.1.10"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+# Pure Rust xz (no C liblzma), so it builds on Termux and Windows; decoding only.
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "xz"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
 shell-words = "1.1.1"
@@ -28,6 +30,10 @@ signal-hook = "0.4.4"
 tar = { version = "0.4.46", default-features = false }
 unicode-width = "0.2.2"
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
+
+# Tests write their own .tar.xz fixtures; the release build only decodes.
+[dev-dependencies]
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "xz", "encoder"] }
 
 # The trash crate has no Android backend (Termux): F8 deletes there.
 [target."cfg(not(target_os = \"android\"))".dependencies]

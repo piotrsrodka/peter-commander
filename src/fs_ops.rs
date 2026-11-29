@@ -221,7 +221,7 @@ fn copy_file_monitored(
 /// carry the source's modified time over instead, like Norton Commander and
 /// `cp -p`, so "which one is newer" still means something after a copy.
 /// Best effort: a filesystem that refuses it shouldn't fail the copy.
-fn preserve_modified(src_meta: &fs::Metadata, dest: &Path) {
+pub(crate) fn preserve_modified(src_meta: &fs::Metadata, dest: &Path) {
     if let Ok(modified) = src_meta.modified() {
         let _ = open_for_times(dest).and_then(|file| file.set_modified(modified));
     }

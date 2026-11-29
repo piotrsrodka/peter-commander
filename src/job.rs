@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::app::{DialogKind, Side};
-use crate::archive::{Archive, Format};
+use crate::archive::{Archive, Compressed, Format};
 use crate::fs_ops::{self, Cancelled, Monitor, TreeSize};
 
 /// What the worker has got through so far, shared with the UI thread.
@@ -124,6 +124,41 @@ impl Job {
             src_dir,
             dest_dir: target.parent().map(Path::to_path_buf).unwrap_or_default(),
             reveal: Some((target, side)),
+            started: Instant::now(),
+            progress,
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    /// Starts decompressing the single compressed file `src` into a new
+    /// file `name` in `dest_dir` (see `archive::decompress_file`) — a job
+    /// of `DialogKind::Extract`, as File > Decompress on an archive is.
+    pub fn decompress(
+        name: String,
+        src: PathBuf,
+        kind: Compressed,
+        src_dir: PathBuf,
+        dest_dir: PathBuf,
+    ) -> Job {
+        let progress = Arc::new(Mutex::new(Progress {
+            scanning: true,
+            ..Progress::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target = dest_dir.join(&name);
+        let handle = {
+            let progress = Arc::clone(&progress);
+            let cancel = Arc::clone(&cancel);
+            let src = src.clone();
+            thread::spawn(move || run_decompress(&src, kind, &target, &progress, &cancel))
+        };
+        Job {
+            kind: DialogKind::Extract,
+            items: vec![(name, src)],
+            src_dir,
+            dest_dir,
+            reveal: None,
             started: Instant::now(),
             progress,
             cancel,
@@ -311,6 +346,52 @@ fn run_extract(
         }
         Err(err) if err.is::<Cancelled>() => outcome.cancelled = true,
         Err(err) => outcome.errors.push(format!("{err:#}")),
+    }
+    outcome
+}
+
+/// Decompresses `src` into `target`. The size of what comes out isn't
+/// known until it has, so the bar goes by the compressed bytes read.
+fn run_decompress(
+    src: &Path,
+    kind: Compressed,
+    target: &Path,
+    progress: &Mutex<Progress>,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    if let Ok(mut p) = progress.lock() {
+        p.scanning = false;
+        p.bytes_total = std::fs::metadata(src).map_or(0, |meta| meta.len());
+        p.files_total = 1;
+        p.item = 1;
+        if let Some(name) = src.file_name() {
+            p.current = name.to_string_lossy().into_owned();
+        }
+    }
+    let on_progress = |_: &Path, bytes: u64| {
+        if let Ok(mut p) = progress.lock() {
+            p.bytes_done += bytes;
+        }
+    };
+    let monitor = Monitor {
+        cancel: Some(cancel),
+        on_progress: Some(&on_progress),
+        on_file_done: None,
+    };
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match crate::archive::decompress_file(src, kind, target, monitor) {
+        Ok(()) => {
+            outcome.done = 1;
+            if let Ok(mut p) = progress.lock() {
+                p.files_done = 1;
+            }
+        }
+        Err(err) if err.is::<Cancelled>() => outcome.cancelled = true,
+        Err(err) => outcome.errors.push(format!("{name}: {err:#}")),
     }
     outcome
 }

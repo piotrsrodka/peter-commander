@@ -4,10 +4,11 @@ pub enum Action {
     Rename,
     Copy,
     Move,
-    /// File > Extract: the archive under the cursor, unpacked beside it
-    /// into a directory named after it.
+    /// File > Decompress: the archive under the cursor, unpacked beside it
+    /// into a directory named after it — or a single compressed file
+    /// (`data.json.xz`), into the file it holds.
     Extract,
-    /// File > Pack...: the marked entries, or the one under the cursor,
+    /// File > Compress...: the marked entries, or the one under the cursor,
     /// packed into a new archive beside them.
     Pack,
     MkDir,
@@ -59,8 +60,8 @@ impl Action {
             Action::Rename => "Rename",
             Action::Copy => "Copy",
             Action::Move => "Move",
-            Action::Extract => "Extract",
-            Action::Pack => "Pack...",
+            Action::Extract => "Decompress",
+            Action::Pack => "Compress...",
             Action::MkDir => "MkDir",
             Action::NewFile => "New File",
             Action::Delete => "Delete",
@@ -156,8 +157,8 @@ const FILE: MenuCategory = MenuCategory {
         Action::Separator,
         Action::Copy,
         Action::Move,
-        Action::Extract,
         Action::Pack,
+        Action::Extract,
         Action::MkDir,
         Action::Separator,
         Action::Delete,

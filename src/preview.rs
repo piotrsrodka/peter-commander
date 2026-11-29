@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::archive::{Archive, Background};
+use crate::archive::{self, Archive, Background, Compressed};
 use crate::editor::{self, LineLayout};
 use crate::git_diff::{self, DiffKind, DiffRequest, DiffText};
 use crate::pane::Pane;
@@ -70,6 +70,14 @@ impl PreviewContent {
             PreviewContent::Text(lines) => Some(lines),
             PreviewContent::Diff(diff) => Some(&diff.lines),
             _ => None,
+        }
+    }
+
+    /// As `shallow_clone`, an error's message copied too.
+    fn clone_with_errors(&self) -> Self {
+        match self {
+            PreviewContent::Error(message) => PreviewContent::Error(message.clone()),
+            other => other.shallow_clone(),
         }
     }
 
@@ -202,7 +210,25 @@ pub fn build_preview(pane: &Pane) -> PreviewContent {
         Ok(meta) => meta,
         Err(err) => return PreviewContent::Error(err.to_string()),
     };
-    read_file(&path, &meta)
+    match compressed_kind(pane) {
+        Some(kind) => read_compressed(&path, &meta, kind),
+        None => read_file(&path, &meta),
+    }
+}
+
+/// Whether the quick view shows what's under the pane's cursor
+/// decompressed, and from what: a single `.gz` or `.xz` file on disk
+/// (`data.json.xz`) — not a tar, which is an archive, not one inside an
+/// archive, and not one whose diff git has to show.
+pub fn compressed_kind(pane: &Pane) -> Option<Compressed> {
+    if pane.in_archive() || pane.in_changes() || diff_request(pane).is_some() {
+        return None;
+    }
+    let entry = pane.selected_entry()?;
+    if entry.is_dir {
+        return None;
+    }
+    archive::compressed_of(&entry.name).map(|(kind, _)| kind)
 }
 
 /// The file last read for the preview: which one, and as it was then.
@@ -233,6 +259,61 @@ fn read_file(path: &Path, meta: &fs::Metadata) -> PreviewContent {
         LAST_FILE.with(|cell| *cell.borrow_mut() = Some((key, copy)));
     }
     content
+}
+
+/// The single compressed file last previewed — which one, as it was then —
+/// what it showed, and whether that's only its start (the read limit
+/// reached).
+type CachedCompressed = ((PathBuf, Option<SystemTime>, u64), PreviewContent, bool);
+
+thread_local! {
+    /// Like `LAST_FILE`, for a single compressed file, and failures kept
+    /// too: decompressing the start of a damaged file again on every redraw
+    /// would only fail again.
+    static LAST_COMPRESSED: RefCell<Option<CachedCompressed>> = const { RefCell::new(None) };
+}
+
+/// The start of the single compressed file at `path`, decompressed: up
+/// to `PREVIEW_READ_LIMIT` of what it unpacks to, never more. As binary,
+/// its size is the one on disk (what it unpacks to isn't known without
+/// reading it all).
+fn read_compressed(path: &Path, meta: &fs::Metadata, kind: Compressed) -> PreviewContent {
+    let key = (path.to_path_buf(), meta.modified().ok(), meta.len());
+    let cached = LAST_COMPRESSED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(at, _, _)| *at == key)
+            .map(|(_, content, _)| content.clone_with_errors())
+    });
+    if let Some(content) = cached {
+        return content;
+    }
+    // Not being able to open it can change without the file changing
+    // (its permissions): that's not kept.
+    if let Err(err) = File::open(path) {
+        return PreviewContent::Error(err.to_string());
+    }
+    let (content, cut) = match archive::read_decompressed_prefix(path, kind, PREVIEW_READ_LIMIT) {
+        Ok(buf) => {
+            let cut = buf.len() >= PREVIEW_READ_LIMIT;
+            (content_of(buf, meta.len()), cut)
+        }
+        Err(err) => (PreviewContent::Error(format!("{err:#}")), false),
+    };
+    let copy = content.clone_with_errors();
+    LAST_COMPRESSED.with(|cell| *cell.borrow_mut() = Some((key, copy, cut)));
+    content
+}
+
+/// Whether the quick view of the single compressed file at `path` shows
+/// only the start of what it unpacks to: as with a big file, find then
+/// says it searches the first megabyte.
+pub fn decompressed_is_cut(path: &Path) -> bool {
+    LAST_COMPRESSED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|((at, _, _), _, cut)| at == path && *cut)
+    })
 }
 
 /// The file in an archive last previewed: which archive (held, so it can't
@@ -304,10 +385,7 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
         cell.borrow()
             .as_ref()
             .filter(|((at, path), _)| Arc::ptr_eq(at, archive) && path == inner)
-            .map(|(_, content)| match content {
-                PreviewContent::Error(message) => PreviewContent::Error(message.clone()),
-                other => other.shallow_clone(),
-            })
+            .map(|(_, content)| content.clone_with_errors())
     });
     if let Some(content) = cached {
         return content;
@@ -351,10 +429,7 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
         Ok(buf) => content_of(buf, size),
         Err(err) => PreviewContent::Error(format!("{err:#}")),
     };
-    let copy = match &content {
-        PreviewContent::Error(message) => PreviewContent::Error(message.clone()),
-        other => other.shallow_clone(),
-    };
+    let copy = content.clone_with_errors();
     LAST_ARCHIVE_FILE
         .with(|cell| *cell.borrow_mut() = Some(((Arc::clone(archive), inner.to_string()), copy)));
     content

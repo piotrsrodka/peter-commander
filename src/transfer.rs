@@ -115,7 +115,8 @@ pub struct Transfer {
     /// `(display name, full source path)`, as the pane listed them.
     pub items: Vec<(String, PathBuf)>,
     /// The directory the dialog starts out pointing at: the other pane's
-    /// (Extract: the active pane's own, beside the archive).
+    /// (Extract: the active pane's own, beside the archive or compressed
+    /// file).
     pub dest_dir: PathBuf,
     /// The field's starting text, to recognise a target left as it was.
     initial: String,
@@ -128,6 +129,10 @@ pub struct Transfer {
     /// The archive the items are copied out of, if they are (see
     /// `Job::start`).
     pub from: Option<std::sync::Arc<crate::archive::Archive>>,
+    /// File > Decompress on a single compressed file (`data.json.xz`): its
+    /// one item is the file, named as what it decompresses to (see
+    /// `Job::decompress`).
+    pub compressed: Option<crate::archive::Compressed>,
 }
 
 impl Transfer {
@@ -149,6 +154,7 @@ impl Transfer {
             editing: false,
             overwrite: None,
             from: None,
+            compressed: None,
         }
     }
 

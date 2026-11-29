@@ -74,8 +74,9 @@ pub enum DialogKind {
     TrashByCopy,
     Copy,
     Move,
-    /// File > Extract: a whole archive unpacked beside it, into a
-    /// directory named after it.
+    /// File > Decompress: a whole archive unpacked beside it, into a
+    /// directory named after it — or a single compressed file
+    /// (`data.json.xz`) into the file it holds (see `Transfer::compressed`).
     Extract,
     /// File > Pack: a new archive beside what's packed.
     Pack,
@@ -88,8 +89,8 @@ impl DialogKind {
             DialogKind::Trash | DialogKind::TrashByCopy => "Trash",
             DialogKind::Copy => "Copy",
             DialogKind::Move => "Move",
-            DialogKind::Extract => "Extract",
-            DialogKind::Pack => "Pack",
+            DialogKind::Extract => "Decompress",
+            DialogKind::Pack => "Compress",
         }
     }
 
@@ -803,9 +804,7 @@ impl App {
             builtin_editor,
             editor_focus_mode,
             wrap_lines,
-            pack_format: state::load_pack_format()
-                .and_then(|label| Format::from_label(&label))
-                .unwrap_or(Format::Zip),
+            pack_format: remembered_pack_format(state::load_pack_format()),
             editor: None,
             list_focus: false,
             after_prompt: None,
@@ -1061,7 +1060,10 @@ impl App {
                 entry.is_some_and(|e| e.is_dir || e.is_executable)
                     || self.active_pane_ref().selected_archive_file().is_some()
             }
-            Action::Extract => self.active_pane_ref().selected_archive_file().is_some(),
+            Action::Extract => {
+                self.active_pane_ref().selected_archive_file().is_some()
+                    || self.selected_compressed_file().is_some()
+            }
             Action::Pack => has_real_selection || !self.active_pane_ref().marked_items().is_empty(),
             Action::Rename
             | Action::Copy
@@ -1228,6 +1230,12 @@ impl App {
             .is_some_and(|entry| entry.size > preview::PREVIEW_READ_LIMIT as u64);
         let preview::PreviewContent::Text(lines) = preview::build_preview(pane) else {
             return false;
+        };
+        // A compressed file's size on disk says nothing of how much it
+        // unpacks to: the preview's read says whether that was cut.
+        let truncated = match preview::compressed_kind(pane) {
+            Some(_) => preview::decompressed_is_cut(&target),
+            None => truncated,
         };
         let Ok(mut text) = Editor::from_bytes(target.clone(), lines.join("\n").as_bytes()) else {
             return false;
@@ -1611,7 +1619,7 @@ impl App {
         let verb_done = match kind {
             DialogKind::Move => "Moved",
             DialogKind::TrashByCopy => "Moved to trash",
-            DialogKind::Extract => "Extracted",
+            DialogKind::Extract => "Decompressed",
             _ => "Copied",
         };
 
@@ -1702,16 +1710,16 @@ impl App {
     /// left out goes to the log.
     fn pack_done(&mut self, target: &Path, outcome: &crate::job::Outcome) {
         for note in &outcome.notes {
-            logging::log_info(&format!("Pack {}: {note}", target.display()));
+            logging::log_info(&format!("Compress {}: {note}", target.display()));
         }
         if outcome.cancelled {
             self.set_status(format!(
-                "Pack cancelled: {} was not written",
+                "Compress cancelled: {} was not written",
                 target.display()
             ));
         } else if !outcome.errors.is_empty() {
             self.set_error(format!(
-                "Pack failed, {} was not written: {}",
+                "Compress failed, {} was not written: {}",
                 target.display(),
                 outcome.errors.join("; ")
             ));
@@ -1721,7 +1729,7 @@ impl App {
                 n => format!(" ({n} left out, see Ctrl+L)"),
             };
             self.set_status(format!(
-                "Packed {} item(s) into {}{left_out}",
+                "Compressed {} item(s) into {}{left_out}",
                 outcome.done,
                 target.display()
             ));
@@ -2044,7 +2052,7 @@ impl App {
             return Some("git not found".to_string());
         }
         let targets_other_pane = matches!(action, Action::Copy | Action::Move);
-        // "Pack...", as a verb.
+        // "Compress...", as a verb.
         let verb = action.label().trim_end_matches("...");
         if (self.editor.is_some() || self.quick_view) && targets_other_pane {
             let (what, close) = if self.editor.is_some() {
@@ -2075,7 +2083,8 @@ impl App {
         );
         if self.active_pane_ref().in_archive() && action == Action::Pack {
             return Some(
-                "Pack works on files on disk: copy them out of the archive first (F5)".to_string(),
+                "Compress works on files on disk: copy them out of the archive first (F5)"
+                    .to_string(),
             );
         }
         if self.active_pane_ref().in_archive() && changes_pane {
@@ -2590,6 +2599,19 @@ impl App {
             return Ok(());
         }
 
+        // A single compressed file is no archive to go into, though it looks
+        // like one: say what does show it. Before the executable check, as
+        // for archives — running `./data.json.xz` never makes sense.
+        if preview::compressed_kind(pane).is_some()
+            && let Some(entry) = pane.selected_entry()
+        {
+            self.set_notice(format!(
+                "{} is a single compressed file: F3 views it, File > Decompress unpacks it",
+                entry.name
+            ));
+            return Ok(());
+        }
+
         if let Some(entry) = pane.selected_entry()
             && !entry.is_dir
             && is_media_file(&entry.name)
@@ -3016,11 +3038,34 @@ impl App {
             self.set_error("Another copy/move is still running (Ctrl+B shows it)".to_string());
             return;
         }
+        if let Some((kind, name, src)) = self.selected_compressed_file() {
+            // Beside it, as an archive is.
+            let dest_dir = self.active_pane_ref().real_dir().to_path_buf();
+            let mut transfer = Transfer::new(DialogKind::Extract, vec![(name, src)], dest_dir);
+            transfer.compressed = Some(kind);
+            self.dialog = Dialog::Transfer(transfer);
+            self.dialog_cancel_focused = false;
+            return;
+        }
         if self.active_pane_ref().selected_archive_file().is_some()
             && let Err(err) = self.load_archive(LoadFor::Extract)
         {
             self.set_error(format!("{err:#}"));
         }
+    }
+
+    /// The single compressed file on disk under the cursor, for File >
+    /// Decompress: its kind, the name it decompresses to (`data.json` for
+    /// `data.json.xz`) and its path. Not in an archive or the Changes view,
+    /// and unlike `preview::compressed_kind` also a file git shows a diff of.
+    fn selected_compressed_file(&self) -> Option<(crate::archive::Compressed, String, PathBuf)> {
+        let pane = self.active_pane_ref();
+        if pane.in_archive() || pane.in_changes() {
+            return None;
+        }
+        let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
+        let (kind, name) = crate::archive::compressed_of(&entry.name)?;
+        Some((kind, name.to_string(), pane.selected_path()?))
     }
 
     /// The Copy dialog for all of `archive`, once it's indexed.
@@ -3136,7 +3181,7 @@ impl App {
             }) {
                 pack.editing = true;
                 let message =
-                    format!("{name} is what's being packed: give the archive another name");
+                    format!("{name} is what's being compressed: give the archive another name");
                 self.set_error(message);
                 return;
             }
@@ -3194,17 +3239,24 @@ impl App {
         if !self.quick_view && self.show_image_on_console() {
             return;
         }
-        // A file in an archive isn't on disk for a pager to read: it's
-        // always the built-in view there, as a diff is.
-        let pane = self.active_pane_ref();
-        if !self.internal_preview && !pane.in_archive() && !pane.in_changes() {
-            self.request_external(ExternalRequest::View, "view");
-            return;
-        }
+        // Open (with the pager set, only ever for what it can't show), F3
+        // closes it, whatever is under the cursor now.
         if self.quick_view {
             self.quick_view = false;
             self.preview_focus = false;
             self.preview_find = None;
+            return;
+        }
+        // A file in an archive isn't on disk for a pager to read: it's
+        // always the built-in view there, as a diff is — and for a single
+        // compressed file, which a pager would show as its raw bytes.
+        let pane = self.active_pane_ref();
+        if !self.internal_preview
+            && !pane.in_archive()
+            && !pane.in_changes()
+            && preview::compressed_kind(pane).is_none()
+        {
+            self.request_external(ExternalRequest::View, "view");
             return;
         }
         if !self.has_preview_subject() {
@@ -4239,8 +4291,9 @@ impl App {
         };
         let kind = transfer.kind;
         let from = transfer.from.clone();
+        let compressed = transfer.compressed;
         if let Some(overwrite) = transfer.overwrite.take() {
-            self.start_job(kind, overwrite.items, overwrite.dest_dir, from);
+            self.start_transfer_job(kind, overwrite.items, overwrite.dest_dir, from, compressed);
             return;
         }
         let (items, dest_dir) = match transfer.resolve(&base) {
@@ -4266,6 +4319,7 @@ impl App {
         // the way is never extracted into, nor replaced. (An archive of one
         // file gives that file, asked about as Copy would.)
         if kind == DialogKind::Extract
+            && compressed.is_none()
             && let [(name, src)] = items.as_slice()
             && from.as_ref().is_none_or(|archive| {
                 archive
@@ -4281,14 +4335,27 @@ impl App {
             } else {
                 "a file"
             };
-            let message =
-                format!("\"{name}\" is {what}, not a directory: give another path to extract to");
+            let message = format!(
+                "\"{name}\" is {what}, not a directory: give another path to decompress to"
+            );
+            self.set_error(message);
+            return;
+        }
+        // A single compressed file gives a file: a directory of its name
+        // is in the way, never decompressed into. (A file there is asked
+        // about as Copy would.)
+        if compressed.is_some()
+            && let [(name, _)] = items.as_slice()
+            && dest_dir.join(name).is_dir()
+        {
+            transfer.editing = true;
+            let message = format!("\"{name}\" is a directory: give another path to decompress to");
             self.set_error(message);
             return;
         }
         let conflicts = existing_destinations(&items, &dest_dir);
         if conflicts.is_empty() {
-            self.start_job(kind, items, dest_dir, from);
+            self.start_transfer_job(kind, items, dest_dir, from, compressed);
             return;
         }
         transfer.overwrite = Some(Overwrite {
@@ -4300,6 +4367,38 @@ impl App {
         // "no", on the buttons where that can be seen.
         transfer.editing = false;
         self.dialog_cancel_focused = true;
+    }
+
+    /// What the Copy dialog confirmed: as `start_job`, or for a single
+    /// compressed file its decompressing.
+    fn start_transfer_job(
+        &mut self,
+        kind: DialogKind,
+        items: Vec<(String, PathBuf)>,
+        dest_dir: PathBuf,
+        from: Option<std::sync::Arc<crate::archive::Archive>>,
+        compressed: Option<crate::archive::Compressed>,
+    ) {
+        let Some(compressed) = compressed else {
+            self.start_job(kind, items, dest_dir, from);
+            return;
+        };
+        self.dialog = Dialog::None;
+        if self.job.is_some() {
+            self.set_error("Another operation is still running (Ctrl+B shows it)".to_string());
+            return;
+        }
+        let Some((name, src)) = items.into_iter().next() else {
+            return;
+        };
+        let src_dir = self.active_pane_ref().shown_path();
+        self.active_pane().clear_marks();
+        let reveal = Some((dest_dir.join(&name), self.active));
+        let mut job = Job::decompress(name, src, compressed, src_dir, dest_dir);
+        job.reveal = reveal;
+        self.job = Some(job);
+        self.job_visible = true;
+        self.job_cancel_focused = false;
     }
 
     /// Copy/Move (and a Trash that has to copy) run on a worker thread with a
@@ -4665,6 +4764,15 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "mkv", "avi", "webm", "mp3", "wav", "flac", "ogg", "m4a", "html", "htm",
 ];
 
+/// The format Pack offers first: the one used last, if Pack still makes
+/// it (a `tar` saved before it stopped doesn't), else zip. A stale label
+/// stays in its file until the next Pack saves over it.
+fn remembered_pack_format(saved: Option<String>) -> Format {
+    saved
+        .and_then(|label| Format::from_label(&label))
+        .unwrap_or(Format::Zip)
+}
+
 fn is_media_file(name: &str) -> bool {
     has_extension(name, MEDIA_EXTENSIONS)
 }
@@ -4712,6 +4820,18 @@ fn existing_destinations(items: &[(String, PathBuf)], dest_dir: &Path) -> Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remembered_format_pack_no_longer_makes_falls_back_to_zip() {
+        let saved = |label: &str| remembered_pack_format(Some(label.to_string()));
+        assert_eq!(saved("tar.gz"), Format::TarGz);
+        assert_eq!(saved("zip"), Format::Zip);
+        // Made by Pack once, opened only now.
+        assert_eq!(saved("tar"), Format::Zip);
+        assert_eq!(saved("tar.xz"), Format::Zip);
+        assert_eq!(saved(""), Format::Zip);
+        assert_eq!(remembered_pack_format(None), Format::Zip);
+    }
 
     #[test]
     fn every_setting_switch_has_one_side_per_value() {
@@ -6297,7 +6417,7 @@ mod tests {
         assert!(app.job.is_some());
         wait_for_job(&mut app);
         assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
-        assert!(app.status_message.starts_with("Packed 1 item(s) into"));
+        assert!(app.status_message.starts_with("Compressed 1 item(s) into"));
         let selected = app.left.selected_entry().unwrap();
         assert_eq!(selected.name, "photos.tar.gz");
         let archive = crate::archive::index(&dir.join("left/photos.tar.gz"), None).unwrap();
@@ -6345,19 +6465,20 @@ mod tests {
         app.focus_dialog_field();
         app.pack_dialog_key(KeyCode::Down);
         app.pack_dialog_key(KeyCode::Left);
-        assert_eq!(pack_dialog(&app).field.text(), "left.tar");
+        // Left from zip goes round to tar.gz, the other of the two.
+        assert_eq!(pack_dialog(&app).field.text(), "left.tar.gz");
         app.pack_dialog_key(KeyCode::Down);
         app.activate_dialog_button().unwrap();
         wait_for_job(&mut app);
-        let archive = crate::archive::index(&dir.join("left/left.tar"), None).unwrap();
+        let archive = crate::archive::index(&dir.join("left/left.tar.gz"), None).unwrap();
         assert!(archive.is_dir("photos") && archive.list("").unwrap().count() == 2);
         assert!(app.left.marked.is_empty());
 
-        // The next run, tar is what's offered first.
+        // The next run, tar.gz is what's offered first.
         let mut again = app_with_panes(&dir.join("left"), &dir.join("out"));
         again.left.select_name("notes.txt");
         again.run_action(Action::Pack).unwrap();
-        assert_eq!(pack_dialog(&again).field.text(), "notes.txt.tar");
+        assert_eq!(pack_dialog(&again).field.text(), "notes.txt.tar.gz");
         state::test_dir::set(None);
         std::fs::remove_dir_all(&config).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -6383,7 +6504,7 @@ mod tests {
         app.activate_dialog_button().unwrap();
         wait_for_job(&mut app);
         assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
-        assert!(app.status_message.starts_with("Packed 2 item(s) into"));
+        assert!(app.status_message.starts_with("Compressed 2 item(s) into"));
         let archive = crate::archive::index(&target, None).unwrap();
         let mut names: Vec<String> = archive
             .list("")
@@ -6411,7 +6532,7 @@ mod tests {
             app.error_dialog
                 .take()
                 .unwrap()
-                .contains("what's being packed")
+                .contains("what's being compressed")
         );
         assert!(!pack_dialog(&app).overwrite && app.job.is_none());
         assert_eq!(std::fs::read(dir.join("left/notes.txt")).unwrap(), b"notes");
@@ -6491,7 +6612,7 @@ mod tests {
             app.error_dialog
                 .take()
                 .unwrap()
-                .contains("what's being packed")
+                .contains("what's being compressed")
         );
         assert!(matches!(app.dialog, Dialog::Pack(_)), "kept, to correct");
         for bad in ["", "sub/x.zip"] {
@@ -6760,6 +6881,347 @@ mod tests {
         assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
         assert!(dir.join("left/pack2/sub/inner.txt").is_file());
         assert_eq!(app.left.selected_entry().unwrap().name, "pack2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tar.xz goes as a zip does: Extract beside it, Enter, F5 and F3.
+    #[test]
+    fn a_tar_xz_is_extracted_entered_copied_from_and_viewed() {
+        let dir = fs_ops::test_dir("pc_test_archive_txz");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("out")).unwrap();
+        let regular = tar::EntryType::Regular;
+        crate::archive::tests::tar_as(
+            &dir.join("left/pack.tar.xz"),
+            crate::archive::Format::TarXz,
+            &[
+                ("top.txt", regular, b"xz top"),
+                ("sub/inner.txt", regular, b"inner"),
+            ],
+        );
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("out"));
+        select(&mut app, "pack.tar.xz");
+        assert!(app.action_enabled(Action::Extract));
+        app.run_action(Action::Extract).unwrap();
+        settle(&mut app);
+        let Dialog::Transfer(transfer) = &app.dialog else {
+            panic!("the Copy dialog, as Extract");
+        };
+        assert_eq!(
+            transfer.field.text(),
+            dir.join("left").join("pack").display().to_string()
+        );
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("left/pack/top.txt")).unwrap(),
+            b"xz top"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("left/pack/sub/inner.txt")).unwrap(),
+            b"inner"
+        );
+
+        enter(&mut app, "pack.tar.xz");
+        assert!(app.left.in_archive());
+        select(&mut app, "sub");
+        app.run_action(Action::Copy).unwrap();
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("out/sub/inner.txt")).unwrap(),
+            b"inner"
+        );
+
+        select(&mut app, "top.txt");
+        app.run_action(Action::View).unwrap();
+        assert!(matches!(
+            settled_preview(&app),
+            preview::PreviewContent::Text(lines) if lines[0] == "xz top"
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F3 on a single compressed file shows what it unpacks to — even with
+    /// the external pager set, which would get the raw bytes — and a damaged
+    /// one says so; a big one is searched only as far as it was unpacked.
+    #[test]
+    fn f3_on_a_single_xz_or_gz_shows_it_decompressed() {
+        let dir = fs_ops::test_dir("pc_test_single_compressed_view");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        let json = b"{\n  \"name\": \"pc\"\n}\n";
+        std::fs::write(
+            dir.join("left/x.json.xz"),
+            crate::archive::tests::xz_of(json),
+        )
+        .unwrap();
+        let mut two = crate::archive::tests::gz_of(b"first member\n");
+        two.extend(crate::archive::tests::gz_of(b"second member\n"));
+        std::fs::write(dir.join("left/x.txt.gz"), &two).unwrap();
+        let whole = crate::archive::tests::gz_of(&vec![b'a'; 100_000]);
+        std::fs::write(dir.join("left/cut.txt.gz"), &whole[..whole.len() / 2]).unwrap();
+        let big: Vec<u8> = (0..300_000u32)
+            .flat_map(|n| format!("row {n}\n").into_bytes())
+            .collect();
+        std::fs::write(
+            dir.join("left/big.log.xz"),
+            crate::archive::tests::xz_of(&big),
+        )
+        .unwrap();
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+        app.internal_preview = false;
+
+        select(&mut app, "x.json.xz");
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view && app.external_request.is_none());
+        let preview::PreviewContent::Text(lines) = settled_preview(&app) else {
+            panic!("text");
+        };
+        assert_eq!(*lines, ["{", "  \"name\": \"pc\"", "}"]);
+        assert_eq!(
+            preview::compressed_kind(&app.left),
+            Some(crate::archive::Compressed::Xz)
+        );
+
+        select(&mut app, "x.txt.gz");
+        let preview::PreviewContent::Text(lines) = settled_preview(&app) else {
+            panic!("text");
+        };
+        assert_eq!(*lines, ["first member", "second member"]);
+        // Find searches the text unpacked, all of it.
+        assert!(app.ensure_preview_find());
+        assert!(!app.preview_find.as_ref().unwrap().truncated);
+
+        select(&mut app, "cut.txt.gz");
+        app.sync_preview_scroll();
+        let preview::PreviewContent::Error(message) = settled_preview(&app) else {
+            panic!("an error");
+        };
+        assert!(message.contains("damaged or cut short"), "{message}");
+
+        select(&mut app, "big.log.xz");
+        app.sync_preview_scroll();
+        let preview::PreviewContent::Text(lines) = settled_preview(&app) else {
+            panic!("text");
+        };
+        assert_eq!(lines[0], "row 0");
+        assert!(lines.len() < 300_000, "only the first megabyte");
+        assert!(app.ensure_preview_find());
+        assert!(app.preview_find.as_ref().unwrap().truncated);
+
+        // The quick view open, F3 on a plain file closes it rather than
+        // leaving it there under the pager; then F3 is the pager again.
+        std::fs::write(dir.join("left/plain.txt"), "plain\n").unwrap();
+        app.left.reload().unwrap();
+        select(&mut app, "plain.txt");
+        app.run_action(Action::View).unwrap();
+        assert!(!app.quick_view && app.external_request.is_none());
+        app.run_action(Action::View).unwrap();
+        assert!(!app.quick_view && app.external_request.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Enter on a single compressed file says F3 shows it, in a note (not
+    /// an error), and goes nowhere; a tar.xz still opens as an archive,
+    /// and in an archive a .gz gets no such note (F3 there doesn't unpack).
+    #[test]
+    fn enter_on_a_single_xz_or_gz_says_f3_views_it() {
+        let dir = fs_ops::test_dir("pc_test_single_compressed_enter");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        std::fs::write(
+            dir.join("left/data.json.xz"),
+            crate::archive::tests::xz_of(b"{}"),
+        )
+        .unwrap();
+        crate::archive::tests::tar_as(
+            &dir.join("left/pack.tar.xz"),
+            crate::archive::Format::TarXz,
+            &[("inner.txt.gz", tar::EntryType::Regular, b"not really gz")],
+        );
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+
+        enter(&mut app, "data.json.xz");
+        assert_eq!(
+            app.error_dialog.take().as_deref(),
+            Some(
+                "data.json.xz is a single compressed file: F3 views it, File > Decompress unpacks it"
+            )
+        );
+        assert!(app.error_dialog_is_notice);
+        assert!(app.external_request.is_none());
+        assert_eq!(app.left.shown_path(), dir.join("left"));
+
+        enter(&mut app, "pack.tar.xz");
+        assert!(app.left.in_archive());
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        enter(&mut app, "inner.txt.gz");
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(preview::compressed_kind(&app.left), None);
+        // Nor is it decompressed there: the archive is read-only.
+        assert!(!app.action_enabled(Action::Extract));
+        assert!(app.ruled_out(Action::Extract).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// File > Decompress on `data.json.xz` / `notes.txt.gz`: the Copy
+    /// dialog beside it, `data.json` written by a job (the source kept, its
+    /// modified time carried over), the cursor on it; there already, asked
+    /// about as Copy would, Cancel first; a directory in the way refused.
+    #[test]
+    fn decompress_writes_a_single_compressed_file_beside_it() {
+        let dir = fs_ops::test_dir("pc_test_decompress_single");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        let xz = crate::archive::tests::xz_of(b"{\"a\": 1}");
+        std::fs::write(dir.join("left/data.json.xz"), &xz).unwrap();
+        std::fs::write(
+            dir.join("left/Notes.TXT.GZ"),
+            crate::archive::tests::gz_of(b"notes"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("left/plain.txt"), "plain").unwrap();
+        let when = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("left/data.json.xz"))
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+
+        select(&mut app, "plain.txt");
+        assert!(!app.action_enabled(Action::Extract));
+        select(&mut app, "data.json.xz");
+        assert!(app.action_enabled(Action::Extract));
+        app.run_action(Action::Extract).unwrap();
+        let Dialog::Transfer(transfer) = &app.dialog else {
+            panic!("the Copy dialog, as Decompress");
+        };
+        assert_eq!(transfer.kind, DialogKind::Extract);
+        assert_eq!(
+            transfer.field.text(),
+            dir.join("left").join("data.json").display().to_string()
+        );
+        assert!(!app.dialog_cancel_focused);
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("left/data.json")).unwrap(),
+            b"{\"a\": 1}"
+        );
+        assert_eq!(std::fs::read(dir.join("left/data.json.xz")).unwrap(), xz);
+        assert_eq!(
+            std::fs::metadata(dir.join("left/data.json"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            std::fs::metadata(dir.join("left/data.json.xz"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
+        assert_eq!(app.left.selected_entry().unwrap().name, "data.json");
+        let status = app.status_message.clone();
+        assert!(status.starts_with("Decompressed "), "{status}");
+
+        // There already: asked about as Copy would, Cancel first; Overwrite
+        // replaces it with what's decompressed.
+        std::fs::write(dir.join("left/data.json"), "mine").unwrap();
+        select(&mut app, "data.json.xz");
+        app.run_action(Action::Extract).unwrap();
+        app.confirm_dialog().unwrap();
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            overwrite_conflicts(&app),
+            Some(vec!["data.json".to_string()])
+        );
+        assert!(app.dialog_cancel_focused, "Cancel is the default");
+        assert_eq!(std::fs::read(dir.join("left/data.json")).unwrap(), b"mine");
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert_eq!(
+            std::fs::read(dir.join("left/data.json")).unwrap(),
+            b"{\"a\": 1}"
+        );
+
+        // Case doesn't matter for the suffix; a directory in the way is
+        // refused, the field kept to change.
+        std::fs::create_dir(dir.join("left/Notes.TXT")).unwrap();
+        app.left.reload().unwrap();
+        select(&mut app, "Notes.TXT.GZ");
+        app.run_action(Action::Extract).unwrap();
+        app.confirm_dialog().unwrap();
+        let error = app.error_dialog.take().expect("an error");
+        assert!(error.contains("is a directory"), "{error}");
+        assert!(app.job.is_none());
+        assert!(
+            matches!(app.dialog, Dialog::Transfer(_)),
+            "kept, to correct"
+        );
+        app.dialog_field_end();
+        type_text(&mut app, ".txt");
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+        assert_eq!(
+            std::fs::read(dir.join("left/Notes.TXT.txt")).unwrap(),
+            b"notes"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A damaged .gz decompresses to nothing: the error says so and no
+    /// partial file is left.
+    #[test]
+    fn decompress_of_a_damaged_single_gz_leaves_nothing() {
+        let dir = fs_ops::test_dir("pc_test_decompress_damaged_app");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        let text: Vec<u8> = (0..20_000u32)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        let whole = crate::archive::tests::gz_of(&text);
+        std::fs::write(dir.join("left/log.gz"), &whole[..whole.len() - 4]).unwrap();
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+        select(&mut app, "log.gz");
+        app.run_action(Action::Extract).unwrap();
+        app.confirm_dialog().unwrap();
+        wait_for_job(&mut app);
+        let error = app.error_dialog.take().expect("an error");
+        assert!(error.contains("damaged or cut short"), "{error}");
+        let names: Vec<_> = std::fs::read_dir(dir.join("left"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["log.gz"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tar.gz with its trailer cut off doesn't open as if whole: Enter
+    /// says it's damaged and leaves the pane where it was.
+    #[test]
+    fn a_tar_gz_cut_short_says_it_is_damaged() {
+        let dir = fs_ops::test_dir("pc_test_archive_cut_gz");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        let path = dir.join("left/pack.tar.gz");
+        crate::archive::tests::tar_as(
+            &path,
+            crate::archive::Format::TarGz,
+            &[("top.txt", tar::EntryType::Regular, b"top")],
+        );
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 4]).unwrap();
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+        enter(&mut app, "pack.tar.gz");
+        let error = app.error_dialog.take().expect("an error");
+        assert!(error.contains("damaged or cut short"), "{error}");
+        assert!(!app.left.in_archive());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

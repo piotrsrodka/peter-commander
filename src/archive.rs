@@ -1,7 +1,7 @@
-//! Archives as read-only directories: an index of what's inside a zip, tar
-//! or tar.gz (built once per archive and kept while it stays the same), and
-//! the two ways anything comes out of one — the start of a file for the
-//! quick view, and extracting entries onto the disk.
+//! Archives as read-only directories: an index of what's inside a zip,
+//! tar, tar.gz or tar.xz (built once per archive and kept while it stays
+//! the same), and the two ways anything comes out of one — the start of a
+//! file for the quick view, and extracting entries onto the disk.
 //!
 //! Nothing here ever writes into an archive. Entry names are checked once,
 //! when indexed (and again as a tar stream is read for extraction): an
@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,23 +26,29 @@ use crate::fs_ops::{Monitor, TreeSize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Zip,
+    /// Opened and extracted only: Pack doesn't make it.
     Tar,
     TarGz,
+    /// Opened and extracted only: Pack doesn't make it.
+    TarXz,
 }
 
 impl Format {
     /// The formats Pack makes, in the order its dialog offers them.
-    pub const PACKABLE: [Format; 3] = [Format::Zip, Format::TarGz, Format::Tar];
+    pub const PACKABLE: [Format; 2] = [Format::Zip, Format::TarGz];
 
     /// The format's name, as Pack's dialog shows it and remembers it.
     pub fn label(self) -> &'static str {
         match self {
             Format::Zip => "zip",
             Format::TarGz => "tar.gz",
+            Format::TarXz => "tar.xz",
             Format::Tar => "tar",
         }
     }
 
+    /// A format Pack makes, by its label; `None` for any other (a `tar`
+    /// remembered from before Pack stopped making it, say).
     pub fn from_label(label: &str) -> Option<Format> {
         Format::PACKABLE
             .into_iter()
@@ -54,6 +60,7 @@ impl Format {
         match self {
             Format::Zip => ".zip",
             Format::TarGz => ".tar.gz",
+            Format::TarXz => ".tar.xz",
             Format::Tar => ".tar",
         }
     }
@@ -64,6 +71,8 @@ impl Format {
 const SUFFIXES: &[(&str, Format)] = &[
     (".tar.gz", Format::TarGz),
     (".tgz", Format::TarGz),
+    (".tar.xz", Format::TarXz),
+    (".txz", Format::TarXz),
     (".tar", Format::Tar),
     (".zip", Format::Zip),
 ];
@@ -86,6 +95,173 @@ pub fn extract_dir_name(name: &str) -> String {
         .find(|(suffix, _)| lower.len() > suffix.len() && lower.ends_with(suffix))
         .map(|(suffix, _)| name[..name.len() - suffix.len()].to_string())
         .unwrap_or_else(|| format!("{name}.d"))
+}
+
+/// A single file compressed on its own, not a tar (`data.json.xz`,
+/// `notes.txt.gz`): no archive to open, but F3 shows it decompressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compressed {
+    Gz,
+    Xz,
+}
+
+impl Compressed {
+    /// What the quick view's title says it shows.
+    pub fn view_label(self) -> &'static str {
+        match self {
+            Compressed::Gz => "gz, decompressed",
+            Compressed::Xz => "xz, decompressed",
+        }
+    }
+}
+
+/// Whether `name` is a single compressed file, and its name without the
+/// compressor's extension (`data.json`). Tars (`.tar.gz`, `.tgz`,
+/// `.tar.xz`, `.txz`) are archives, not this.
+pub fn compressed_of(name: &str) -> Option<(Compressed, &str)> {
+    if format_of(name).is_some() {
+        return None;
+    }
+    let (inner, ext) = name.rsplit_once('.')?;
+    let kind = if ext.eq_ignore_ascii_case("gz") {
+        Compressed::Gz
+    } else if ext.eq_ignore_ascii_case("xz") {
+        Compressed::Xz
+    } else {
+        return None;
+    };
+    (!inner.is_empty()).then_some((kind, inner))
+}
+
+/// The most an xz block's decoder may take, in KiB: `xz -9` needs about
+/// 65 MiB. A header asking for a dictionary of gigabytes is refused before
+/// anything is allocated, rather than taking the memory.
+const XZ_MEMORY_LIMIT_KIB: u32 = 256 * 1024;
+
+/// The first `limit` bytes (or all, if fewer) of the single compressed
+/// file at `path`, decompressed — never more, however much it would
+/// unpack to. Concatenated gzip members and xz streams are read as one,
+/// as `gzip -d` and `xz -d` do. Read to its end, its checksums and
+/// trailer are checked: damaged or cut short, it's an error.
+pub fn read_decompressed_prefix(path: &Path, kind: Compressed, limit: usize) -> Result<Vec<u8>> {
+    let reader = decoder(BufReader::new(File::open(path)?), kind);
+    let mut buf = Vec::new();
+    match reader.take(limit as u64).read_to_end(&mut buf) {
+        Ok(_) => Ok(buf),
+        Err(err) => Err(decompress_error(err)),
+    }
+}
+
+/// What reads a single compressed file's data decompressed out of `raw`:
+/// concatenated gzip members and xz streams as one, as `gzip -d` and
+/// `xz -d` do.
+fn decoder<'a>(raw: impl Read + 'a, kind: Compressed) -> Box<dyn Read + 'a> {
+    match kind {
+        Compressed::Gz => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+        Compressed::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(
+            raw,
+            true,
+            XZ_MEMORY_LIMIT_KIB,
+        )),
+    }
+}
+
+/// What a decompressor's read error is said to be.
+fn decompress_error(err: io::Error) -> anyhow::Error {
+    if err.kind() == io::ErrorKind::OutOfMemory {
+        anyhow!(
+            "Needs over {} MiB of memory to decompress",
+            XZ_MEMORY_LIMIT_KIB / 1024
+        )
+    } else {
+        anyhow!(err).context("The file is damaged or cut short")
+    }
+}
+
+/// Counts what's read through it as progress of `src` on `monitor`.
+struct ReportRead<'a, R> {
+    inner: R,
+    src: &'a Path,
+    monitor: Monitor<'a>,
+}
+
+impl<R: Read> Read for ReportRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.monitor.report(self.src, read as u64);
+        Ok(read)
+    }
+}
+
+/// File > Decompress on a single compressed file: `src` decompressed into
+/// a new file at `target`, streamed (never all of it in memory), with the
+/// source's modified time; `src` stays. Progress (through `monitor`) is
+/// the compressed bytes read. Written under a partial name and renamed to
+/// `target` (replacing a file there) only once whole, with its checksums
+/// checked to the end: damaged, cut short or cancelled (which fails with
+/// `fs_ops::Cancelled`), nothing of it is left and `target` is untouched.
+pub fn decompress_file(
+    src: &Path,
+    kind: Compressed,
+    target: &Path,
+    monitor: Monitor,
+) -> Result<()> {
+    let meta = fs::metadata(src)?;
+    // A pipe named `x.gz` would never end.
+    if !meta.is_file() {
+        bail!("Cannot decompress a special file (pipe, socket or device)");
+    }
+    if target.is_dir() {
+        bail!(
+            "{} is a directory: give another path to decompress to",
+            target.display()
+        );
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let partial = crate::pack::partial_path(target);
+    let file = crate::pack::create_new(&partial)?;
+    let written = write_decompressed(src, kind, file, monitor).and_then(|()| {
+        crate::fs_ops::preserve_modified(&meta, &partial);
+        fs::rename(&partial, target)?;
+        Ok(())
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written.map_err(|err| {
+        if monitor.check_cancelled().is_err() {
+            crate::fs_ops::Cancelled.into()
+        } else {
+            err
+        }
+    })
+}
+
+/// The decompressing itself, chunk by chunk into `file`: read errors are
+/// the data's (damaged), write errors the disk's, said as they are.
+fn write_decompressed(src: &Path, kind: Compressed, file: File, monitor: Monitor) -> Result<()> {
+    let raw = ReportRead {
+        inner: File::open(src)?,
+        src,
+        monitor,
+    };
+    let mut reader = decoder(BufReader::with_capacity(64 * 1024, raw), kind);
+    let mut writer = io::BufWriter::new(file);
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        monitor.check_cancelled()?;
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(decompress_error(err)),
+        };
+        writer.write_all(&buf[..read])?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 /// One file or directory inside an archive.
@@ -368,19 +544,45 @@ fn zip_time(time: zip::DateTime) -> Option<SystemTime> {
     Some(SystemTime::from(local))
 }
 
-/// A tar, gzipped or not, read from the start.
+/// A tar, gzipped, xz-compressed or plain, read from the start.
 fn tar_stream<'a>(
     path: &Path,
     format: Format,
     cancel: Option<&'a AtomicBool>,
 ) -> io::Result<tar::Archive<Box<dyn Read + 'a>>> {
     let file = BufReader::new(CancelRead::new(File::open(path)?, cancel));
-    let reader: Box<dyn Read + 'a> = if format == Format::TarGz {
-        Box::new(flate2::read::GzDecoder::new(file))
-    } else {
-        Box::new(file)
+    let reader: Box<dyn Read + 'a> = match format {
+        Format::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
+        // Concatenated streams too, as `xz -d` reads them.
+        Format::TarXz => Box::new(lzma_rust2::XzReader::new_mem_limit(
+            file,
+            true,
+            XZ_MEMORY_LIMIT_KIB,
+        )),
+        Format::Tar | Format::Zip => Box::new(file),
     };
     Ok(tar::Archive::new(reader))
+}
+
+/// What a gzipped or xz-compressed tar whose data fails its checksums, or
+/// that ends before its compressor's trailer, is said to be.
+const DAMAGED: &str = "The archive is damaged or cut short";
+
+/// Reads a compressed tar's stream on from where tar stopped — the zero
+/// padding after its end marker, then the trailer — and throws it away, so
+/// the decompressor checks what tar never reads: gzip's CRC32 and length,
+/// xz's last blocks' checks and its index and footer. Without it an archive
+/// with its tail cut off passes for whole. Stops when `monitor` is
+/// cancelled, between chunks.
+fn check_rest(rest: &mut dyn Read, monitor: Monitor) -> Result<()> {
+    loop {
+        monitor.check_cancelled()?;
+        match io::copy(&mut (&mut *rest).take(CHUNK), &mut io::sink()) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(err) => return Err(anyhow!(err).context(DAMAGED)),
+        }
+    }
 }
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
@@ -514,13 +716,23 @@ impl Archive {
                     );
                 }
             }
-            // A plain tar can skip over the data it doesn't need; a gzipped
-            // one has to be read through.
+            // A plain tar can skip over the data it doesn't need; a
+            // compressed one has to be read through.
             Format::Tar => {
                 let mut tar = tar::Archive::new(CancelRead::new(File::open(path)?, cancel));
                 builder.add_tar(tar.entries_with_seek()?)?;
             }
-            Format::TarGz => builder.add_tar(tar_stream(path, format, cancel)?.entries()?)?,
+            Format::TarGz | Format::TarXz => {
+                let mut tar = tar_stream(path, format, cancel)?;
+                builder.add_tar(tar.entries()?)?;
+                // Once, here, for every later read of the same file
+                // (`is_current`): it's all been read through anyway.
+                let monitor = Monitor {
+                    cancel,
+                    ..Monitor::default()
+                };
+                check_rest(&mut tar.into_inner(), monitor)?;
+            }
         }
         let IndexBuilder {
             items,
@@ -626,7 +838,7 @@ impl Archive {
                 let mut tar = tar::Archive::new(CancelRead::new(File::open(&self.path)?, cancel));
                 buf = nth_entry_prefix(tar.entries_with_seek()?, item, limit)?;
             }
-            Format::TarGz => {
+            Format::TarGz | Format::TarXz => {
                 let mut tar = tar_stream(&self.path, self.format, cancel)?;
                 buf = nth_entry_prefix(tar.entries()?, item, limit)?;
             }
@@ -692,7 +904,7 @@ impl Archive {
                     }
                 }
             }
-            Format::Tar | Format::TarGz => {
+            Format::Tar | Format::TarGz | Format::TarXz => {
                 // Which entries of the stream to write, and where: only the
                 // ones the index lists (the last of a name), and the
                 // reading stops after the last of them.
@@ -703,8 +915,10 @@ impl Archive {
                     }
                 }
                 let mut tar = tar_stream(&self.path, self.format, None)?;
+                let mut stopped_early = false;
                 for (at, entry) in tar.entries()?.enumerate() {
                     if wanted.is_empty() {
+                        stopped_early = true;
                         break;
                     }
                     monitor.check_cancelled()?;
@@ -729,6 +943,21 @@ impl Archive {
                 for (item, target, _) in wanted.into_values() {
                     if results[target].is_ok() {
                         results[target] = Err(anyhow!("{}: {CHANGED}", item.path));
+                    }
+                }
+                // The checksums at the end cover all that was written. The
+                // index checked them for this very file, so reading the rest
+                // of a big archive for them again is only worth it once it's
+                // changed — or when there's little left to read anyway.
+                if self.format != Format::Tar
+                    && (!stopped_early || !self.is_current())
+                    && let Err(err) = check_rest(&mut tar.into_inner(), monitor)
+                {
+                    if err.is::<crate::fs_ops::Cancelled>() {
+                        return Err(err);
+                    }
+                    for result in results.iter_mut().filter(|result| result.is_ok()) {
+                        *result = Err(anyhow!(DAMAGED));
                     }
                 }
             }
@@ -946,7 +1175,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::fs_ops::test_dir;
     use std::io::Write;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     pub(crate) fn zip_with(path: &Path, files: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
@@ -979,14 +1208,25 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn tar_with(path: &Path, gz: bool, entries: &[(&str, tar::EntryType, &[u8])]) {
+        let format = if gz { Format::TarGz } else { Format::Tar };
+        tar_as(path, format, entries);
+    }
+
+    /// A tar of `entries` at `path`, compressed as `format` says.
+    pub(crate) fn tar_as(path: &Path, format: Format, entries: &[(&str, tar::EntryType, &[u8])]) {
         let file = File::create(path).unwrap();
-        let writer: Box<dyn Write> = if gz {
-            Box::new(flate2::write::GzEncoder::new(
+        let writer: Box<dyn Write> = match format {
+            Format::TarGz => Box::new(flate2::write::GzEncoder::new(
                 file,
                 flate2::Compression::fast(),
-            ))
-        } else {
-            Box::new(file)
+            )),
+            Format::TarXz => Box::new(
+                lzma_rust2::XzWriter::new(file, lzma_rust2::XzOptions::with_preset(1))
+                    .unwrap()
+                    .auto_finish(),
+            ),
+            Format::Tar => Box::new(file),
+            Format::Zip => panic!("not a tar"),
         };
         let mut tar = tar::Builder::new(writer);
         for (name, kind, data) in entries {
@@ -1031,11 +1271,18 @@ pub(crate) mod tests {
         assert_eq!(format_of("a.tar"), Some(Format::Tar));
         assert_eq!(format_of("a.Tar.Gz"), Some(Format::TarGz));
         assert_eq!(format_of("a.tgz"), Some(Format::TarGz));
+        assert_eq!(format_of("a.TAR.XZ"), Some(Format::TarXz));
+        assert_eq!(format_of("a.txz"), Some(Format::TarXz));
+        assert_eq!(format_of("a.xz"), None);
         assert_eq!(format_of("a.gz"), None);
         assert_eq!(format_of(".zip"), None);
         assert_eq!(extract_dir_name("foo.tar.gz"), "foo");
         assert_eq!(extract_dir_name("Foo.ZIP"), "Foo");
         assert_eq!(extract_dir_name("x.tgz"), "x");
+        assert_eq!(extract_dir_name("linux-6.1.tar.xz"), "linux-6.1");
+        assert_eq!(extract_dir_name("x.txz"), "x");
+        assert!(!Format::PACKABLE.contains(&Format::TarXz), "opened only");
+        assert!(!Format::PACKABLE.contains(&Format::Tar), "opened only");
     }
 
     #[test]
@@ -1083,48 +1330,50 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_tar_gz_with_dot_slash_names_is_listed_and_extracted() {
+    fn a_tar_gz_or_xz_with_dot_slash_names_is_listed_and_extracted() {
         let dir = test_dir("pc_test_archive_tgz");
-        let path = dir.join("a.tar.gz");
-        tar_with(
-            &path,
-            true,
-            &[
-                ("./", tar::EntryType::Directory, b""),
-                ("./src/", tar::EntryType::Directory, b""),
-                ("./src/main.rs", tar::EntryType::Regular, b"fn main() {}"),
-                ("README", tar::EntryType::Regular, b"old"),
-                ("./README", tar::EntryType::Regular, b"read me"),
-            ],
-        );
-        let archive = open(&path).unwrap();
-        assert_eq!(names(&archive, ""), ["README", "src/"]);
-        // The top `./` is no entry left out; of two READMEs the last counts.
-        assert_eq!(archive.skipped, 0);
-        let modified = archive.list("src").unwrap().next().unwrap().modified;
-        assert_eq!(modified, tar_time(1_700_000_000));
-        assert_eq!(
-            archive.read_prefix("README", 100, None).unwrap(),
-            b"read me"
-        );
-
-        let out = dir.join("out");
-        fs::create_dir(&out).unwrap();
-        let results = archive
-            .extract(
+        for (name, format) in [("a.tar.gz", Format::TarGz), ("a.tar.xz", Format::TarXz)] {
+            let path = dir.join(name);
+            let out = dir.join(format!("{name}.out"));
+            tar_as(
+                &path,
+                format,
                 &[
-                    ("src".to_string(), out.join("code")),
-                    ("README".to_string(), out.join("README")),
+                    ("./", tar::EntryType::Directory, b""),
+                    ("./src/", tar::EntryType::Directory, b""),
+                    ("./src/main.rs", tar::EntryType::Regular, b"fn main() {}"),
+                    ("README", tar::EntryType::Regular, b"old"),
+                    ("./README", tar::EntryType::Regular, b"read me"),
                 ],
-                Monitor::default(),
-            )
-            .unwrap();
-        assert!(results.iter().all(Result::is_ok), "{results:?}");
-        assert_eq!(
-            fs::read_to_string(out.join("code/main.rs")).unwrap(),
-            "fn main() {}"
-        );
-        assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "read me");
+            );
+            let archive = open(&path).unwrap();
+            assert_eq!(names(&archive, ""), ["README", "src/"]);
+            // The top `./` is no entry left out; of two READMEs the last counts.
+            assert_eq!(archive.skipped, 0);
+            let modified = archive.list("src").unwrap().next().unwrap().modified;
+            assert_eq!(modified, tar_time(1_700_000_000));
+            assert_eq!(
+                archive.read_prefix("README", 100, None).unwrap(),
+                b"read me"
+            );
+
+            fs::create_dir(&out).unwrap();
+            let results = archive
+                .extract(
+                    &[
+                        ("src".to_string(), out.join("code")),
+                        ("README".to_string(), out.join("README")),
+                    ],
+                    Monitor::default(),
+                )
+                .unwrap();
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert_eq!(
+                fs::read_to_string(out.join("code/main.rs")).unwrap(),
+                "fn main() {}"
+            );
+            assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "read me");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1251,6 +1500,149 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A tar.xz as the real `xz` makes one (XZ Utils 5.8), in three blocks
+    /// with a SHA-256 check: `tar --format=ustar -cf - sub | xz -9e
+    /// --check=sha256 --block-size=4KiB`, `sub/hello.txt` holding
+    /// `hi from xz\n`.
+    const SYSTEM_TAR_XZ: &[u8] = &[
+        0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x0a, 0xe1, 0xfb, 0x0c, 0xa1, 0x03, 0xc0, 0x7f,
+        0x80, 0x20, 0x21, 0x01, 0x1c, 0x00, 0x00, 0x00, 0x00, 0xed, 0x1f, 0x05, 0x32, 0xe0, 0x0f,
+        0xff, 0x00, 0x77, 0x5d, 0x00, 0x39, 0x9d, 0x48, 0x64, 0x11, 0xe4, 0x94, 0xb3, 0x4a, 0xc8,
+        0xbc, 0xd1, 0xfe, 0x42, 0x4b, 0x63, 0x33, 0xd4, 0x1d, 0x8b, 0xdf, 0x5d, 0x38, 0x8f, 0xf2,
+        0x50, 0x0b, 0x5b, 0x7e, 0xab, 0xcd, 0x5c, 0x9e, 0x28, 0x72, 0xa8, 0xae, 0xa5, 0x9e, 0x26,
+        0x4c, 0xd5, 0xef, 0xce, 0x55, 0xe2, 0x75, 0xd6, 0xec, 0xf1, 0xb1, 0x20, 0xa3, 0x7c, 0x9c,
+        0x22, 0x0e, 0xf0, 0x5d, 0x11, 0xfd, 0xec, 0xe2, 0x03, 0x2b, 0x89, 0x2c, 0x17, 0x10, 0x64,
+        0x59, 0x49, 0xb2, 0xa5, 0x8c, 0x97, 0xb6, 0x75, 0x46, 0xf3, 0x1d, 0x7b, 0xbc, 0xdb, 0x1b,
+        0x59, 0xf7, 0xf7, 0x96, 0xa5, 0xa5, 0x5d, 0x8a, 0xbd, 0x44, 0x7a, 0x3f, 0xab, 0xcf, 0xf9,
+        0x34, 0xd0, 0x15, 0x02, 0x28, 0x8a, 0xae, 0xe5, 0xc5, 0xb1, 0x82, 0x78, 0x0e, 0x4d, 0x5a,
+        0xab, 0xc5, 0x10, 0x00, 0x00, 0x00, 0x59, 0xe8, 0xce, 0xb5, 0xbd, 0x9f, 0x66, 0x1b, 0x31,
+        0xf1, 0x8e, 0x43, 0x25, 0xff, 0x89, 0xad, 0x3b, 0xad, 0xe1, 0x63, 0x64, 0x20, 0x20, 0x5b,
+        0xbb, 0xed, 0xbe, 0x57, 0xf6, 0x1d, 0xe4, 0xa7, 0x03, 0xc0, 0x21, 0x80, 0x20, 0x21, 0x01,
+        0x1c, 0x00, 0x00, 0x00, 0x00, 0x16, 0xa9, 0xd8, 0x95, 0xe0, 0x0f, 0xff, 0x00, 0x19, 0x5d,
+        0x00, 0x00, 0x6f, 0xfd, 0xff, 0xff, 0xa3, 0xb7, 0xff, 0x47, 0x3e, 0x48, 0x15, 0x72, 0x39,
+        0x61, 0x51, 0xb8, 0x92, 0x28, 0xe6, 0xa3, 0x84, 0x9e, 0x29, 0x46, 0x00, 0x00, 0x00, 0x00,
+        0xad, 0x7f, 0xac, 0xb2, 0x58, 0x6f, 0xc6, 0xe9, 0x66, 0xc0, 0x04, 0xd7, 0xd1, 0xd1, 0x6b,
+        0x02, 0x4f, 0x58, 0x05, 0xff, 0x7c, 0xb4, 0x7c, 0x7a, 0x85, 0xda, 0xbd, 0x8b, 0x48, 0x89,
+        0x2c, 0xa7, 0x03, 0xc0, 0x19, 0x80, 0x10, 0x21, 0x01, 0x1c, 0x00, 0x00, 0x00, 0x00, 0xa7,
+        0x38, 0x31, 0x6b, 0xe0, 0x07, 0xff, 0x00, 0x11, 0x5d, 0x00, 0x00, 0x6f, 0xfd, 0xff, 0xff,
+        0xa3, 0xb7, 0xff, 0x47, 0x3e, 0x48, 0x15, 0x70, 0x94, 0xa9, 0x60, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xe5, 0xa0, 0x0a, 0xa9, 0x99, 0x1a, 0xc8, 0xa5, 0xee, 0x31, 0x09, 0x84, 0x4d, 0x84,
+        0xa5, 0x55, 0x83, 0xbd, 0x20, 0x57, 0x2a, 0xd3, 0xff, 0xcd, 0x42, 0x79, 0x2f, 0x3c, 0x36,
+        0xb1, 0x83, 0xad, 0x00, 0x03, 0xaf, 0x01, 0x80, 0x20, 0x51, 0x80, 0x20, 0x49, 0x80, 0x10,
+        0xa9, 0xa3, 0xe0, 0xbe, 0x13, 0x3a, 0x83, 0xd7, 0x03, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x59,
+        0x5a,
+    ];
+
+    /// What `xz -9e` makes decompresses within the memory limit.
+    #[test]
+    fn a_single_xz_from_the_xz_tool_at_its_highest_preset_is_decompressed() {
+        let dir = test_dir("pc_test_single_system_xz");
+        let path = dir.join("hello.tar.bin.xz");
+        fs::write(&path, SYSTEM_TAR_XZ).unwrap();
+        let buf = read_decompressed_prefix(&path, Compressed::Xz, 1024 * 1024).unwrap();
+        assert!(buf.starts_with(b"sub/"));
+        assert_eq!(buf.len() % 512, 0, "a whole tar");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tar_xz_from_the_xz_tool_is_listed_read_and_extracted() {
+        let dir = test_dir("pc_test_archive_system_txz");
+        let path = dir.join("hello.txz");
+        fs::write(&path, SYSTEM_TAR_XZ).unwrap();
+        let archive = open(&path).unwrap();
+        assert_eq!(archive.format, Format::TarXz);
+        assert_eq!(names(&archive, ""), ["sub/"]);
+        assert_eq!(names(&archive, "sub"), ["hello.txt"]);
+        assert_eq!(
+            archive.read_prefix("sub/hello.txt", 100, None).unwrap(),
+            b"hi from xz\n"
+        );
+        let out = dir.join("out");
+        let results = extract_all(&archive, "", &out);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(
+            fs::read(out.join("sub/hello.txt")).unwrap(),
+            b"hi from xz\n"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tar as GNU tar writes one, padded with zeros to a whole 10 KiB
+    /// record, gzipped: `sub/hello.txt` holding `hi from gz\n`.
+    fn padded_tar_gz() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let data = b"hi from gz\n";
+        let header = raw_header("sub/hello.txt", tar::EntryType::Regular, data.len() as u64);
+        tar.append(&header, &data[..]).unwrap();
+        let mut raw = tar.into_inner().unwrap();
+        raw.resize(raw.len().next_multiple_of(10240), 0);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// A tar.gz or tar.xz cut short anywhere — inside the entries, in the
+    /// zero padding after tar's end marker (the xz tool's second and third
+    /// blocks), or just the trailer with the checksum — is an error, not a
+    /// listing passed off as whole; the archive whole still opens.
+    #[test]
+    fn a_tar_gz_or_xz_cut_short_anywhere_does_not_open() {
+        let dir = test_dir("pc_test_archive_cut_short");
+        for (name, whole) in [
+            ("a.tar.xz", SYSTEM_TAR_XZ.to_vec()),
+            ("a.tar.gz", padded_tar_gz()),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &whole).unwrap();
+            let archive = index(&path, None).unwrap();
+            assert_eq!(names(&archive, "sub"), ["hello.txt"], "{name}");
+            for len in 1..whole.len() {
+                fs::write(&path, &whole[..len]).unwrap();
+                assert!(index(&path, None).is_err(), "{name} cut to {len} bytes");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Extracting with an index made before the tail was cut off: the
+    /// entries are all still there, but the files written from them aren't
+    /// passed off as checked.
+    #[test]
+    fn extracting_from_an_archive_cut_short_since_its_index_says_so() {
+        let dir = test_dir("pc_test_archive_cut_since");
+        let gz = padded_tar_gz();
+        let xz = SYSTEM_TAR_XZ;
+        // 20 bytes off a gzip's end; an xz cut in its second block, all
+        // zero padding.
+        for (name, whole, cut) in [
+            ("a.tar.gz", &gz[..], gz.len() - 20),
+            ("a.tar.xz", xz, xz.len() / 2),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, whole).unwrap();
+            let archive = index(&path, None).unwrap();
+            let out = dir.join("out");
+            let results = extract_all(&archive, "sub/hello.txt", &out.join("hello.txt"));
+            assert!(results[0].is_ok(), "{name}: {results:?}");
+
+            fs::write(&path, &whole[..cut]).unwrap();
+            assert!(!archive.is_current());
+            for (inner, dest) in [("", "all"), ("sub/hello.txt", "hello.txt")] {
+                let results = extract_all(&archive, inner, &out.join("again").join(dest));
+                assert!(
+                    results[0]
+                        .as_ref()
+                        .is_err_and(|err| err.to_string() == DAMAGED),
+                    "{name} {inner:?}: {results:?}"
+                );
+            }
+            fs::remove_dir_all(&out).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// An index used against the archive rewritten since — its entries in
     /// another order, the same sizes, maybe the same modification time —
     /// fails to read or extract instead of handing over another entry.
@@ -1260,18 +1652,19 @@ pub(crate) mod tests {
         let out = dir.join("out");
         fs::create_dir(&out).unwrap();
         let regular = tar::EntryType::Regular;
-        for (name, gz) in [
-            ("a.tar", Some(false)),
-            ("a.tar.gz", Some(true)),
-            ("a.zip", None),
+        for (name, format) in [
+            ("a.tar", Format::Tar),
+            ("a.tar.gz", Format::TarGz),
+            ("a.tar.xz", Format::TarXz),
+            ("a.zip", Format::Zip),
         ] {
             let path = dir.join(name);
-            let write = |files: &[(&str, &[u8])]| match gz {
-                Some(gz) => {
+            let write = |files: &[(&str, &[u8])]| match format {
+                Format::Zip => zip_with(&path, files),
+                _ => {
                     let entries: Vec<_> = files.iter().map(|(n, d)| (*n, regular, *d)).collect();
-                    tar_with(&path, gz, &entries);
+                    tar_as(&path, format, &entries);
                 }
-                None => zip_with(&path, files),
             };
             write(&[("a.txt", b"AAA"), ("b.txt", b"BBB")]);
             let old = index(&path, None).unwrap();
@@ -1302,11 +1695,15 @@ pub(crate) mod tests {
         let dir = test_dir("pc_test_archive_cancel_index");
         let big = vec![b'x'; 4 * 1024 * 1024];
         let cancel = AtomicBool::new(false);
-        for (name, gz) in [("a.tar.gz", true), ("a.tar", false)] {
+        for (name, format) in [
+            ("a.tar.gz", Format::TarGz),
+            ("a.tar.xz", Format::TarXz),
+            ("a.tar", Format::Tar),
+        ] {
             let path = dir.join(name);
-            tar_with(
+            tar_as(
                 &path,
-                gz,
+                format,
                 &[
                     ("big.bin", tar::EntryType::Regular, &big),
                     ("last.txt", tar::EntryType::Regular, b"last"),
@@ -1351,5 +1748,267 @@ pub(crate) mod tests {
 
         let done = Background::spawn(|_: &AtomicBool| Ok(7));
         assert_eq!(done.wait(Duration::from_secs(5)).unwrap().unwrap(), 7);
+    }
+
+    pub(crate) fn gz_of(data: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    }
+
+    pub(crate) fn xz_of(data: &[u8]) -> Vec<u8> {
+        let mut xz =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+        xz.write_all(data).unwrap();
+        xz.finish().unwrap()
+    }
+
+    #[test]
+    fn single_compressed_files_are_told_by_name() {
+        assert_eq!(
+            compressed_of("data.json.xz"),
+            Some((Compressed::Xz, "data.json"))
+        );
+        assert_eq!(
+            compressed_of("Notes.TXT.GZ"),
+            Some((Compressed::Gz, "Notes.TXT"))
+        );
+        assert_eq!(compressed_of("x.gz"), Some((Compressed::Gz, "x")));
+        for archive_or_not in [
+            "a.tar.gz", "a.tgz", "a.TAR.XZ", "a.txz", "a.zip", ".gz", "gz", "a.txt",
+        ] {
+            assert_eq!(compressed_of(archive_or_not), None, "{archive_or_not}");
+        }
+    }
+
+    #[test]
+    fn a_single_gz_or_xz_is_decompressed_concatenated_streams_too() {
+        let dir = test_dir("pc_test_single_compressed");
+        for (kind, compress) in [
+            (Compressed::Gz, gz_of as fn(&[u8]) -> Vec<u8>),
+            (Compressed::Xz, xz_of),
+        ] {
+            let path = dir.join("f");
+            fs::write(&path, compress(b"{\"a\": 1}\n")).unwrap();
+            assert_eq!(
+                read_decompressed_prefix(&path, kind, 100).unwrap(),
+                b"{\"a\": 1}\n"
+            );
+            // Two members/streams one after the other read as one file.
+            let mut two = compress(b"first\n");
+            two.extend(compress(b"second\n"));
+            fs::write(&path, &two).unwrap();
+            assert_eq!(
+                read_decompressed_prefix(&path, kind, 100).unwrap(),
+                b"first\nsecond\n",
+                "{kind:?}"
+            );
+            // An empty file compressed is empty, not an error.
+            fs::write(&path, compress(b"")).unwrap();
+            assert!(
+                read_decompressed_prefix(&path, kind, 100)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// However much it would unpack to (a decompression bomb), no more
+    /// than the limit is decompressed.
+    #[test]
+    fn a_single_gz_or_xz_is_decompressed_only_up_to_the_limit() {
+        let dir = test_dir("pc_test_single_compressed_limit");
+        let big = vec![b'z'; 3 * 1024 * 1024];
+        for (kind, compress) in [
+            (Compressed::Gz, gz_of as fn(&[u8]) -> Vec<u8>),
+            (Compressed::Xz, xz_of),
+        ] {
+            let path = dir.join("f");
+            let packed = compress(&big);
+            assert!(packed.len() < 64 * 1024, "{kind:?}: {}", packed.len());
+            fs::write(&path, &packed).unwrap();
+            let buf = read_decompressed_prefix(&path, kind, 1024 * 1024).unwrap();
+            assert_eq!(buf.len(), 1024 * 1024, "{kind:?}");
+            assert!(buf.iter().all(|&b| b == b'z'));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Cut short anywhere — in the data or just the trailer with its
+    /// checksum — or not compressed at all: an error, not part passed off
+    /// as the whole.
+    #[test]
+    fn a_single_gz_or_xz_cut_short_or_corrupt_is_an_error() {
+        let dir = test_dir("pc_test_single_compressed_cut");
+        let text: Vec<u8> = (0..20_000u32)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        for (kind, compress) in [
+            (Compressed::Gz, gz_of as fn(&[u8]) -> Vec<u8>),
+            (Compressed::Xz, xz_of),
+        ] {
+            let path = dir.join("f");
+            let whole = compress(&text);
+            for cut in [whole.len() / 2, whole.len() - 4, whole.len() - 1] {
+                fs::write(&path, &whole[..cut]).unwrap();
+                let err = read_decompressed_prefix(&path, kind, 1024 * 1024)
+                    .expect_err(&format!("{kind:?} cut at {cut}"));
+                assert!(
+                    format!("{err:#}").contains("damaged or cut short"),
+                    "{err:#}"
+                );
+            }
+            // A flipped bit in the data fails its checksum.
+            let mut flipped = whole.clone();
+            let at = flipped.len() / 2;
+            flipped[at] ^= 0x10;
+            fs::write(&path, &flipped).unwrap();
+            assert!(
+                read_decompressed_prefix(&path, kind, 1024 * 1024).is_err(),
+                "{kind:?}"
+            );
+            fs::write(&path, b"plain text, not compressed\n").unwrap();
+            assert!(
+                read_decompressed_prefix(&path, kind, 100).is_err(),
+                "{kind:?}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    type Compress = fn(&[u8]) -> Vec<u8>;
+
+    fn compressors() -> [(Compressed, Compress); 2] {
+        [(Compressed::Gz, gz_of), (Compressed::Xz, xz_of)]
+    }
+
+    /// What's in `dir` besides `keep`: nothing, after a decompress that
+    /// failed or was cancelled.
+    fn others_in(dir: &Path, keep: &[&str]) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !keep.contains(&name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_single_gz_or_xz_is_decompressed_to_a_file_with_its_modified_time() {
+        let dir = test_dir("pc_test_decompress_file");
+        let text: Vec<u8> = (0..50_000u32)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        for (kind, compress) in compressors() {
+            let src = dir.join("data.json.z");
+            let mut two = compress(&text);
+            two.extend(compress(b"second\n"));
+            fs::write(&src, &two).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(5 * 24 * 3600);
+            File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            let reported = AtomicU64::new(0);
+            let on_progress = |_: &Path, bytes: u64| {
+                reported.fetch_add(bytes, Ordering::Relaxed);
+            };
+            let monitor = Monitor {
+                on_progress: Some(&on_progress),
+                ..Monitor::default()
+            };
+            // Into a directory not there yet, as Copy makes it.
+            let target = dir.join("out/data.json");
+            decompress_file(&src, kind, &target, monitor).unwrap();
+            let mut expected = text.clone();
+            expected.extend(b"second\n");
+            assert_eq!(fs::read(&target).unwrap(), expected, "{kind:?}");
+            assert_eq!(
+                fs::metadata(&target).unwrap().modified().unwrap(),
+                fs::metadata(&src).unwrap().modified().unwrap(),
+                "{kind:?}"
+            );
+            assert_eq!(reported.load(Ordering::Relaxed), two.len() as u64);
+            assert_eq!(fs::read(&src).unwrap(), two, "the source stays");
+            // A file there is replaced.
+            fs::write(&target, "old").unwrap();
+            decompress_file(&src, kind, &target, Monitor::default()).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), expected, "{kind:?}");
+            assert_eq!(
+                others_in(&dir.join("out"), &["data.json"]),
+                Vec::<String>::new()
+            );
+            fs::remove_dir_all(dir.join("out")).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_single_gz_or_xz_leaves_nothing_and_the_old_file_whole() {
+        let dir = test_dir("pc_test_decompress_damaged");
+        let text: Vec<u8> = (0..20_000u32)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        for (kind, compress) in compressors() {
+            let src = dir.join("f.z");
+            let target = dir.join("f");
+            fs::write(&target, "the old one").unwrap();
+            let whole = compress(&text);
+            for cut in [whole.len() / 2, whole.len() - 1] {
+                fs::write(&src, &whole[..cut]).unwrap();
+                let err = decompress_file(&src, kind, &target, Monitor::default())
+                    .expect_err(&format!("{kind:?} cut at {cut}"));
+                assert!(
+                    format!("{err:#}").contains("damaged or cut short"),
+                    "{err:#}"
+                );
+                assert_eq!(fs::read_to_string(&target).unwrap(), "the old one");
+                assert_eq!(others_in(&dir, &["f.z", "f"]), Vec::<String>::new());
+            }
+        }
+        // A directory in the way isn't written into.
+        fs::remove_file(dir.join("f")).unwrap();
+        fs::create_dir(dir.join("f")).unwrap();
+        fs::write(dir.join("f.z"), gz_of(b"x")).unwrap();
+        let err = decompress_file(
+            &dir.join("f.z"),
+            Compressed::Gz,
+            &dir.join("f"),
+            Monitor::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("is a directory"), "{err}");
+        assert_eq!(others_in(&dir, &["f.z", "f"]), Vec::<String>::new());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_decompress_leaves_nothing_and_the_old_file_whole() {
+        let dir = test_dir("pc_test_decompress_cancel");
+        let big = vec![b'x'; 4 * 1024 * 1024];
+        for (kind, compress) in compressors() {
+            let src = dir.join("big.z");
+            let target = dir.join("big");
+            fs::write(&src, compress(&big)).unwrap();
+            fs::write(&target, "the old one").unwrap();
+            let cancel = AtomicBool::new(false);
+            // Cancelled once the first bytes are read.
+            let on_progress = |_: &Path, _: u64| cancel.store(true, Ordering::Relaxed);
+            let monitor = Monitor {
+                cancel: Some(&cancel),
+                on_progress: Some(&on_progress),
+                on_file_done: None,
+            };
+            let result = decompress_file(&src, kind, &target, monitor);
+            assert!(
+                result.is_err_and(|err| err.is::<crate::fs_ops::Cancelled>()),
+                "{kind:?}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "the old one");
+            assert_eq!(others_in(&dir, &["big.z", "big"]), Vec::<String>::new());
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

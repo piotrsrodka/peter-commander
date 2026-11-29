@@ -89,7 +89,7 @@ fn pack_format_file() -> Option<PathBuf> {
     Some(config_dir()?.join("pack_format"))
 }
 
-/// The format Pack used last (`zip`, `tar.gz` or `tar`), in a file of its
+/// The format Pack used last (`zip` or `tar.gz`), in a file of its
 /// own: `settings` holds only on/off switches.
 pub fn load_pack_format() -> Option<String> {
     let contents = fs::read_to_string(pack_format_file()?).ok()?;

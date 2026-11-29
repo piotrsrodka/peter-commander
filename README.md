@@ -43,8 +43,9 @@ cargo install peter-commander
 - Sort by name, type (extension), size, or date (Command menu), remembered per pane
 - Quick search: jump to a file by typing part of its name (Command menu)
 - Rename selected files together in your `$EDITOR`, with a warning before anything is overwritten
-- Browse zip, tar and tar.gz archives like directories (read-only): F3 views a file in one, F5 copies files out, File > Extract unpacks a whole archive beside it, into a directory named after it (or, for an archive of a single directory or file, just that)
-- Pack files and directories into a new zip, tar.gz or tar beside them (File > Pack...), in the background with a progress bar
+- Browse zip, tar, tar.gz and tar.xz archives like directories (read-only): F3 views a file in one, F5 copies files out, File > Decompress unpacks a whole archive beside it, into a directory named after it (or, for an archive of a single directory or file, just that)
+- F3 on a single compressed file (`data.json.xz`, `notes.txt.gz`) shows it decompressed, read-only (the first 1 MB of what it unpacks to); File > Decompress writes it out beside it as `data.json`, keeping the original, in the background with a progress bar
+- Compress files and directories into a new zip or tar.gz beside them (File > Compress...), in the background with a progress bar
 - Respects theme selection in Omarchy
 - Quick preview (F3) for text, directories, binaries and images (Sixel, Kitty or iTerm2 graphics, colored half blocks elsewhere);
   Tab onto it and Ctrl+F finds in the text (F3/Shift+F3 next/previous, first 1 MB of big files);
