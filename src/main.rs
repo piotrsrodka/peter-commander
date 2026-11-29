@@ -18,6 +18,7 @@ mod pack;
 mod pane;
 mod preview;
 mod state;
+mod syntax;
 mod transfer;
 #[cfg(target_os = "linux")]
 mod tty_image;

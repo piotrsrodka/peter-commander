@@ -45,7 +45,7 @@ pub enum PreviewContent {
     Binary(u64),
     /// Shared with the cache (see `read_file`), so showing it again costs
     /// nothing.
-    Text(Rc<Vec<String>>),
+    Text(Arc<Vec<String>>),
     Error(String),
     /// A file in an archive still being read, off the UI thread (see
     /// `read_archive_file`), or a diff still coming (`read_diff`).
@@ -59,7 +59,7 @@ impl PreviewContent {
     /// The same content (text shared, not copied), for what the cache keeps.
     fn shallow_clone_if_cacheable(&self) -> Option<Self> {
         match self {
-            PreviewContent::Text(lines) => Some(PreviewContent::Text(Rc::clone(lines))),
+            PreviewContent::Text(lines) => Some(PreviewContent::Text(Arc::clone(lines))),
             PreviewContent::Binary(size) => Some(PreviewContent::Binary(*size)),
             PreviewContent::Diff(diff) => Some(PreviewContent::Diff(Rc::clone(diff))),
             _ => None,
@@ -231,6 +231,20 @@ pub fn compressed_kind(pane: &Pane) -> Option<Compressed> {
         return None;
     }
     archive::compressed_of(&entry.name).map(|(kind, _)| kind)
+}
+
+/// The name syntax colours go by for the file under the pane's cursor:
+/// its own, its name in an archive, or — a single compressed file — the
+/// name of what it unpacks to (`data.json` for `data.json.xz`).
+pub fn syntax_name(pane: &Pane) -> Option<String> {
+    let entry = pane.selected_entry()?;
+    if entry.is_dir {
+        return None;
+    }
+    if compressed_kind(pane).is_some() {
+        return archive::compressed_of(&entry.name).map(|(_, inner)| inner.to_string());
+    }
+    Some(entry.name.clone())
 }
 
 /// The bytes the hex view shows for what's under the pane's cursor, if
@@ -679,7 +693,7 @@ fn content_of(buf: &[u8], size: u64) -> PreviewContent {
         // An invisible byte order mark, dropped as the editor drops it, so
         // the text (and find's columns in it) are the same in both.
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        PreviewContent::Text(Rc::new(text.lines().map(str::to_string).collect()))
+        PreviewContent::Text(Arc::new(text.lines().map(str::to_string).collect()))
     }
 }
 
@@ -762,6 +776,22 @@ mod tests {
         pane.selected = pane.entries.iter().position(|e| e.name == "a.txt").unwrap();
 
         assert!(matches!(build_preview(&pane), PreviewContent::Text(lines) if lines[0] == "hello"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn syntax_goes_by_the_name_of_what_a_compressed_file_unpacks_to() {
+        let base = crate::fs_ops::test_dir("pc_test_preview_syntax_name");
+        fs::write(base.join("data.json.xz"), b"").unwrap();
+        fs::write(base.join("main.rs"), b"").unwrap();
+        let mut pane = Pane::new(base.clone(), false).unwrap();
+        let mut name_of = |file: &str| {
+            pane.selected = pane.entries.iter().position(|e| e.name == file).unwrap();
+            syntax_name(&pane)
+        };
+        assert_eq!(name_of("data.json.xz").as_deref(), Some("data.json"));
+        assert_eq!(name_of("main.rs").as_deref(), Some("main.rs"));
+        assert_eq!(name_of(".."), None);
         fs::remove_dir_all(&base).unwrap();
     }
 }

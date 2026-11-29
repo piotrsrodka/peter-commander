@@ -590,6 +590,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "gives it the keys: arrows, PgUp/PgDn and Home/End scroll it,",
             "\u{2190}/\u{2192} sideways (unwrapped). Ctrl+F finds in the text,",
             "F3/Shift+F3 next/previous, Esc clears. F3 again closes it.",
+            "Code is coloured by its syntax, known from the file's name or",
+            "first line (Settings: Syntax highlighting); lines over 16 KB",
+            "stay plain.",
             "",
             "A binary file shows as hex: offset, bytes and their characters",
             "(as in DOS, code page 437), 16 bytes a row or 8 when narrow.",
@@ -2709,6 +2712,15 @@ mod classic {
     pub const DIFF_REMOVED_FG: Color = Color::Rgb(0xFF, 0x87, 0x87);
     pub const DIFF_HUNK_FG: Color = INACTIVE_BORDER_FG;
     pub const DIFF_NOTE_FG: Color = FN_KEY_NUM_FG;
+    /// Syntax colours on the blue, beside the turquoise of plain text:
+    /// DOS's yellow, light green and white, a light magenta that reads on
+    /// blue, and comments in the F-key numbers' grey, a step back.
+    pub const SYNTAX_KEYWORD_FG: Color = Color::Rgb(0xFF, 0xFF, 0x55);
+    pub const SYNTAX_STRING_FG: Color = Color::Rgb(0x55, 0xFF, 0x55);
+    pub const SYNTAX_CONSTANT_FG: Color = Color::Rgb(0xFF, 0x87, 0xFF);
+    pub const SYNTAX_COMMENT_FG: Color = FN_KEY_NUM_FG;
+    pub const SYNTAX_TYPE_FG: Color = Color::Rgb(0xFF, 0xFF, 0xFF);
+    pub const SYNTAX_FUNCTION_FG: Color = Color::Rgb(0xFF, 0xFF, 0xFF);
     pub const HIGHLIGHT_BG: Color = Color::Rgb(0, 170, 170);
     pub const HIGHLIGHT_FG: Color = Color::Rgb(0, 0, 0);
 
@@ -3509,6 +3521,8 @@ struct PreviewLook {
     /// Wrap Lines, shared with the editor.
     wrap: bool,
     classic_style: bool,
+    /// Text coloured by its syntax (the setting).
+    syntax: bool,
     covered: bool,
     /// Whether the file is shown as hex, and the byte at the top then.
     hex: bool,
@@ -3523,6 +3537,7 @@ impl PreviewLook {
             scroll_x: app.preview_scroll_x,
             wrap: app.wrap_lines,
             classic_style: app.classic_style,
+            syntax: app.syntax_highlight,
             covered,
             hex: app.preview_shows_hex(),
             hex_top: app.preview_hex_top,
@@ -3546,6 +3561,7 @@ fn draw_preview_pane(
         scroll_x,
         wrap,
         classic_style,
+        syntax,
         covered,
         hex,
         hex_top,
@@ -3609,6 +3625,7 @@ fn draw_preview_pane(
     }
 
     if let Some(data) = hex_data {
+        crate::syntax::forget();
         draw_hex(frame, area, block, &data, hex_top, classic_style);
         return;
     }
@@ -3620,6 +3637,7 @@ fn draw_preview_pane(
         && preview::is_image(&entry.name)
         && let Some(path) = source.preview_target()
     {
+        crate::syntax::forget();
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if !covered {
@@ -3652,6 +3670,7 @@ fn draw_preview_pane(
         });
     let editor_look = EditorLook::of(classic_style);
     let mut is_text = false;
+    let mut colours = None;
     let lines: Vec<Line> = match preview::build_preview(source) {
         PreviewContent::Empty => Vec::new(),
         PreviewContent::Directory(entries) => entries
@@ -3702,6 +3721,21 @@ fn draw_preview_pane(
             let mut skip = scroll;
             // As in the editor: the current match is the selection.
             let selection = find.and_then(|find| find.text.selection());
+            // Syntax colours for the lines on screen, as far as they've
+            // come (the rest plain till then).
+            if let PreviewContent::Text(lines) = &content
+                && syntax
+                && let Some(name) = preview::syntax_name(source)
+            {
+                let first = content.line_at_row(scroll, cols, wrap);
+                colours = Some(crate::syntax::visible(lines, &name, first, first + height));
+            }
+            let plain_style = |line: usize, col: usize| {
+                colours
+                    .as_ref()
+                    .and_then(|colours| colours.category(line, col))
+                    .map_or(text_style, |category| syntax_style(category, classic_style))
+            };
             let find_style = |line: usize, col: usize| {
                 if let Some(classes) = classes {
                     return diff_line_style(classes[line], classic_style, text_style);
@@ -3717,7 +3751,11 @@ fn draw_preview_pane(
                             .iter()
                             .any(|(start, end)| start.col <= col && col < end.col)
                     });
-                if found { editor_look.found } else { text_style }
+                if found {
+                    editor_look.found
+                } else {
+                    plain_style(line, col)
+                }
             };
             for (line_idx, line) in text_lines.iter().enumerate() {
                 if rows.len() == height {
@@ -3758,6 +3796,10 @@ fn draw_preview_pane(
             rows
         }
     };
+
+    if colours.is_none() {
+        crate::syntax::forget();
+    }
 
     // The text inside, the frame round it: the find bar's row is the
     // frame's to keep clear.
@@ -3869,6 +3911,26 @@ fn diff_line_style(
         LineClass::Removed => fg(Color::Red, classic::DIFF_REMOVED_FG),
         LineClass::Context => text_style,
         LineClass::Note => fg(Color::DarkGray, classic::DIFF_NOTE_FG),
+    }
+}
+
+/// A syntax colour from the palette in use. On the classic blue, the DOS
+/// palette's light colours (fixed RGB, as all of `classic`); with the
+/// terminal's theme, its own named colours, so they follow the theme.
+fn syntax_style(category: crate::syntax::Category, classic_style: bool) -> Style {
+    use crate::syntax::Category;
+    let fg = |terminal: Color, classic: Color| {
+        Style::default().fg(if classic_style { classic } else { terminal })
+    };
+    match category {
+        Category::Comment => fg(Color::DarkGray, classic::SYNTAX_COMMENT_FG),
+        Category::String => fg(Color::Green, classic::SYNTAX_STRING_FG),
+        Category::Constant => fg(Color::Magenta, classic::SYNTAX_CONSTANT_FG),
+        Category::Keyword => fg(Color::Yellow, classic::SYNTAX_KEYWORD_FG),
+        Category::Type => fg(Color::Cyan, classic::SYNTAX_TYPE_FG),
+        Category::Function => {
+            fg(Color::Reset, classic::SYNTAX_FUNCTION_FG).add_modifier(Modifier::BOLD)
+        }
     }
 }
 
@@ -7196,5 +7258,139 @@ mod tests {
         assert_eq!(buf[(x + 10, y)].fg, Color::Reset);
         assert_eq!(buf[(x + 13, y)].fg, Color::DarkGray);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The quick view of `file`, holding `text`, in the right pane.
+    fn previewing_file(name: &str, file: &str, text: &str) -> (App, PathBuf) {
+        use crate::pane::Pane;
+        let dir = crate::fs_ops::test_dir(&format!("pc_test_ui_{name}"));
+        std::fs::write(dir.join(file), text).unwrap();
+        let mut app = App::new().unwrap();
+        app.classic_style = false;
+        app.syntax_highlight = true;
+        app.wrap_lines = false;
+        app.left = Pane::new(dir.clone(), false).unwrap();
+        app.active = Side::Left;
+        app.left.selected = app
+            .left
+            .entries
+            .iter()
+            .position(|entry| entry.name == file)
+            .unwrap();
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        (app, dir)
+    }
+
+    /// The screen once the syntax colours of what's shown have come, as
+    /// the main loop gets them: drawn again while they're coming.
+    fn settled_colours(app: &mut App) -> Buffer {
+        for _ in 0..1000 {
+            draw_app(app);
+            if !app.reading_in_background() {
+                return draw_app(app).backend().buffer().clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the colours never came");
+    }
+
+    const RUST_TEXT: &str = "fn main() {\n    let s = \"kot\"; // kot\n}\n";
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn a_rust_preview_gets_its_syntax_colours() {
+        let (mut app, dir) = previewing_file("syntax_rust", "main.rs", RUST_TEXT);
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].symbol(), "f");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow, "fn");
+        assert_eq!(buf[(x + 3, y)].fg, Color::Reset, "main");
+        assert!(buf[(x + 3, y)].modifier.contains(Modifier::BOLD), "main");
+        assert_eq!(buf[(x + 4, y + 1)].fg, Color::Yellow, "let");
+        assert_eq!(buf[(x + 8, y + 1)].fg, Color::Reset, "s");
+        assert_eq!(buf[(x + 12, y + 1)].fg, Color::Green, "the string");
+        assert_eq!(buf[(x + 19, y + 1)].fg, Color::DarkGray, "the comment");
+        assert!(!crate::syntax::is_pending());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn syntax_colours_on_the_classic_blue() {
+        let (mut app, dir) = previewing_file("syntax_classic", "main.rs", RUST_TEXT);
+        app.classic_style = true;
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].fg, classic::SYNTAX_KEYWORD_FG);
+        assert_eq!(buf[(x, y)].bg, classic::BG);
+        assert_eq!(buf[(x + 12, y + 1)].fg, classic::SYNTAX_STRING_FG);
+        assert_eq!(buf[(x + 19, y + 1)].fg, classic::SYNTAX_COMMENT_FG);
+        assert_eq!(buf[(x + 8, y + 1)].fg, classic::FILE_FG, "plain");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn find_matches_stay_visible_over_syntax_colours() {
+        let (mut app, dir) = previewing_file("syntax_find", "main.rs", RUST_TEXT);
+        settled_colours(&mut app);
+        app.preview_focus = true;
+        assert!(app.open_preview_find());
+        for c in "kot".chars() {
+            app.preview_find_key(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            );
+        }
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y + 1);
+        assert_eq!(buf[(x + 13, y)].bg, SELECTION_BG, "the current match");
+        assert_eq!(
+            buf[(x + 22, y)].bg,
+            FIND_MATCH_BG,
+            "the other, in the comment"
+        );
+        assert_eq!(buf[(x + 12, y)].fg, Color::Green, "the string's quote");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn wrapped_lines_keep_their_syntax_colours() {
+        let text = format!("let s = \"{}\";\n", "x".repeat(50));
+        let (mut app, dir) = previewing_file("syntax_wrap", "main.rs", &text);
+        app.wrap_lines = true;
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].fg, Color::Yellow);
+        // Broken after "let s = ": the string runs over the next rows.
+        for row in 1..3 {
+            assert_eq!(buf[(x + 1, y + row)].symbol(), "x");
+            assert_eq!(buf[(x + 1, y + row)].fg, Color::Green, "row {row}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_syntax_setting_off_shows_plain_text() {
+        let (mut app, dir) = previewing_file("syntax_off", "main.rs", RUST_TEXT);
+        settled_colours(&mut app);
+        app.syntax_highlight = false;
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        for (dx, dy) in [(0, 0), (12, 1), (19, 1)] {
+            assert_eq!(buf[(x + dx, y + dy)].fg, Color::Reset, "{dx},{dy}");
+        }
+        assert!(!buf[(x + 3, y)].modifier.contains(Modifier::BOLD));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_syntax_setting_is_offered_only_with_the_feature() {
+        assert_eq!(
+            SettingItem::ALL.contains(&SettingItem::SyntaxHighlight),
+            crate::syntax::AVAILABLE
+        );
     }
 }

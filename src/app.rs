@@ -231,6 +231,7 @@ pub enum SettingItem {
     ColumnHeaders,
     PaneTotals,
     GitStatus,
+    SyntaxHighlight,
 }
 
 impl SettingItem {
@@ -247,6 +248,10 @@ impl SettingItem {
         SettingItem::ColumnHeaders,
         SettingItem::PaneTotals,
         SettingItem::GitStatus,
+        // Not offered in a build without the colours (the `syntax`
+        // feature); what was saved is kept as it was.
+        #[cfg(feature = "syntax")]
+        SettingItem::SyntaxHighlight,
     ];
 
     /// The two sides of this setting's switch, left then right: each
@@ -286,6 +291,9 @@ impl SettingItem {
             SettingItem::ColumnHeaders => [("Show column headers", true), ("No headers", false)],
             SettingItem::PaneTotals => [("Show status bar", true), ("Plain panes", false)],
             SettingItem::GitStatus => [("Show git status", true), ("No git status", false)],
+            SettingItem::SyntaxHighlight => {
+                [("Syntax highlighting", true), ("Plain text preview", false)]
+            }
         }
     }
 
@@ -305,6 +313,7 @@ impl SettingItem {
             SettingItem::UseTrash => "use_trash",
             SettingItem::ColumnHeaders => "column_headers",
             SettingItem::GitStatus => "git_status",
+            SettingItem::SyntaxHighlight => "syntax_highlight",
         }
     }
 }
@@ -384,7 +393,7 @@ pub struct PreviewFind {
     pub truncated: bool,
     /// The text it searches, as the preview had it: a file that changes
     /// under the quick view gets a fresh find (see `refresh_from_disk`).
-    source: std::rc::Rc<Vec<String>>,
+    source: std::sync::Arc<Vec<String>>,
 }
 
 /// What the quick view is of: a path, and in the Changes view the group its
@@ -607,6 +616,9 @@ pub struct App {
     /// Whether panes in a git work tree show each entry's git state, and
     /// the branch and the repo's change counts in the status row.
     pub git_status: bool,
+    /// Whether the quick view colours text by its syntax (built with the
+    /// `syntax` feature only; see `crate::syntax`).
+    pub syntax_highlight: bool,
     /// Whether `git` can be run here, found once at startup: without it
     /// git is off for the session (no status, no Changes view, the setting
     /// greyed out) while the saved `git_status` stays as it was.
@@ -768,6 +780,10 @@ impl App {
             .get(SettingItem::GitStatus.key())
             .copied()
             .unwrap_or(true);
+        let syntax_highlight = saved_settings
+            .get(SettingItem::SyntaxHighlight.key())
+            .copied()
+            .unwrap_or(true);
         let mut app = App {
             left: if editor_only {
                 Pane::unlisted(left_dir)
@@ -839,6 +855,7 @@ impl App {
             use_trash,
             column_headers,
             git_status,
+            syntax_highlight,
             // Tests choose for themselves, whatever the host has.
             git_available: cfg!(test) || crate::git::available(),
             preview_visible_lines: 0,
@@ -1641,7 +1658,7 @@ impl App {
         if let Some(find) = &self.preview_find {
             let same = match preview::build_preview(self.active_pane_ref()) {
                 preview::PreviewContent::Text(lines) => {
-                    std::rc::Rc::ptr_eq(&lines, &find.source) || *lines == *find.source
+                    std::sync::Arc::ptr_eq(&lines, &find.source) || *lines == *find.source
                 }
                 // Being read again (the archive it's in changed): judged
                 // once it's there.
@@ -1664,6 +1681,11 @@ impl App {
         // A file in an archive still being read for a preview that's moved
         // on, or closed, is read no further; a diff neither.
         preview::cancel_read_unless(target.as_deref().filter(|_| self.quick_view));
+        // Nor are its colours worked out (the preview asks again for the
+        // one it shows).
+        if !self.quick_view {
+            crate::syntax::forget();
+        }
         let diff = preview::diff_request(pane);
         preview::cancel_diff_unless(diff.as_ref().filter(|_| self.quick_view));
         // In the Changes view a path can have two rows (staged, and
@@ -1995,7 +2017,10 @@ impl App {
     /// Whether anything is being read in the background that the screen
     /// is waiting for: the main loop then redraws more often.
     pub fn reading_in_background(&self) -> bool {
-        self.archive_load.is_some() || !self.reindexing.is_empty() || preview::is_loading()
+        self.archive_load.is_some()
+            || !self.reindexing.is_empty()
+            || preview::is_loading()
+            || crate::syntax::is_pending()
     }
 
     /// Called every loop iteration, like `poll_job`: an archive's index
@@ -2635,6 +2660,7 @@ impl App {
             SettingItem::UseTrash => self.use_trash,
             SettingItem::ColumnHeaders => self.column_headers,
             SettingItem::GitStatus => self.git_status,
+            SettingItem::SyntaxHighlight => self.syntax_highlight,
         }
     }
 
@@ -2649,6 +2675,7 @@ impl App {
             SettingItem::ColumnHeaders => self.column_headers = value,
             // `poll_git` drops or asks for the status from here on.
             SettingItem::GitStatus => self.git_status = value,
+            SettingItem::SyntaxHighlight => self.syntax_highlight = value,
             SettingItem::HideHiddenFiles => {
                 self.left.hide_hidden = value;
                 self.right.hide_hidden = value;
@@ -2671,6 +2698,10 @@ impl App {
             .map(|item| (item.key(), self.setting_value(*item)))
             .collect();
         pairs.push((WRAP_LINES_KEY, self.wrap_lines));
+        // Kept by a build that doesn't offer it, for one that does.
+        if !crate::syntax::AVAILABLE {
+            pairs.push((SettingItem::SyntaxHighlight.key(), self.syntax_highlight));
+        }
         state::save_settings(&pairs);
     }
 
@@ -6027,7 +6058,7 @@ mod tests {
         };
         // Asked again, the same text comes back without reading the file.
         let first = read(&app);
-        assert!(std::rc::Rc::ptr_eq(&first, &read(&app)));
+        assert!(std::sync::Arc::ptr_eq(&first, &read(&app)));
         // Unchanged, the search stays.
         app.refresh_from_disk();
         assert!(app.preview_find.is_some());
