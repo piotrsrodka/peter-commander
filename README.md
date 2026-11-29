@@ -50,6 +50,12 @@ cargo install peter-commander
 - Quick preview (F3) for text, directories, binaries and images (Sixel, Kitty or iTerm2 graphics, colored half blocks elsewhere);
   Tab onto it and Ctrl+F finds in the text (F3/Shift+F3 next/previous, first 1 MB of big files);
   Esc closes it
+- Hex view in the quick view, Norton Commander style: a binary file shows as offset, bytes in
+  UPPERCASE hex and their code page 437 characters (16 bytes a row, 8 in a narrow pane, 8 without
+  characters on an 80-column terminal); with the preview's keyboard (Tab) F4 switches any file
+  between hex and text (also Options > Hex View) and F5 Goto jumps to `0x1A40`, `1A40h`, `6720`
+  or `50%`. A file on disk is read a window at a time, so gigabyte files scroll to their end; in
+  an archive or a `.xz`/`.gz` the hex view covers the first 1 MB. No search in hex yet
 - Built-in text editor (F4) in the other pane, or full screen with F4 again:
   Notepad keys (Shift to select, Ctrl+arrows by word, Ctrl+S/Z/Y/A/C/X/V,
   Ctrl+F find with F3/Shift+F3 for the next/previous match), optional

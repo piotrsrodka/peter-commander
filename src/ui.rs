@@ -579,9 +579,29 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Copy/Move show a progress window: Esc or [ Background ] lets it",
             "run while you work; Ctrl+B shows it again.",
             "",
-            "Tab onto the F3 preview: \u{2190}/\u{2192} scroll it sideways (unwrapped),",
-            "Ctrl+F finds in it, F3/Shift+F3 next/previous, Esc clears.",
+            "Tab onto the F3 preview: see the Quick view page.",
             "Mouse: scroll a pane or the preview, click the menu or a key.",
+        ],
+    ),
+    (
+        "Quick view",
+        &[
+            "F3 shows the file under the cursor in the other pane; Tab",
+            "gives it the keys: arrows, PgUp/PgDn and Home/End scroll it,",
+            "\u{2190}/\u{2192} sideways (unwrapped). Ctrl+F finds in the text,",
+            "F3/Shift+F3 next/previous, Esc clears. F3 again closes it.",
+            "",
+            "A binary file shows as hex: offset, bytes and their characters",
+            "(as in DOS, code page 437), 16 bytes a row or 8 when narrow.",
+            "With the keys on the preview:",
+            "F4        Hex/Text      Switch this file to hex and back",
+            "F5        Goto          Go to 0x1A40, 1A40h, 6720 or 50%",
+            "Options > Hex View does what F4 does. Another file starts",
+            "as it comes again. The bottom line shows where you are.",
+            "",
+            "A file on disk scrolls through to its end, however big; in an",
+            "archive or a .xz/.gz, hex covers the first 1 MB. Find in hex",
+            "isn't there yet.",
         ],
     ),
     (
@@ -593,7 +613,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "the cursor on the archive file.",
             "",
             "F5        Copy          Copy marked/selected out of the archive",
-            "F3        View          Quick view of a file in it (text only)",
+            "F3        View          Quick view of a file in it (hex: 1 MB)",
             "F3 on a single foo.json.xz or foo.gz shows it decompressed;",
             "Enter there only says so: it's one file, not an archive.",
             "File > Decompress writes it out as foo.json beside it (the",
@@ -3490,6 +3510,9 @@ struct PreviewLook {
     wrap: bool,
     classic_style: bool,
     covered: bool,
+    /// Whether the file is shown as hex, and the byte at the top then.
+    hex: bool,
+    hex_top: u64,
 }
 
 impl PreviewLook {
@@ -3501,6 +3524,8 @@ impl PreviewLook {
             wrap: app.wrap_lines,
             classic_style: app.classic_style,
             covered,
+            hex: app.preview_shows_hex(),
+            hex_top: app.preview_hex_top,
         }
     }
 }
@@ -3522,6 +3547,8 @@ fn draw_preview_pane(
         wrap,
         classic_style,
         covered,
+        hex,
+        hex_top,
     } = look;
     let title = match (source.selected_change_file(), source.selected_entry()) {
         (Some((file, _)), _) => file.to_string_lossy().to_string(),
@@ -3541,6 +3568,17 @@ fn draw_preview_pane(
             crate::git_diff::DiffKind::Untracked => "New file",
         },
         _ => preview::compressed_kind(source).map_or("Preview", |kind| kind.view_label()),
+    };
+    // The hex view says so, and of what ("Hex, xz, decompressed").
+    let hex_data = hex.then(|| preview::hex_source(source)).flatten();
+    let hex_label;
+    let label = match (&hex_data, preview::compressed_kind(source)) {
+        (Some(_), Some(kind)) => {
+            hex_label = format!("Hex, {}", kind.view_label());
+            hex_label.as_str()
+        }
+        (Some(_), None) => "Hex",
+        (None, _) => label,
     };
 
     let border_style = if classic_style {
@@ -3568,6 +3606,11 @@ fn draw_preview_pane(
     );
     if classic_style {
         block = block.style(Style::default().bg(classic::BG).fg(classic::FILE_FG));
+    }
+
+    if let Some(data) = hex_data {
+        draw_hex(frame, area, block, &data, hex_top, classic_style);
+        return;
     }
 
     if images.is_detected()
@@ -3738,6 +3781,74 @@ fn draw_preview_pane(
             frame.set_cursor_position(cursor);
         }
     }
+}
+
+/// The quick view's hex dump of `data` in the framed `area`: rows from the
+/// one `top` is in (no further than puts the last row at the bottom), laid
+/// out for the width, and where it is on the bottom border —
+/// `0x1A40 / 4.2 GB  37%`.
+fn draw_hex(
+    frame: &mut Frame,
+    area: Rect,
+    block: Block,
+    data: &crate::hex::HexData,
+    top: u64,
+    classic_style: bool,
+) {
+    use crate::hex::{HexLayout, Part};
+    let inner = block.inner(area);
+    let layout = HexLayout::for_width(inner.width as usize, data.len);
+    let per_row = layout.per_row as u64;
+    let height = inner.height as u64;
+    let max_row = layout.rows(data.len).saturating_sub(height);
+    let first = (top / per_row).min(max_row) * per_row;
+    let shown = (height * per_row) as usize;
+    let style = |part: Part| {
+        let fg = match (part, classic_style) {
+            (Part::Offset | Part::Zero | Part::Control, true) => classic::INACTIVE_BORDER_FG,
+            (Part::Byte | Part::Gap, true) => classic::FILE_FG,
+            (Part::Char, true) => classic::DIR_FG,
+            (Part::Offset | Part::Zero | Part::Control, false) => Color::DarkGray,
+            (Part::Byte | Part::Gap | Part::Char, false) => Color::Reset,
+        };
+        Style::default().fg(fg)
+    };
+    let lines: Vec<Line> = match data.bytes(first, shown) {
+        Ok(bytes) => bytes
+            .chunks(layout.per_row)
+            .enumerate()
+            .map(|(idx, row)| {
+                let offset = first + idx as u64 * per_row;
+                Line::from(
+                    crate::hex::row_parts(layout, offset, row)
+                        .into_iter()
+                        .map(|(part, text)| Span::styled(text, style(part)))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect(),
+        Err(err) => vec![Line::from(Span::styled(
+            format!("Cannot preview: {err}"),
+            Style::default().fg(Color::Red),
+        ))],
+    };
+    let end = (first + shown as u64).min(data.len);
+    let percent = (end * 100).checked_div(data.len).unwrap_or(100);
+    let of = match data.size {
+        Some(size) if data.cut => {
+            format!("first {} of {}", human_bytes(data.len), human_bytes(size))
+        }
+        Some(size) => human_bytes(size),
+        None => format!("first {}", human_bytes(data.len)),
+    };
+    let position = format!("0x{first:X} / {of}  {percent}%");
+    let block = if position.chars().count() + 2 <= area.width as usize {
+        block.title_bottom(Line::from(position).right_aligned())
+    } else {
+        block
+    };
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// A diff line's colour: muted, from the palette in use — added green,
@@ -4398,6 +4509,10 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             // item) where it does nothing.
             if app.editor_has_focus() {
                 app.editor_fn_key(fn_key)
+            } else if let Some(tile) = app.preview_fn_key(fn_key) {
+                // F4 Hex/Text, and F5 Goto in hex, with the quick view's
+                // keyboard.
+                tile
             } else if fn_key
                 .action
                 .is_some_and(|action| app.ruled_out(action).is_some())
@@ -6266,11 +6381,14 @@ mod tests {
         };
         assert_eq!(options(&app), [Action::Settings]);
         app.run_action(Action::View).unwrap();
-        assert_eq!(options(&app), [Action::WrapLines, Action::Settings]);
+        assert_eq!(
+            options(&app),
+            [Action::WrapLines, Action::HexView, Action::Settings]
+        );
         // Drawn open, its items' click areas follow the bar shown.
         app.open_menu_at(1);
         draw_app(&mut app);
-        assert_eq!(app.menu_item_tiles.len(), 2);
+        assert_eq!(app.menu_item_tiles.len(), 3);
         app.close_menu();
         app.run_action(Action::Edit).unwrap();
         assert_eq!(options(&app), [Action::Settings], "the editor's is in Edit");
@@ -6962,5 +7080,121 @@ mod tests {
             DialogKind::Delete,
         ));
         assert_eq!(text.lead, "Permanently delete the untracked file");
+    }
+
+    /// The quick view of `a.bin` (holding `bytes`) on the right, in the
+    /// classic palette, with its keyboard.
+    fn hex_previewing_app(name: &str, bytes: &[u8]) -> (App, PathBuf) {
+        use crate::pane::Pane;
+        let dir = crate::fs_ops::test_dir(&format!("pc_test_ui_{name}"));
+        std::fs::write(dir.join("a.bin"), bytes).unwrap();
+        let mut app = App::new().unwrap();
+        app.classic_style = true;
+        app.left = Pane::new(dir.clone(), false).unwrap();
+        app.active = Side::Left;
+        app.left.selected = app
+            .left
+            .entries
+            .iter()
+            .position(|entry| entry.name == "a.bin")
+            .unwrap();
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        app.preview_focus = true;
+        (app, dir)
+    }
+
+    fn draw_sized(app: &mut App, width: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+    }
+
+    #[test]
+    fn a_binary_file_is_drawn_as_hex_in_the_classic_palette() {
+        let mut bytes = b"Hello World\n\0\0\0\0".to_vec();
+        bytes.extend((0u8..=255).cycle().take(300));
+        let (mut app, dir) = hex_previewing_app("hex_draw", &bytes);
+        // 80 columns: 38 cells inside, 8 bytes a row and no characters.
+        assert_eq!(
+            &rows_in(&mut app, RIGHT_INSIDE)[..3],
+            [
+                "00000000  48 65 6C 6C 6F 20 57 6F",
+                "00000008  72 6C 64 0A 00 00 00 00",
+                "00000010  00 01 02 03 04 05 06 07",
+            ]
+        );
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer().clone();
+        let text = buffer_text(&buf);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].fg, classic::INACTIVE_BORDER_FG, "the offset");
+        assert_eq!(buf[(x + 10, y)].fg, classic::FILE_FG, "a byte");
+        assert_eq!(buf[(x + 22, y + 1)].fg, classic::INACTIVE_BORDER_FG, "00");
+        assert_eq!(buf[(x, y)].bg, classic::BG);
+        let top = text.lines().nth(1).unwrap();
+        assert!(top.trim_end().ends_with("Hex\u{2510}"), "{top}");
+        // 19 rows of 8 shown: 152 of the 316 bytes.
+        let bottom = text.lines().nth(21).unwrap();
+        assert!(bottom.ends_with("0x0 / 316 B  48%\u{2518}"), "{text}");
+        let bar = text.lines().last().unwrap();
+        assert!(bar.contains("4Text") && bar.contains("5Goto"), "{bar}");
+
+        // Down a row: the position follows.
+        app.scroll_preview_down();
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        let bottom = text.lines().nth(21).unwrap();
+        assert!(bottom.ends_with("0x8 / 316 B  50%\u{2518}"), "{bottom}");
+
+        // Wide: 16 bytes a row, and the characters in CP437, white.
+        let terminal = draw_sized(&mut app, 160);
+        let buf = terminal.backend().buffer().clone();
+        let text = buffer_text(&buf);
+        let row = text.lines().nth(2).unwrap();
+        assert!(
+            row.contains(
+                "00000000  48 65 6C 6C 6F 20 57 6F  72 6C 64 0A 00 00 00 00  Hello World\u{25d9}"
+            ),
+            "the same byte at the top, from its row's start: {row}"
+        );
+        let x = row.chars().position(|c| c == 'H').unwrap() as u16;
+        assert_eq!(buf[(x, 2)].fg, classic::DIR_FG);
+        assert_eq!(
+            buf[(x + 11, 2)].fg,
+            classic::INACTIVE_BORDER_FG,
+            "\\n's glyph"
+        );
+
+        // F4: as it usually shows; F4 again, hex.
+        assert!(app.press_preview_fn_key(Some(Action::Edit)));
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.contains("<Binary file> (316 bytes)"), "{text}");
+        assert!(text.lines().last().unwrap().contains("4Hex"));
+        assert!(app.press_preview_fn_key(Some(Action::Edit)));
+        assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("00000000  48"));
+
+        // F5: Goto's window, framed as the others are.
+        assert!(app.press_preview_fn_key(Some(Action::Copy)));
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.contains(" Goto "), "{text}");
+        assert!(
+            text.contains("Offset: 0x1A40, 1A40h, 6720 or 50%"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hex_view_in_terminal_colors() {
+        let (mut app, dir) = hex_previewing_app("hex_terminal", b"A\0");
+        app.classic_style = false;
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer().clone();
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].fg, Color::DarkGray);
+        assert_eq!(buf[(x + 10, y)].fg, Color::Reset);
+        assert_eq!(buf[(x + 13, y)].fg, Color::DarkGray);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

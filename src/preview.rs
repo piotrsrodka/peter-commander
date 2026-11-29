@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use crate::archive::{self, Archive, Background, Compressed};
 use crate::editor::{self, LineLayout};
 use crate::git_diff::{self, DiffKind, DiffRequest, DiffText};
+use crate::hex::{HexData, HexSource};
 use crate::pane::Pane;
 
 /// How much of a file's start is read for the quick-view preview and to
@@ -38,8 +39,9 @@ pub enum PreviewContent {
     /// Nothing selected (e.g. an empty directory).
     Empty,
     Directory(Vec<DirEntryPreview>),
-    /// Sniffed as binary (contains a NUL byte in the sampled prefix) — shown
-    /// as just a size, never dumped as text.
+    /// Sniffed as binary (contains a NUL byte in the sampled prefix): the
+    /// quick view shows it as hex (see `hex_source`), or — switched to text
+    /// with F4 — as just a size, never dumped as text.
     Binary(u64),
     /// Shared with the cache (see `read_file`), so showing it again costs
     /// nothing.
@@ -231,6 +233,76 @@ pub fn compressed_kind(pane: &Pane) -> Option<Compressed> {
     archive::compressed_of(&entry.name).map(|(kind, _)| kind)
 }
 
+/// The bytes the hex view shows for what's under the pane's cursor, if
+/// it's a file: one on disk as it is now (read where the view is, see
+/// `hex::read_window`), or the start of one in an archive or of what a
+/// single compressed file unpacks to, as the preview read it. `None` for
+/// a listing or a diff, and while that start is still being read or
+/// couldn't be — the preview then says so as usual.
+pub fn hex_source(pane: &Pane) -> Option<HexData> {
+    if diff_request(pane).is_some() {
+        return None;
+    }
+    let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
+    if pane.in_archive() {
+        let (archive, inner) = pane.selected_inner()?;
+        let archive = Arc::clone(archive);
+        // Starts the read, or picks it up.
+        let _ = read_archive_file(&archive, &inner);
+        let bytes = LAST_ARCHIVE_FILE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|((at, path), _, _)| Arc::ptr_eq(at, &archive) && *path == inner)
+                .and_then(|(_, _, bytes)| bytes.clone())
+        })?;
+        let len = bytes.len() as u64;
+        return Some(HexData {
+            source: HexSource::Buffer(bytes),
+            len,
+            size: Some(entry.size.max(len)),
+            cut: entry.size > len,
+        });
+    }
+    let path = pane.preview_target()?;
+    let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
+    if let Some(kind) = compressed_kind(pane) {
+        let _ = read_compressed(&path, &meta, kind);
+        let (bytes, cut) = LAST_COMPRESSED.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|((at, _, _), _, _, _)| *at == path)
+                .and_then(|(_, _, cut, bytes)| bytes.clone().map(|bytes| (bytes, *cut)))
+        })?;
+        let len = bytes.len() as u64;
+        return Some(HexData {
+            source: HexSource::Buffer(bytes),
+            len,
+            size: (!cut).then_some(len),
+            cut,
+        });
+    }
+    Some(HexData {
+        source: HexSource::File {
+            path,
+            modified: meta.modified().ok(),
+        },
+        len: meta.len(),
+        size: Some(meta.len()),
+        cut: false,
+    })
+}
+
+/// The picture the quick view shows for what's under the pane's cursor, if
+/// it's one it can show (`graphics`: the terminal's been found able to):
+/// an image file on disk.
+pub fn picture_target(pane: &Pane, graphics: bool) -> Option<PathBuf> {
+    let entry = pane.selected_entry()?;
+    if !graphics || pane.in_archive() || entry.is_dir || !is_image(&entry.name) {
+        return None;
+    }
+    pane.preview_target()
+}
+
 /// The file last read for the preview: which one, and as it was then.
 type CachedFile = ((PathBuf, Option<SystemTime>, u64), PreviewContent);
 
@@ -262,9 +334,15 @@ fn read_file(path: &Path, meta: &fs::Metadata) -> PreviewContent {
 }
 
 /// The single compressed file last previewed — which one, as it was then —
-/// what it showed, and whether that's only its start (the read limit
-/// reached).
-type CachedCompressed = ((PathBuf, Option<SystemTime>, u64), PreviewContent, bool);
+/// what it showed, whether that's only its start (the read limit
+/// reached), and the bytes it unpacked to (for the hex view; none when it
+/// failed).
+type CachedCompressed = (
+    (PathBuf, Option<SystemTime>, u64),
+    PreviewContent,
+    bool,
+    Option<Rc<Vec<u8>>>,
+);
 
 thread_local! {
     /// Like `LAST_FILE`, for a single compressed file, and failures kept
@@ -282,8 +360,8 @@ fn read_compressed(path: &Path, meta: &fs::Metadata, kind: Compressed) -> Previe
     let cached = LAST_COMPRESSED.with(|cell| {
         cell.borrow()
             .as_ref()
-            .filter(|(at, _, _)| *at == key)
-            .map(|(_, content, _)| content.clone_with_errors())
+            .filter(|(at, _, _, _)| *at == key)
+            .map(|(_, content, _, _)| content.clone_with_errors())
     });
     if let Some(content) = cached {
         return content;
@@ -293,15 +371,16 @@ fn read_compressed(path: &Path, meta: &fs::Metadata, kind: Compressed) -> Previe
     if let Err(err) = File::open(path) {
         return PreviewContent::Error(err.to_string());
     }
-    let (content, cut) = match archive::read_decompressed_prefix(path, kind, PREVIEW_READ_LIMIT) {
-        Ok(buf) => {
-            let cut = buf.len() >= PREVIEW_READ_LIMIT;
-            (content_of(buf, meta.len()), cut)
-        }
-        Err(err) => (PreviewContent::Error(format!("{err:#}")), false),
-    };
+    let (content, cut, bytes) =
+        match archive::read_decompressed_prefix(path, kind, PREVIEW_READ_LIMIT) {
+            Ok(buf) => {
+                let cut = buf.len() >= PREVIEW_READ_LIMIT;
+                (content_of(&buf, meta.len()), cut, Some(Rc::new(buf)))
+            }
+            Err(err) => (PreviewContent::Error(format!("{err:#}")), false, None),
+        };
     let copy = content.clone_with_errors();
-    LAST_COMPRESSED.with(|cell| *cell.borrow_mut() = Some((key, copy, cut)));
+    LAST_COMPRESSED.with(|cell| *cell.borrow_mut() = Some((key, copy, cut, bytes)));
     content
 }
 
@@ -312,13 +391,14 @@ pub fn decompressed_is_cut(path: &Path) -> bool {
     LAST_COMPRESSED.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|((at, _, _), _, cut)| at == path && *cut)
+            .is_some_and(|((at, _, _), _, cut, _)| at == path && *cut)
     })
 }
 
 /// The file in an archive last previewed: which archive (held, so it can't
-/// be another one at the same address), the path in it, and what it showed.
-type CachedArchiveFile = ((Arc<Archive>, String), PreviewContent);
+/// be another one at the same address), the path in it, what it showed,
+/// and the bytes read (for the hex view; none when it failed).
+type CachedArchiveFile = ((Arc<Archive>, String), PreviewContent, Option<Rc<Vec<u8>>>);
 
 thread_local! {
     /// Like `LAST_FILE`, for a file in an archive — failures kept too: a
@@ -384,8 +464,8 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
     let cached = LAST_ARCHIVE_FILE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .filter(|((at, path), _)| Arc::ptr_eq(at, archive) && path == inner)
-            .map(|(_, content)| content.clone_with_errors())
+            .filter(|((at, path), _, _)| Arc::ptr_eq(at, archive) && path == inner)
+            .map(|(_, content, _)| content.clone_with_errors())
     });
     if let Some(content) = cached {
         return content;
@@ -425,13 +505,14 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
         .list(crate::archive::parent_of(inner))
         .and_then(|mut items| items.find(|item| item.path == inner))
         .map_or(0, |item| item.size);
-    let content = match result {
-        Ok(buf) => content_of(buf, size),
-        Err(err) => PreviewContent::Error(format!("{err:#}")),
+    let (content, bytes) = match result {
+        Ok(buf) => (content_of(&buf, size), Some(Rc::new(buf))),
+        Err(err) => (PreviewContent::Error(format!("{err:#}")), None),
     };
     let copy = content.clone_with_errors();
-    LAST_ARCHIVE_FILE
-        .with(|cell| *cell.borrow_mut() = Some(((Arc::clone(archive), inner.to_string()), copy)));
+    LAST_ARCHIVE_FILE.with(|cell| {
+        *cell.borrow_mut() = Some(((Arc::clone(archive), inner.to_string()), copy, bytes))
+    });
     content
 }
 
@@ -575,25 +656,26 @@ fn list_archive_dir(archive: &Archive, inner: &str, hide_hidden: bool) -> Vec<Di
 }
 
 fn read_file_now(path: &Path, size: u64) -> PreviewContent {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(err) => return PreviewContent::Error(err.to_string()),
     };
-    let mut buf = vec![0u8; PREVIEW_READ_LIMIT];
-    let read = match file.read(&mut buf) {
-        Ok(n) => n,
-        Err(err) => return PreviewContent::Error(err.to_string()),
-    };
-    buf.truncate(read);
-    content_of(buf, size)
+    // Read until the limit or the end: one `read` can stop short (a network
+    // or FUSE file system hands a file over in pieces), which cut the
+    // preview at the first piece.
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(PREVIEW_READ_LIMIT as u64).read_to_end(&mut buf) {
+        return PreviewContent::Error(err.to_string());
+    }
+    content_of(&buf, size)
 }
 
 /// The start of a file, `size` bytes in all, as the preview shows it.
-fn content_of(buf: Vec<u8>, size: u64) -> PreviewContent {
+fn content_of(buf: &[u8], size: u64) -> PreviewContent {
     if buf.contains(&0u8) {
         PreviewContent::Binary(size)
     } else {
-        let text = String::from_utf8_lossy(&buf).into_owned();
+        let text = String::from_utf8_lossy(buf).into_owned();
         // An invisible byte order mark, dropped as the editor drops it, so
         // the text (and find's columns in it) are the same in both.
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);

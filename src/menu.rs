@@ -45,6 +45,9 @@ pub enum Action {
     /// Command > Open Editor: the built-in editor on no file yet.
     OpenEditor,
     WrapLines,
+    /// Options > Hex View, with the quick view open: the file it shows as
+    /// hex, or back (F4 with its keyboard).
+    HexView,
     SelectAll,
     Find,
     FindNext,
@@ -91,6 +94,7 @@ impl Action {
             Action::OpenEditor => "Open Editor",
             Action::Close => "Close",
             Action::WrapLines => "Wrap Lines",
+            Action::HexView => "Hex View",
             Action::SelectAll => "Select All",
             Action::Find => "Find...",
             Action::FindNext => "Find Next",
@@ -137,10 +141,11 @@ const OPTIONS: MenuCategory = MenuCategory {
 };
 
 /// Options while F3's quick view is open: Wrap Lines too, which it follows
-/// as the editor does (the editor has it in its own Edit menu).
+/// as the editor does (the editor has it in its own Edit menu), and Hex
+/// View, for the file it shows.
 const PREVIEW_OPTIONS: MenuCategory = MenuCategory {
     title: "Options",
-    items: &[Action::WrapLines, Action::Settings],
+    items: &[Action::WrapLines, Action::HexView, Action::Settings],
 };
 
 const FILE: MenuCategory = MenuCategory {
@@ -351,7 +356,7 @@ mod tests {
         assert_eq!(MENU_BAR[1].items, [Action::Settings]);
         assert_eq!(
             PREVIEW_MENU_BAR[1].items,
-            [Action::WrapLines, Action::Settings]
+            [Action::WrapLines, Action::HexView, Action::Settings]
         );
         assert_eq!(MENU_BAR.len(), PREVIEW_MENU_BAR.len());
         for (plain, preview) in MENU_BAR.iter().zip(PREVIEW_MENU_BAR) {

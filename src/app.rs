@@ -16,6 +16,7 @@ use crate::clipboard::Clipboard;
 use crate::editor::{self, Command as EditorCommand, Editor};
 use crate::fs_ops;
 use crate::git_diff;
+use crate::hex::{self, HexData, HexLayout};
 use crate::image_preview::ImagePreview;
 use crate::job::Job;
 use crate::logging;
@@ -112,6 +113,8 @@ pub enum TextInputKind {
     UnselectFiles,
     /// The editor's File > Save As (and a save whose file has gone).
     SaveAs,
+    /// F5 in the quick view's hex view: an offset to go to.
+    Goto,
 }
 
 impl TextInputKind {
@@ -122,6 +125,7 @@ impl TextInputKind {
             TextInputKind::SelectFiles => "Select",
             TextInputKind::UnselectFiles => "Unselect",
             TextInputKind::SaveAs => "Save as",
+            TextInputKind::Goto => "Goto",
         }
     }
 
@@ -132,6 +136,7 @@ impl TextInputKind {
             TextInputKind::SelectFiles => "Select files matching (e.g. *.jpg *.png):",
             TextInputKind::UnselectFiles => "Unselect files matching (e.g. *.jpg *.png):",
             TextInputKind::SaveAs => "Save as (a name is next to the file):",
+            TextInputKind::Goto => "Offset: 0x1A40, 1A40h, 6720 or 50%",
         }
     }
 }
@@ -516,6 +521,15 @@ pub struct App {
     /// How far the quick view is scrolled sideways, in cells — only while
     /// Wrap Lines is off.
     pub preview_scroll_x: usize,
+    /// F4 (or Options > Hex View) with the quick view's keyboard: the file
+    /// shown as hex (`Some(true)`) or as it usually is (`Some(false)`),
+    /// whatever it is. `None`: as it comes — hex for a binary file. Back to
+    /// `None` on another file.
+    pub preview_hex: Option<bool>,
+    /// The byte at the hex view's top: kept as a byte, not a row, so a
+    /// pane of another width (another count of bytes a row) starts at the
+    /// same place. Drawn from the start of its row.
+    pub preview_hex_top: u64,
     /// The path the preview was last built for, so a change in selection
     /// (arrow keys, entering a directory, cd, ...) can reset the scroll
     /// position for the newly previewed entry.
@@ -798,6 +812,8 @@ impl App {
             preview_focus: false,
             preview_scroll: 0,
             preview_scroll_x: 0,
+            preview_hex: None,
+            preview_hex_top: 0,
             last_preview_target: None,
             image_preview: ImagePreview::default(),
             internal_preview,
@@ -1078,6 +1094,7 @@ impl App {
             // One item is plain F2 Rename; bulk needs at least two marked.
             Action::RenameSelected => self.active_pane_ref().marked.len() >= 2,
             Action::ShowProgress => self.job.is_some(),
+            Action::HexView => self.preview_can_hex(),
             Action::Separator => false,
             Action::Save
             | Action::SaveAs
@@ -1145,7 +1162,7 @@ impl App {
     /// sideways, a tab stop at a time, no further than the widest line
     /// needs to show its end.
     pub fn scroll_preview_sideways(&mut self, right: bool) {
-        if self.wrap_lines {
+        if self.wrap_lines || self.preview_shows_hex() {
             return;
         }
         let step = crate::editor::TAB_WIDTH;
@@ -1172,13 +1189,156 @@ impl App {
         content.first_row_of(line, width, self.wrap_lines).min(max)
     }
 
+    /// Whether F4 can switch the quick view between hex and what it usually
+    /// shows: for a file (on disk, in an archive, a compressed one), not a
+    /// listing or a diff.
+    pub fn preview_can_hex(&self) -> bool {
+        if !self.quick_view || self.editor.is_some() {
+            return false;
+        }
+        let pane = self.active_pane_ref();
+        preview::diff_request(pane).is_none()
+            && pane.selected_entry().is_some_and(|entry| !entry.is_dir)
+    }
+
+    /// Whether the quick view shows the file as hex: as F4 last set it for
+    /// this file, or else when it's binary (a NUL in its start) and not a
+    /// picture being shown.
+    pub fn preview_shows_hex(&self) -> bool {
+        if !self.preview_can_hex() {
+            return false;
+        }
+        if let Some(hex) = self.preview_hex {
+            return hex;
+        }
+        let pane = self.active_pane_ref();
+        matches!(
+            preview::build_preview(pane),
+            preview::PreviewContent::Binary(_)
+        ) && preview::picture_target(pane, self.image_preview.is_detected()).is_none()
+    }
+
+    /// The hex view's bytes and their rows as drawn now, while there's one.
+    fn hex_view(&self) -> Option<(HexData, HexLayout)> {
+        if !self.preview_shows_hex() {
+            return None;
+        }
+        let data = preview::hex_source(self.active_pane_ref())?;
+        let layout = HexLayout::for_width(self.preview_visible_width, data.len);
+        Some((data, layout))
+    }
+
+    /// F4 / Options > Hex View: hex for this file, or back to how it
+    /// usually shows — from its top, either way.
+    pub fn toggle_preview_hex(&mut self) {
+        if !self.preview_can_hex() {
+            return;
+        }
+        self.preview_hex = Some(!self.preview_shows_hex());
+        self.preview_hex_top = 0;
+        self.preview_scroll = 0;
+        self.preview_scroll_x = 0;
+        self.preview_find = None;
+    }
+
+    /// Moves the hex view, if that's what the quick view shows: `to` gets
+    /// the top (at its row's start), the bytes a row and a page, and the
+    /// furthest top there is (the last row at the bottom), and says where
+    /// to go; that's kept within the file. Returns whether it did.
+    fn scroll_hex(&mut self, to: impl FnOnce(u64, u64, u64, u64) -> u64) -> bool {
+        let Some((data, layout)) = self.hex_view() else {
+            return false;
+        };
+        let per_row = layout.per_row as u64;
+        let rows = self.preview_visible_lines.max(1) as u64;
+        let max = layout.rows(data.len).saturating_sub(rows) * per_row;
+        let top = (self.preview_hex_top / per_row * per_row).min(max);
+        let wanted = to(top, per_row, rows * per_row, max);
+        self.preview_hex_top = (wanted / per_row * per_row).min(max);
+        true
+    }
+
+    /// F5 in the hex view: asks where to go.
+    pub fn request_goto(&mut self) {
+        if self.hex_view().is_none() {
+            return;
+        }
+        self.dialog = Dialog::TextInput {
+            kind: TextInputKind::Goto,
+            field: TextField::new(String::new()),
+            editing: true,
+        };
+        self.dialog_cancel_focused = false;
+    }
+
+    /// Goto's offset, typed: its row at the top (or as near as the end
+    /// lets it), or what's wrong with it.
+    fn goto_offset(&mut self, typed: &str) {
+        let Some((data, _)) = self.hex_view() else {
+            return;
+        };
+        match hex::parse_goto(typed, data.len) {
+            Ok(offset) => {
+                self.scroll_hex(|_, _, _, _| offset);
+            }
+            Err(message) if data.cut => {
+                self.set_error(format!("{message}; only the first 1 MB is read"));
+            }
+            Err(message) => self.set_error(message),
+        }
+    }
+
+    /// The F-key tile for `key` with the quick view's keyboard, where it
+    /// does something of its own there: F4 switches to hex and back, F5 in
+    /// hex goes to an offset.
+    pub fn preview_fn_key(&self, key: &menu::FnKey) -> Option<(&'static str, bool)> {
+        if !self.quick_view || !self.preview_focus || self.editor.is_some() {
+            return None;
+        }
+        match key.action {
+            Some(Action::Edit) if self.preview_can_hex() => Some((
+                if self.preview_shows_hex() {
+                    "Text"
+                } else {
+                    "Hex"
+                },
+                true,
+            )),
+            Some(Action::Copy) if self.preview_shows_hex() => Some(("Goto", true)),
+            _ => None,
+        }
+    }
+
+    /// F4/F5 (pressed or clicked) with the quick view's keyboard, where
+    /// `preview_fn_key` gives them a job there. Returns whether it did.
+    pub fn press_preview_fn_key(&mut self, action: Option<Action>) -> bool {
+        let Some(key) = menu::FN_KEYS.iter().find(|key| key.action == action) else {
+            return false;
+        };
+        if self.preview_fn_key(key).is_none() {
+            return false;
+        }
+        match action {
+            Some(Action::Edit) => self.toggle_preview_hex(),
+            Some(Action::Copy) => self.request_goto(),
+            _ => return false,
+        }
+        true
+    }
+
     pub fn scroll_preview_up(&mut self) {
+        if self.scroll_hex(|top, row, _, _| top.saturating_sub(row)) {
+            return;
+        }
         self.preview_scroll = self.preview_scroll.saturating_sub(1);
     }
 
     /// Stops at the point where the last line sits at the bottom of the
     /// preview pane, rather than letting it scroll away past the top.
     pub fn scroll_preview_down(&mut self) {
+        if self.scroll_hex(|top, row, _, _| top + row) {
+            return;
+        }
         let max = self
             .preview_wrapped_line_count()
             .saturating_sub(self.preview_visible_lines);
@@ -1186,23 +1346,33 @@ impl App {
     }
 
     pub fn scroll_preview_to_top(&mut self) {
+        self.preview_hex_top = 0;
         self.preview_scroll = 0;
     }
 
     /// End: same bottom-clamping as `scroll_preview_down` — lands with the
     /// last line at the bottom of the preview, not scrolled past it.
     pub fn scroll_preview_to_bottom(&mut self) {
+        if self.scroll_hex(|_, _, _, max| max) {
+            return;
+        }
         self.preview_scroll = self
             .preview_wrapped_line_count()
             .saturating_sub(self.preview_visible_lines);
     }
 
     pub fn scroll_preview_page_up(&mut self) {
+        if self.scroll_hex(|top, _, page, _| top.saturating_sub(page)) {
+            return;
+        }
         let page = self.preview_visible_lines.max(1);
         self.preview_scroll = self.preview_scroll.saturating_sub(page);
     }
 
     pub fn scroll_preview_page_down(&mut self) {
+        if self.scroll_hex(|top, _, page, _| top + page) {
+            return;
+        }
         let page = self.preview_visible_lines.max(1);
         let max = self
             .preview_wrapped_line_count()
@@ -1214,6 +1384,9 @@ impl App {
     /// (carrying the last search over), and only for text. `false` when
     /// there's nothing to search.
     fn ensure_preview_find(&mut self) -> bool {
+        if self.preview_shows_hex() {
+            return false;
+        }
         let pane = self.active_pane_ref();
         let Some(target) = pane.preview_target() else {
             return false;
@@ -1254,7 +1427,11 @@ impl App {
     /// that F3 is Find Next there rather than closing it (and its F-key
     /// tile says so).
     pub fn preview_next_mode(&self) -> bool {
-        if self.editor.is_some() || !self.quick_view || !self.preview_focus {
+        if self.editor.is_some()
+            || !self.quick_view
+            || !self.preview_focus
+            || self.preview_shows_hex()
+        {
             return false;
         }
         if self.preview_find_bar_open() {
@@ -1498,6 +1675,8 @@ impl App {
         if target != self.last_preview_target {
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
+            self.preview_hex = None;
+            self.preview_hex_top = 0;
             self.preview_find = None;
             self.last_preview_target = target;
         }
@@ -2180,6 +2359,13 @@ impl App {
         if action == Action::WrapLines {
             return Some(if self.wrap_lines { "[x]" } else { "[ ]" });
         }
+        if action == Action::HexView {
+            return Some(if self.preview_shows_hex() {
+                "[x]"
+            } else {
+                "[ ]"
+            });
+        }
         if self.editor_has_focus() && matches!(action, Action::Settings | Action::QuickSearch) {
             return None;
         }
@@ -2369,6 +2555,7 @@ impl App {
             Action::OpenEditor => self.edit_untitled(),
             Action::Close => self.close_editor(),
             Action::WrapLines => self.toggle_wrap_lines(),
+            Action::HexView => self.toggle_preview_hex(),
             Action::SelectAll => self.apply_to_editor(EditorCommand::SelectAll),
             Action::Find => self.apply_to_editor(EditorCommand::Find),
             Action::FindNext => self.apply_to_editor(EditorCommand::FindNext),
@@ -2884,6 +3071,8 @@ impl App {
             self.preview_focus = false;
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
+            self.preview_hex = None;
+            self.preview_hex_top = 0;
         }
     }
 
@@ -3264,6 +3453,8 @@ impl App {
         }
         self.quick_view = true;
         self.preview_scroll = 0;
+        self.preview_hex = None;
+        self.preview_hex_top = 0;
     }
 
     /// Whether the active pane has something under its cursor for the
@@ -3558,7 +3749,8 @@ impl App {
     /// file and the quick view alike, and remembers it.
     fn toggle_wrap_lines(&mut self) {
         self.wrap_lines = !self.wrap_lines;
-        if self.quick_view {
+        // Hex rows don't wrap: nothing there to move.
+        if self.quick_view && !self.preview_shows_hex() {
             self.preview_scroll =
                 self.rescroll_preview_for_wrap(!self.wrap_lines, self.preview_scroll);
             self.preview_scroll_x = 0;
@@ -4158,6 +4350,15 @@ impl App {
                     self.after_rename(&src, &dest, was_on);
                 }
             }
+            Dialog::TextInput {
+                kind: TextInputKind::Goto,
+                field,
+                ..
+            } => {
+                let typed = field.text().to_string();
+                self.dialog = Dialog::None;
+                self.goto_offset(&typed);
+            }
             Dialog::TextInput { kind, field, .. }
                 if matches!(
                     kind,
@@ -4238,7 +4439,8 @@ impl App {
                     },
                     TextInputKind::SelectFiles
                     | TextInputKind::UnselectFiles
-                    | TextInputKind::SaveAs => {}
+                    | TextInputKind::SaveAs
+                    | TextInputKind::Goto => {}
                 }
 
                 self.dialog = Dialog::None;
@@ -8221,5 +8423,215 @@ mod tests {
         select_change(&mut app, Group::Staged, "new.txt");
         assert_eq!(app.menu_label(Action::Rename), "Unstage");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The F-key tile with the quick view's keyboard for `key` ("F4").
+    fn preview_tile(app: &App, key: &str) -> Option<(&'static str, bool)> {
+        let fn_key = menu::FN_KEYS.iter().find(|k| k.key == key).unwrap();
+        app.preview_fn_key(fn_key)
+    }
+
+    /// A quick view with its keyboard on a pane 38 cells wide (8 bytes a
+    /// row) and 10 rows high.
+    fn hex_app(name: &str, files: &[(&str, &[u8])]) -> (App, PathBuf) {
+        let (mut app, dir) = app_with_files(name, files);
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        app.preview_focus = true;
+        app.preview_visible_width = 38;
+        app.preview_visible_lines = 10;
+        (app, dir)
+    }
+
+    #[test]
+    fn a_binary_file_shows_as_hex_and_f4_switches_it() {
+        let binary: Vec<u8> = (0..=255).cycle().take(1000).collect();
+        let (mut app, dir) = hex_app("hex_auto", &[("a.bin", &binary), ("b.txt", b"hello\n")]);
+        assert!(app.preview_shows_hex(), "binary: hex by itself");
+        assert_eq!(preview_tile(&app, "F4"), Some(("Text", true)));
+        assert_eq!(preview_tile(&app, "F5"), Some(("Goto", true)));
+        assert_eq!(app.menu_shortcut(Action::HexView), Some("[x]"));
+        assert!(!app.preview_next_mode());
+
+        assert!(app.press_preview_fn_key(Some(Action::Edit)));
+        assert!(!app.preview_shows_hex());
+        assert_eq!(preview_tile(&app, "F4"), Some(("Hex", true)));
+        assert_eq!(preview_tile(&app, "F5"), None, "F5 is Copy again, dimmed");
+        assert!(!app.press_preview_fn_key(Some(Action::Copy)));
+
+        // Another file: as it comes again — a text file as text, and F4
+        // shows it as hex too.
+        select(&mut app, "b.txt");
+        app.sync_preview_scroll();
+        assert!(!app.preview_shows_hex());
+        app.run_action(Action::HexView).unwrap();
+        assert!(app.preview_shows_hex());
+        assert_eq!(app.menu_shortcut(Action::HexView), Some("[x]"));
+        let data = preview::hex_source(app.active_pane_ref()).unwrap();
+        assert_eq!(&data.bytes(0, 16).unwrap()[..], b"hello\n");
+        select(&mut app, "a.bin");
+        app.sync_preview_scroll();
+        assert!(app.preview_shows_hex(), "back to automatic");
+
+        // Without the keyboard, F4 is Edit and F5 Copy as ever.
+        app.preview_focus = false;
+        assert_eq!(preview_tile(&app, "F4"), None);
+        assert!(!app.press_preview_fn_key(Some(Action::Edit)));
+        assert!(app.preview_shows_hex());
+        // A directory has no hex.
+        app.preview_focus = true;
+        select(&mut app, "sub");
+        app.sync_preview_scroll();
+        assert!(!app.preview_can_hex());
+        assert_eq!(preview_tile(&app, "F4"), None);
+        assert!(!app.action_enabled(Action::HexView));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hex_view_scrolls_by_rows_and_keeps_its_byte_across_widths() {
+        // 1000 bytes: 125 rows of 8, 63 of 16.
+        let binary: Vec<u8> = (0..1000).map(|i| (i % 7) as u8).collect();
+        let (mut app, dir) = hex_app("hex_scroll", &[("a.bin", &binary)]);
+        app.scroll_preview_down();
+        app.scroll_preview_down();
+        assert_eq!(app.preview_hex_top, 16);
+        app.scroll_preview_page_down();
+        assert_eq!(app.preview_hex_top, 96);
+        app.scroll_preview_up();
+        assert_eq!(app.preview_hex_top, 88);
+        app.scroll_preview_to_bottom();
+        assert_eq!(app.preview_hex_top, (125 - 10) * 8);
+        app.scroll_preview_down();
+        assert_eq!(app.preview_hex_top, (125 - 10) * 8, "no further");
+        app.scroll_preview_to_top();
+        assert_eq!(app.preview_hex_top, 0);
+        app.scroll_preview_page_up();
+        assert_eq!(app.preview_hex_top, 0);
+
+        // Wider: the same byte on top, at its row of 16's start.
+        for _ in 0..11 {
+            app.scroll_preview_down();
+        }
+        assert_eq!(app.preview_hex_top, 88);
+        app.preview_visible_width = 80;
+        app.scroll_preview_down();
+        assert_eq!(app.preview_hex_top, 80 + 16);
+
+        // Sideways and Wrap Lines do nothing to it.
+        app.scroll_preview_sideways(true);
+        assert_eq!(app.preview_scroll_x, 0);
+        app.run_action(Action::WrapLines).unwrap();
+        assert_eq!(app.preview_hex_top, 96);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn goto_takes_hex_decimal_and_percent_and_says_what_is_wrong() {
+        let binary = vec![0u8; 0x4000];
+        let (mut app, dir) = hex_app("hex_goto", &[("a.bin", &binary)]);
+        let goto = |app: &mut App, typed: &str| {
+            assert!(app.press_preview_fn_key(Some(Action::Copy)));
+            let Dialog::TextInput {
+                kind: TextInputKind::Goto,
+                field,
+                ..
+            } = &mut app.dialog
+            else {
+                panic!("no Goto dialog");
+            };
+            *field = TextField::new(typed.to_string());
+            app.confirm_dialog().unwrap();
+            assert!(matches!(app.dialog, Dialog::None));
+        };
+        goto(&mut app, "0x1A40");
+        assert_eq!(app.preview_hex_top, 0x1A40);
+        goto(&mut app, "1A44h");
+        assert_eq!(app.preview_hex_top, 0x1A40, "from its row's start");
+        goto(&mut app, "6720");
+        assert_eq!(app.preview_hex_top, 6720);
+        goto(&mut app, "50%");
+        assert_eq!(app.preview_hex_top, 0x2000);
+        // Near the end: as far as puts the last row at the bottom.
+        goto(&mut app, "0x3FFF");
+        assert_eq!(app.preview_hex_top, 0x4000 - 10 * 8);
+        assert!(app.error_dialog.is_none());
+        goto(&mut app, "0x4000");
+        assert!(app.error_dialog.take().unwrap().contains("past the end"));
+        assert_eq!(app.preview_hex_top, 0x4000 - 10 * 8, "stays where it was");
+        goto(&mut app, "zzz");
+        assert!(app.error_dialog.take().unwrap().contains("not an offset"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_big_compressed_file_shows_its_first_megabyte_as_hex() {
+        let inside = vec![0u8; preview::PREVIEW_READ_LIMIT + 5000];
+        let xz = crate::archive::tests::xz_of(&inside);
+        let (mut app, dir) = hex_app("hex_xz_cut", &[("zeros.bin.xz", &xz)]);
+        let data = preview::hex_source(app.active_pane_ref()).unwrap();
+        assert!(data.cut);
+        assert_eq!(data.len, preview::PREVIEW_READ_LIMIT as u64);
+        assert_eq!(data.size, None, "what it all unpacks to isn't known");
+        // End stops at the buffer's end.
+        app.scroll_preview_to_bottom();
+        assert_eq!(app.preview_hex_top, data.len - 10 * 8);
+        assert!(app.press_preview_fn_key(Some(Action::Copy)));
+        if let Dialog::TextInput { field, .. } = &mut app.dialog {
+            *field = TextField::new("0x100000".to_string());
+        }
+        app.confirm_dialog().unwrap();
+        let error = app.error_dialog.take().unwrap();
+        assert!(error.contains("first 1 MB"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_an_archive_shows_as_hex_once_it_is_read() {
+        let dir = fs_ops::test_dir("pc_test_hex_zip");
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::create_dir(dir.join("right")).unwrap();
+        crate::archive::tests::zip_with(
+            &dir.join("left/a.zip"),
+            &[("bin.dat", b"\x7FELF\0\0\x01"), ("t.txt", b"text\n")],
+        );
+        let mut app = app_with_panes(&dir.join("left"), &dir.join("right"));
+        enter(&mut app, "a.zip");
+        select(&mut app, "bin.dat");
+        app.run_action(Action::View).unwrap();
+        app.sync_preview_scroll();
+        app.preview_focus = true;
+        app.preview_visible_width = 38;
+        app.preview_visible_lines = 10;
+        let _ = settled_preview(&app);
+        assert!(app.preview_shows_hex());
+        let data = preview::hex_source(&app.left).unwrap();
+        assert_eq!((data.len, data.size, data.cut), (7, Some(7), false));
+        assert_eq!(&data.bytes(0, 16).unwrap()[..], b"\x7FELF\0\0\x01");
+        // Text in it, switched to hex.
+        select(&mut app, "t.txt");
+        app.sync_preview_scroll();
+        let _ = settled_preview(&app);
+        assert!(!app.preview_shows_hex());
+        app.toggle_preview_hex();
+        assert!(app.preview_shows_hex());
+        let data = preview::hex_source(&app.left).unwrap();
+        assert_eq!(&data.bytes(0, 16).unwrap()[..], b"text\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_file_shows_the_start_it_unpacks_to_as_hex() {
+        let inside: Vec<u8> = b"\0\x01ABC".iter().copied().cycle().take(5000).collect();
+        let xz = crate::archive::tests::xz_of(&inside);
+        let (mut app, dir) = hex_app("hex_xz", &[("data.bin.xz", &xz)]);
+        assert!(app.preview_shows_hex());
+        let data = preview::hex_source(app.active_pane_ref()).unwrap();
+        assert_eq!(data.len, 5000);
+        assert!(!data.cut);
+        assert_eq!(&data.bytes(5, 5).unwrap()[..], b"\0\x01ABC");
+        app.scroll_preview_to_bottom();
+        assert_eq!(app.preview_hex_top, (625 - 10) * 8);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

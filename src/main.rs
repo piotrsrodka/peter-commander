@@ -8,6 +8,7 @@ mod editor_spec_tests;
 mod fs_ops;
 mod git;
 mod git_diff;
+mod hex;
 mod image_preview;
 mod job;
 mod linux_console;
@@ -1049,6 +1050,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16) -> Result<()> {
     if let Some(clicked_action) = clicked {
         match clicked_action {
             Some(Action::View) if app.preview_next_mode() => app.preview_find_next(true),
+            action if app.press_preview_fn_key(action) => {}
             Some(action) => app.run_action(action)?,
             None => app.open_menu(),
         }
@@ -1308,6 +1310,25 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             }
         } else {
             match code {
+                // Hex has no find yet: said so, rather than Ctrl+F quietly
+                // searching the listing behind it.
+                KeyCode::Char('f')
+                    if modifiers.contains(KeyModifiers::CONTROL) && app.preview_shows_hex() =>
+                {
+                    app.set_notice("Search in the hex view: not yet".to_string());
+                    return Ok(());
+                }
+                // F4 Hex/Text, F5 Goto (Shift+F4 and Alt+F5 stay theirs).
+                KeyCode::F(n @ (4 | 5))
+                    if modifiers.is_empty()
+                        && app.press_preview_fn_key(Some(if n == 4 {
+                            Action::Edit
+                        } else {
+                            Action::Copy
+                        })) =>
+                {
+                    return Ok(());
+                }
                 // Not a text preview: Ctrl+F is the listing's quick search,
                 // as with the focus there.
                 KeyCode::Char('f')
@@ -1564,6 +1585,53 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         handle_key(app, code, KeyModifiers::NONE).unwrap();
+    }
+
+    /// With the quick view's keys: F4 switches hex and text, F5 asks
+    /// where to go in hex, Ctrl+F says hex has no find yet; Shift+F4 is
+    /// still New File, and without the keys F4 edits.
+    #[test]
+    fn f4_and_f5_with_the_quick_view_keys_are_hex_and_goto() {
+        let (mut app, dir) = app_on_a_file("hex_keys", "kot\n", false);
+        app.builtin_editor = true;
+        press(&mut app, KeyCode::F(3));
+        app.sync_preview_scroll();
+        press(&mut app, KeyCode::Tab);
+        assert!(app.quick_view && app.preview_focus);
+        assert!(!app.preview_shows_hex());
+        press(&mut app, KeyCode::F(4));
+        assert!(app.preview_shows_hex() && app.editor.is_none());
+        ctrl(&mut app, 'f');
+        assert!(app.error_dialog.take().unwrap().contains("not yet"));
+        assert!(app.quick_search.is_none());
+        press(&mut app, KeyCode::F(5));
+        assert!(matches!(
+            app.dialog,
+            Dialog::TextInput {
+                kind: app::TextInputKind::Goto,
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Esc);
+        handle_key(&mut app, KeyCode::F(4), KeyModifiers::SHIFT).unwrap();
+        assert!(matches!(
+            app.dialog,
+            Dialog::TextInput {
+                kind: app::TextInputKind::NewFile,
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::F(4));
+        assert!(!app.preview_shows_hex(), "F4 again: text");
+        // F5 in text is Copy, which the quick view rules out.
+        press(&mut app, KeyCode::F(5));
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.error_dialog.take().unwrap().contains("Copy needs"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::F(4));
+        assert!(app.editor.is_some(), "the list's F4 edits");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn mkdir_field(app: &App) -> String {
