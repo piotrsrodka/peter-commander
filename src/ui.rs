@@ -86,12 +86,13 @@ fn draw_editor_in(frame: &mut Frame, area: Rect, app: &mut App) {
     let show_cursor = focused && !overlay_open(app);
     let classic_style = app.classic_style;
     let standalone = app.editor_only;
+    let syntax = app.syntax_highlight;
     if let Some(editor) = app.editor.as_mut() {
         app.editor_text_area = draw_editor(
             frame,
             area,
             editor,
-            classic_style,
+            (classic_style, syntax),
             (focused, show_cursor),
             standalone,
         );
@@ -556,6 +557,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "In Find, typing searches as you go (case doesn't matter);",
             "Enter keeps the match selected, Esc clears it; F3 goes on.",
             "Wrap Lines (Edit or Options) wraps long lines, F3's as well.",
+            "Code is coloured as in F3 (Settings: Syntax highlighting).",
             "Command > Open Editor: a new, untitled text. Line endings",
             "are kept (a stray CR shows as \u{240d}). Settings: External editor",
             "sends F4 to $EDITOR; Focus mode hides the bar full screen.",
@@ -4005,12 +4007,13 @@ impl EditorLook {
 /// The built-in editor in `area`: a framed text area titled with the file's
 /// path, the find bar while it's open, and a status line. The cursor is the
 /// terminal's own (unless `show_cursor` is off because something covers
-/// the editor). Returns the text area, for the mouse.
+/// the editor). With `syntax`, code is coloured as in the quick view.
+/// Returns the text area, for the mouse.
 fn draw_editor(
     frame: &mut Frame,
     area: Rect,
     editor: &mut Editor,
-    classic_style: bool,
+    (classic_style, syntax): (bool, bool),
     (focused, show_cursor): (bool, bool),
     standalone: bool,
 ) -> Rect {
@@ -4083,10 +4086,21 @@ fn draw_editor(
     };
 
     editor.scroll_into_view(text_area.height as usize, text_area.width as usize);
-    let lines: Vec<Line> = editor
-        .screen_rows(text_area.height as usize)
+    let rows = editor.screen_rows(text_area.height as usize);
+    // Syntax colours for the lines on screen, as far as they've come (the
+    // rest plain till then, or as they were before the last edit).
+    let colours = match (rows.first(), rows.last()) {
+        _ if !syntax => {
+            editor.forget_syntax();
+            crate::syntax::Visible::default()
+        }
+        (Some(top), Some(bottom)) => editor.syntax_colours(top.line, bottom.line),
+        _ => crate::syntax::Visible::default(),
+    };
+    let text_look = (look, &colours, classic_style);
+    let lines: Vec<Line> = rows
         .iter()
-        .map(|row| editor_row_line(editor, row, text_area.width as usize, look))
+        .map(|row| editor_row_line(editor, row, text_area.width as usize, text_look))
         .collect();
     frame.render_widget(Paragraph::new(lines).style(look.text), text_area);
 
@@ -4170,12 +4184,14 @@ fn fit_path_title(path: &str, width: usize) -> String {
 
 /// One screen row of the editor's text, `cols` cells wide from the view's
 /// horizontal scroll, with the selection and find matches highlighted and a
-/// selected line break as one highlighted cell after the text.
+/// selected line break as one highlighted cell after the text. The rest is
+/// in its syntax colour from `colours`, if it has one (on the palette of
+/// `classic_style`).
 fn editor_row_line(
     editor: &Editor,
     row: &ScreenRow,
     cols: usize,
-    look: EditorLook,
+    (look, colours, classic_style): (EditorLook, &crate::syntax::Visible, bool),
 ) -> Line<'static> {
     // Shared by every screen row of the line, and kept between frames.
     let layout = editor.line_layout(row.line);
@@ -4198,7 +4214,12 @@ fn editor_row_line(
         {
             look.found
         } else {
-            look.text
+            // Only the colour: the classic background stays.
+            colours
+                .category(row.line, col)
+                .map_or(look.text, |category| {
+                    look.text.patch(syntax_style(category, classic_style))
+                })
         }
     };
     let line_break =
@@ -6419,7 +6440,7 @@ mod tests {
             let (mut app, dir) = editing_app("editor_selection_color", "kot i kot\n");
             app.classic_style = classic_style;
             app.editor.as_mut().unwrap().apply(editor::Command::Move {
-                motion: editor::Motion::End,
+                motion: crate::editor::Motion::End,
                 select: true,
             });
             let terminal = draw_app(&mut app);
@@ -7369,6 +7390,119 @@ mod tests {
             assert_eq!(buf[(x + 1, y + row)].symbol(), "x");
             assert_eq!(buf[(x + 1, y + row)].fg, Color::Green, "row {row}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The editor on `file`, holding `text`, in the right pane.
+    fn editing_file(name: &str, file: &str, text: &str) -> (App, PathBuf) {
+        let dir = crate::fs_ops::test_dir(&format!("pc_test_ui_{name}"));
+        std::fs::write(dir.join(file), text).unwrap();
+        let mut app = App::new().unwrap();
+        app.classic_style = false;
+        app.syntax_highlight = true;
+        app.wrap_lines = false;
+        app.left = crate::pane::Pane::new(dir.clone(), false).unwrap();
+        app.active = Side::Left;
+        app.editor = Some(Editor::open(&dir.join(file)).unwrap());
+        (app, dir)
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_editor_colours_code_and_recolours_it_as_it_is_edited() {
+        let (mut app, dir) = editing_file("syntax_editor", "main.rs", RUST_TEXT);
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(buf[(x, y)].symbol(), "f");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow, "fn");
+        assert!(buf[(x + 3, y)].modifier.contains(Modifier::BOLD), "main");
+        assert_eq!(buf[(x + 4, y + 1)].fg, Color::Yellow, "let");
+        assert_eq!(buf[(x + 8, y + 1)].fg, Color::Reset, "s");
+        assert_eq!(buf[(x + 12, y + 1)].fg, Color::Green, "the string");
+        assert_eq!(buf[(x + 19, y + 1)].fg, Color::DarkGray, "the comment");
+
+        // "/*" typed at the start: all of it a comment now.
+        let editor = app.editor.as_mut().unwrap();
+        editor.apply(crate::editor::Command::Insert('/'));
+        editor.apply(crate::editor::Command::Insert('*'));
+        let buf = settled_colours(&mut app);
+        assert_eq!(buf[(x + 4, y + 1)].symbol(), "l");
+        assert_eq!(buf[(x + 4, y + 1)].fg, Color::DarkGray, "let, commented");
+        assert_eq!(buf[(x, y + 2)].fg, Color::DarkGray, "the brace");
+
+        // The cursor's selection wins over the colours.
+        let editor = app.editor.as_mut().unwrap();
+        editor.apply(crate::editor::Command::SelectAll);
+        let buf = settled_colours(&mut app);
+        assert_eq!(buf[(x + 4, y + 1)].bg, SELECTION_BG);
+        assert_eq!(buf[(x + 4, y + 1)].fg, Color::Rgb(0, 0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_full_screen_editor_colours_code_on_the_classic_blue() {
+        let (mut app, dir) = editing_file("syntax_editor_classic", "main.rs", RUST_TEXT);
+        app.classic_style = true;
+        app.editor_focus_mode = true;
+        app.editor.as_mut().unwrap().full_screen = true;
+        let buf = settled_colours(&mut app);
+        // The frame's top border on row 0, the text from row 1.
+        assert_eq!(buf[(1, 1)].symbol(), "f");
+        assert_eq!(buf[(1, 1)].fg, classic::SYNTAX_KEYWORD_FG);
+        assert_eq!(buf[(1, 1)].bg, classic::BG);
+        assert_eq!(buf[(13, 2)].fg, classic::SYNTAX_STRING_FG);
+        assert_eq!(buf[(9, 2)].fg, classic::FILE_FG, "plain");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_editor_scrolled_sideways_keeps_the_colours_on_their_letters() {
+        let text = format!("{}let s = \"kot\";\n", " ".repeat(100));
+        let (mut app, dir) = editing_file("syntax_editor_scroll", "main.rs", &text);
+        let editor = app.editor.as_mut().unwrap();
+        editor.apply(crate::editor::Command::Move {
+            motion: crate::editor::Motion::End,
+            select: false,
+        });
+        let buf = settled_colours(&mut app);
+        let row: String = (RIGHT_INSIDE.x..RIGHT_INSIDE.x + RIGHT_INSIDE.width)
+            .map(|x| buf[(x, RIGHT_INSIDE.y)].symbol().to_string())
+            .collect();
+        let at = row.find("let").expect(&row) as u16;
+        let x = RIGHT_INSIDE.x + at;
+        assert_eq!(buf[(x, RIGHT_INSIDE.y)].fg, Color::Yellow, "{row}");
+        assert_eq!(buf[(x + 8, RIGHT_INSIDE.y)].fg, Color::Green, "{row}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_editor_goes_by_the_new_name_after_save_as() {
+        let (mut app, dir) = editing_file("syntax_editor_rename", "main.rs", RUST_TEXT);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        assert_eq!(settled_colours(&mut app)[(x, y)].fg, Color::Yellow);
+        app.editor.as_mut().unwrap().path = dir.join("main.txt");
+        assert_eq!(settled_colours(&mut app)[(x, y)].fg, Color::Reset);
+        // Untitled has no name to go by.
+        app.editor = Some(Editor::untitled());
+        app.editor.as_mut().unwrap().insert_text(RUST_TEXT);
+        assert_eq!(settled_colours(&mut app)[(x, y)].fg, Color::Reset);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_syntax_setting_off_leaves_the_editor_plain() {
+        let (mut app, dir) = editing_file("syntax_editor_off", "main.rs", RUST_TEXT);
+        settled_colours(&mut app);
+        app.syntax_highlight = false;
+        let buf = settled_colours(&mut app);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        for (dx, dy) in [(0, 0), (12, 1), (19, 1)] {
+            assert_eq!(buf[(x + dx, y + dy)].fg, Color::Reset, "{dx},{dy}");
+        }
+        assert!(!app.editor.as_ref().unwrap().syntax_pending());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

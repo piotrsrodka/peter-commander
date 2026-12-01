@@ -1,15 +1,24 @@
-//! Syntax colours for the quick view's text (F3), worked out off the UI
-//! thread: the preview shows the text plain at once, and colours each part
-//! as it's ready (the main loop redraws often while `is_pending`).
+//! Syntax colours for text on screen — the quick view's (F3) and the
+//! editor's — worked out off the UI thread: the text shows plain at once,
+//! and each part is coloured as it's ready (the main loop redraws often
+//! while colours are pending).
 //!
 //! What a line is (comment, string, keyword…) is all that's kept, not a
 //! colour: `ui` picks the colour for the palette in use, so switching it
 //! needs nothing worked out again, and no syntect theme is needed at all.
 //!
+//! Both share one engine: a worker that parses from checkpoints. The
+//! preview's text never changes, so its worker reads it whole; the
+//! editor's changes with every key, so it's handed over a chunk at a time,
+//! only the chunks there's work for (see `Highlight`).
+//!
 //! Without the `syntax` feature this is only the facade: nothing is ever
 //! coloured, and nothing is pending.
 
 use std::sync::Arc;
+
+#[cfg(feature = "syntax")]
+use std::collections::HashMap;
 
 /// What a stretch of text is, as far as its colour goes. Anything else
 /// (identifiers, operators, punctuation) is plain text.
@@ -28,7 +37,8 @@ pub enum Category {
 }
 
 /// One line's colours: where each coloured stretch starts and ends (in
-/// characters, as the preview's columns are), in order, plain text left out.
+/// characters, as the preview's and the editor's columns are), in order,
+/// plain text left out.
 pub type LineSpans = Vec<(u32, u32, Category)>;
 
 /// The colours of a run of `CHUNK` lines (fewer at the end).
@@ -47,23 +57,34 @@ pub const LONG_LINE: usize = 16 * 1024;
 pub struct Visible {
     first_chunk: usize,
     chunks: Vec<Option<Chunk>>,
+    /// The editor's: lines' colours from before the last edit, for the
+    /// chunks whose new ones haven't come yet (see `State::stale`).
+    #[cfg(feature = "syntax")]
+    stale: Option<Arc<HashMap<usize, LineSpans>>>,
 }
 
 impl Visible {
     /// What the character at `col` of line `line` is, if it's known yet
     /// and anything but plain.
     pub fn category(&self, line: usize, col: usize) -> Option<Category> {
-        let chunk = self
-            .chunks
-            .get((line / CHUNK).checked_sub(self.first_chunk)?)?
-            .as_ref()?;
-        let spans = chunk.get(line % CHUNK)?;
+        let spans = self.fresh(line);
+        #[cfg(feature = "syntax")]
+        let spans = spans.or_else(|| self.stale.as_ref()?.get(&line));
+        let spans = spans?;
         let col = col as u32;
         let idx = spans.partition_point(|&(_, end, _)| end <= col);
         spans
             .get(idx)
             .filter(|&&(start, _, _)| start <= col)
             .map(|&(_, _, category)| category)
+    }
+
+    /// Line `line`'s colours, if its chunk's have come.
+    fn fresh(&self, line: usize) -> Option<&LineSpans> {
+        self.chunks
+            .get((line / CHUNK).checked_sub(self.first_chunk)?)?
+            .as_ref()?
+            .get(line % CHUNK)
     }
 
     /// Whether any line on screen has its colours yet.
@@ -78,7 +99,7 @@ impl Visible {
 pub const AVAILABLE: bool = cfg!(feature = "syntax");
 
 #[cfg(feature = "syntax")]
-pub use engine::{forget, is_pending, visible};
+pub use engine::{Highlight, forget, is_pending, visible};
 
 /// Without the feature: nothing coloured, ever.
 #[cfg(not(feature = "syntax"))]
@@ -94,12 +115,40 @@ pub fn is_pending() -> bool {
 #[cfg(not(feature = "syntax"))]
 pub fn forget() {}
 
+/// The editor's colours, without the feature: none.
+#[cfg(not(feature = "syntax"))]
+#[derive(Default)]
+pub struct Highlight {}
+
+#[cfg(not(feature = "syntax"))]
+impl Highlight {
+    pub fn visible(
+        &mut self,
+        _lines: &[String],
+        _name: &str,
+        _first: usize,
+        _last: usize,
+    ) -> Visible {
+        Visible::default()
+    }
+
+    pub fn edited(&mut self, _from: usize, _old_to: usize, _new_to: usize, _lines: usize) {}
+
+    pub fn saved(&mut self, _lines: &[String]) {}
+
+    pub fn is_pending(&self) -> bool {
+        false
+    }
+
+    pub fn forget(&mut self) {}
+}
+
 #[cfg(feature = "syntax")]
 mod engine {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
@@ -447,6 +496,9 @@ mod engine {
         wake: Condvar,
         /// Set when the job is dropped: the worker stops at the next line.
         cancel: AtomicBool,
+        /// Counts the edits: the worker, mid-chunk, sees it move and only
+        /// then takes the lock to ask whether an edit reached its chunk.
+        epoch: AtomicU64,
     }
 
     #[derive(Default)]
@@ -457,6 +509,116 @@ mod engine {
         /// No colours are coming: no syntax for it, or the worker has
         /// ended.
         finished: bool,
+        /// The text's length in lines (the editor's changes with edits).
+        lines: usize,
+        /// Where parsing stood at the start of each chunk, as far as it's
+        /// been reached. Kept here rather than by the worker, so an edit
+        /// can drop the ones past it.
+        checkpoints: Vec<Checkpoint>,
+        /// An edit inside this chunk that kept the line count: the
+        /// checkpoints after it are likely still right, which is known once
+        /// the chunk is parsed again and ends as it did. Till then they
+        /// aren't resumed from, and the chunks after it count as still to
+        /// come (their colours shown meanwhile, as they're most likely
+        /// right).
+        recheck: Option<usize>,
+        /// The chunk the worker is parsing, and whether an edit has
+        /// reached it since it started: its work is then thrown away.
+        parsing: Option<(usize, bool)>,
+        /// The editor's text, as handed over: the lines of the chunks the
+        /// worker is to parse next (a line too long to colour as `None`).
+        /// Each goes once it's parsed.
+        fed: HashMap<usize, Arc<Vec<Option<String>>>>,
+        /// The editor's: lines `first..=last` were on screen last.
+        shown: (usize, usize),
+        /// The editor's: the colours the lines on screen had before the
+        /// last edit, moved to where those lines are now. Shown for a chunk
+        /// whose new colours haven't come yet, so the screen doesn't flash
+        /// plain at every key; dropped once all on screen is coloured.
+        stale: Option<Arc<HashMap<usize, LineSpans>>>,
+    }
+
+    impl State {
+        fn chunks(&self) -> usize {
+            self.lines.div_ceil(CHUNK)
+        }
+
+        /// How many checkpoints can be resumed from.
+        fn resumable(&self) -> usize {
+            let len = self.checkpoints.len();
+            self.recheck.map_or(len, |chunk| len.min(chunk + 1))
+        }
+
+        /// Whether `chunk` is still to be worked out.
+        fn is_missing(&self, chunk: usize) -> bool {
+            !self.done.contains_key(&chunk) || self.recheck.is_some_and(|edited| chunk > edited)
+        }
+
+        /// The wanted chunks still to be worked out, first to last.
+        fn missing(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+            let (lo, hi) = self.wanted;
+            let chunks = self.chunks();
+            (lo..=hi.min(chunks.saturating_sub(1)))
+                .filter(move |&chunk| chunk < chunks && self.is_missing(chunk))
+        }
+
+        fn pending(&self) -> bool {
+            !self.finished && self.missing().next().is_some()
+        }
+
+        /// The chunk to parse next: the first wanted one still missing, or
+        /// the one after the last checkpoint on the way to it.
+        fn next_chunk(&self) -> Option<usize> {
+            let target = self.missing().next()?;
+            Some(target.min(self.resumable().checked_sub(1)?))
+        }
+
+        /// The chunks the worker will parse, in order, to colour all that's
+        /// wanted: from the next one to the last wanted one still missing,
+        /// leaving out those it can skip (coloured, with a checkpoint
+        /// after them).
+        fn to_parse(&self) -> Vec<usize> {
+            // Before the worker has made its first checkpoint, it's to
+            // start at the top.
+            let from = if self.checkpoints.is_empty() {
+                Some(0)
+            } else {
+                self.next_chunk()
+            };
+            let (Some(from), Some(last), false) = (from, self.missing().next_back(), self.finished)
+            else {
+                return Vec::new();
+            };
+            // Till the edited chunk is parsed again, nothing after it: it
+            // most likely ends as it did, and then that's all there is to
+            // do.
+            let last = self.recheck.map_or(last, |edited| last.min(edited));
+            let resumable = self.resumable();
+            (from..=last)
+                .filter(|&chunk| chunk + 1 >= resumable || self.is_missing(chunk))
+                .collect()
+        }
+
+        /// The colours of chunks `lo..=hi` there are so far.
+        fn visible(&self, lo: usize, hi: usize) -> Visible {
+            Visible {
+                first_chunk: lo,
+                chunks: (lo..=hi)
+                    .map(|chunk| self.done.get(&chunk).cloned())
+                    .collect(),
+                stale: self.stale.clone(),
+            }
+        }
+
+        /// Line `line`'s colours as shown now: its chunk's, else from
+        /// before the last edit.
+        fn shown_spans(&self, line: usize) -> Option<LineSpans> {
+            let fresh = self
+                .done
+                .get(&(line / CHUNK))
+                .and_then(|chunk| chunk.get(line % CHUNK));
+            fresh.or_else(|| self.stale.as_ref()?.get(&line)).cloned()
+        }
     }
 
     impl Shared {
@@ -478,39 +640,79 @@ mod engine {
     }
 
     /// The colours being worked out for one text: the UI's side.
-    struct Job {
-        /// Held, so another text can't come at the same address: which
-        /// text is the job's is told by the pointer. The preview's caches
-        /// make a new one exactly when a file changes (its path,
-        /// modification time or size: see `preview::read_file`).
-        lines: Arc<Vec<String>>,
+    pub struct Job {
+        /// The preview's text, held so another can't come at the same
+        /// address: which text is the job's is told by the pointer. The
+        /// preview's caches make a new one exactly when a file changes (its
+        /// path, modification time or size: see `preview::read_file`).
+        /// `None` for the editor's, handed over a chunk at a time.
+        lines: Option<Arc<Vec<String>>>,
         name: String,
+        /// The first line the syntax was told by (if the name didn't tell).
+        first_line: String,
         shared: Arc<Shared>,
     }
 
     impl Job {
-        fn spawn(lines: &Arc<Vec<String>>, name: &str) -> Job {
+        /// Starts working out the colours of a text of `count` lines,
+        /// called `name`, its first line `first_line`: all of it in `whole`
+        /// (the preview's), or else handed over as needed (the editor's).
+        fn spawn(
+            whole: Option<&Arc<Vec<String>>>,
+            count: usize,
+            name: &str,
+            first_line: &str,
+        ) -> Job {
             let shared = Arc::new(Shared {
-                state: Mutex::new(State::default()),
+                state: Mutex::new(State {
+                    lines: count,
+                    ..State::default()
+                }),
                 wake: Condvar::new(),
                 cancel: AtomicBool::new(false),
+                epoch: AtomicU64::new(0),
             });
-            let (text, from, worker) = (Arc::clone(lines), name.to_string(), Arc::clone(&shared));
+            let text = whole.cloned();
+            let (from, first, worker) = (
+                name.to_string(),
+                first_line.to_string(),
+                Arc::clone(&shared),
+            );
             let spawned = std::thread::Builder::new()
                 .name("syntax".into())
-                .spawn(move || work(&worker, &text, &from));
+                .spawn(move || work(&worker, text, &from, &first));
             if spawned.is_err() {
                 shared.lock().finished = true;
             }
             Job {
-                lines: Arc::clone(lines),
+                lines: whole.cloned(),
                 name: name.to_string(),
+                first_line: first_line.to_string(),
                 shared,
             }
         }
 
         fn is_of(&self, lines: &Arc<Vec<String>>, name: &str) -> bool {
-            Arc::ptr_eq(&self.lines, lines) && self.name == name
+            self.lines
+                .as_ref()
+                .is_some_and(|own| Arc::ptr_eq(own, lines))
+                && self.name == name
+        }
+
+        /// Asks for the chunks of lines `first..=last` and a little more
+        /// to be worked out; the state, to say what there is of them.
+        fn want(&self, first: usize, last: usize) -> std::sync::MutexGuard<'_, State> {
+            let wanted = (first / CHUNK, (last + AHEAD) / CHUNK);
+            let mut state = self.shared.lock();
+            if state.wanted != wanted {
+                state.wanted = wanted;
+                self.shared.wake.notify_all();
+            }
+            state
+        }
+
+        fn is_pending(&self) -> bool {
+            self.shared.lock().pending()
         }
     }
 
@@ -524,31 +726,69 @@ mod engine {
         }
     }
 
+    /// The lines of one chunk, as the worker gets them.
+    enum Text {
+        /// The preview's whole text, and the chunk's range in it.
+        Whole(Arc<Vec<String>>, std::ops::Range<usize>),
+        /// Handed over by the editor.
+        Fed(Arc<Vec<Option<String>>>),
+    }
+
+    impl Text {
+        /// The lines, a line too long to colour (left out of what the
+        /// editor hands over) as `None`.
+        fn lines(&self) -> Vec<Option<&str>> {
+            match self {
+                Text::Whole(lines, range) => lines[range.clone()]
+                    .iter()
+                    .map(|line| Some(line.as_str()))
+                    .collect(),
+                Text::Fed(lines) => lines.iter().map(Option::as_deref).collect(),
+            }
+        }
+    }
+
     /// The worker: waits for chunks to be wanted, and works each out from
     /// the nearest checkpoint before it. Checkpoints (where parsing stood
     /// at each chunk's start) are kept for every chunk reached; colours
-    /// only for the chunks near the screen.
-    fn work(shared: &Arc<Shared>, lines: &[String], name: &str) {
+    /// only for the chunks near the screen. With `whole` it reads the text
+    /// there; without, it waits for the editor to hand each chunk over.
+    fn work(shared: &Arc<Shared>, whole: Option<Arc<Vec<String>>>, name: &str, first_line: &str) {
         let _finish = FinishOnDrop(Arc::clone(shared));
         let set = syntaxes();
-        let first = lines.first().map_or("", String::as_str);
-        let Some(syntax) = detect(set, name, first) else {
+        let Some(syntax) = detect(set, name, first_line) else {
             return;
         };
-        let chunks = lines.len().div_ceil(CHUNK);
-        let mut checkpoints: Vec<Checkpoint> = vec![start(syntax)];
-        loop {
-            let (target, wanted) = {
+        shared.lock().checkpoints.push(start(syntax));
+        'chunks: loop {
+            let (chunk, mut at, record, text, mut epoch) = {
                 let mut state = shared.lock();
                 loop {
                     if shared.cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let (lo, hi) = state.wanted;
-                    let missing = (lo..=hi.min(chunks.saturating_sub(1)))
-                        .find(|chunk| *chunk < chunks && !state.done.contains_key(chunk));
-                    if let Some(chunk) = missing {
-                        break (chunk, state.wanted);
+                    if let Some(chunk) = state.next_chunk() {
+                        let text = match &whole {
+                            Some(lines) => Some(Text::Whole(
+                                Arc::clone(lines),
+                                chunk * CHUNK..((chunk + 1) * CHUNK).min(lines.len()),
+                            )),
+                            None => state.fed.get(&chunk).cloned().map(Text::Fed),
+                        };
+                        if let Some(text) = text {
+                            state.parsing = Some((chunk, false));
+                            let (lo, hi) = state.wanted;
+                            break (
+                                chunk,
+                                state.checkpoints[chunk].clone(),
+                                (lo..=hi).contains(&chunk),
+                                text,
+                                shared.epoch.load(Ordering::Relaxed),
+                            );
+                        }
+                    } else {
+                        // All that's wanted is coloured afresh.
+                        state.stale = None;
                     }
                     state = shared
                         .wake
@@ -556,30 +796,49 @@ mod engine {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
-            let mut chunk = target.min(checkpoints.len() - 1);
-            let mut at = checkpoints[chunk].clone();
-            while chunk <= target {
-                let record = (wanted.0..=wanted.1).contains(&chunk);
-                let end = ((chunk + 1) * CHUNK).min(lines.len());
-                let mut spans = Vec::with_capacity(if record { end - chunk * CHUNK } else { 0 });
-                for line in &lines[chunk * CHUNK..end] {
-                    if shared.cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let line_spans = step(set, &mut at, line, record);
-                    if record {
-                        spans.push(line_spans);
-                    }
+            let lines = text.lines();
+            let mut spans = Vec::with_capacity(if record { lines.len() } else { 0 });
+            for line in lines {
+                if shared.cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-                if checkpoints.len() == chunk + 1 {
-                    checkpoints.push(at.clone());
+                let now = shared.epoch.load(Ordering::Relaxed);
+                if now != epoch {
+                    if shared.lock().parsing.is_none_or(|(_, hit)| hit) {
+                        continue 'chunks;
+                    }
+                    epoch = now;
                 }
+                let line_spans = match line {
+                    Some(line) => step(set, &mut at, line, record),
+                    None => Vec::new(),
+                };
                 if record {
-                    let mut state = shared.lock();
-                    state.done.insert(chunk, Arc::new(spans));
-                    evict(&mut state);
+                    spans.push(line_spans);
                 }
-                chunk += 1;
+            }
+            let mut state = shared.lock();
+            // Kept only if no edit has reached the chunk meanwhile.
+            if state.parsing.take().is_none_or(|(_, hit)| hit) {
+                continue;
+            }
+            state.fed.remove(&chunk);
+            if state.recheck == Some(chunk) {
+                state.recheck = None;
+                if state.checkpoints.get(chunk + 1) != Some(&at) {
+                    // The edit changed how the chunk ends (opened a
+                    // comment, say): everything after it is to be worked
+                    // out again.
+                    state.checkpoints.truncate(chunk + 1);
+                    state.done.retain(|&done, _| done <= chunk);
+                }
+            }
+            if state.checkpoints.len() == chunk + 1 {
+                state.checkpoints.push(at);
+            }
+            if record {
+                state.done.insert(chunk, Arc::new(spans));
+                evict(&mut state);
             }
         }
     }
@@ -613,44 +872,210 @@ mod engine {
             if !slot.as_ref().is_some_and(|job| job.is_of(lines, name)) {
                 // The old one dropped first, which stops its worker.
                 *slot = None;
-                *slot = Some(Job::spawn(lines, name));
+                let first_line = lines.first().map_or("", String::as_str);
+                *slot = Some(Job::spawn(Some(lines), lines.len(), name, first_line));
             }
             let Some(job) = slot.as_ref() else {
                 return Visible::default();
             };
-            let (lo, hi) = (first / CHUNK, (last + AHEAD) / CHUNK);
-            let mut state = job.shared.lock();
-            if state.wanted != (lo, hi) {
-                state.wanted = (lo, hi);
-                job.shared.wake.notify_all();
-            }
-            Visible {
-                first_chunk: lo,
-                chunks: (lo..=last / CHUNK)
-                    .map(|chunk| state.done.get(&chunk).cloned())
-                    .collect(),
-            }
+            job.want(first, last).visible(first / CHUNK, last / CHUNK)
         })
     }
 
     /// Whether colours for what's on screen are still coming: the main
     /// loop then redraws more often, to show them once they're there.
     pub fn is_pending() -> bool {
-        JOB.with(|cell| {
-            cell.borrow().as_ref().is_some_and(|job| {
-                let state = job.shared.lock();
-                let chunks = job.lines.len().div_ceil(CHUNK);
-                let (lo, hi) = state.wanted;
-                !state.finished
-                    && (lo..=hi.min(chunks.saturating_sub(1)))
-                        .any(|chunk| chunk < chunks && !state.done.contains_key(&chunk))
-            })
-        })
+        JOB.with(|cell| cell.borrow().as_ref().is_some_and(Job::is_pending))
     }
 
     /// Stops working out colours: the preview shows something else now.
     pub fn forget() {
         JOB.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    /// How many chunks of the editor's text are handed to the worker
+    /// ahead of it at most: a long way to go (the end of a big file, just
+    /// opened) is handed over a part at a time, frame by frame, rather
+    /// than the whole text copied at once.
+    const FED_CHUNKS: usize = 32;
+
+    /// The editor's colours. Its text changes with every key, so the
+    /// worker can't hold it the way it holds the preview's: instead, at
+    /// each frame the editor hands over copies of just the chunks there's
+    /// work for (usually the one being typed in), and each edit tells
+    /// which lines changed, so only the colours from that chunk on are
+    /// worked out again (see `edited`). Typing in a big file then costs a
+    /// chunk's copy and parse per key, never the whole text's.
+    ///
+    /// Owned by the editor, so its worker stops when the editor closes.
+    /// Started by the first frame that wants colours, never before (an
+    /// editor is made for other things too, like the preview's find).
+    #[derive(Default)]
+    pub struct Highlight {
+        job: Option<Job>,
+    }
+
+    impl Highlight {
+        /// The colours there are so far of lines `first..=last` of `lines`
+        /// (the editor's text, of the file called `name`), asking for
+        /// them, and handing over what the worker needs for that. Another
+        /// name (Save As, or a first save) starts afresh: it may be
+        /// another language.
+        pub fn visible(
+            &mut self,
+            lines: &[String],
+            name: &str,
+            first: usize,
+            last: usize,
+        ) -> Visible {
+            if !self.job.as_ref().is_some_and(|job| job.name == name) {
+                self.job = None;
+                let first_line = lines.first().map_or("", String::as_str);
+                self.job = Some(Job::spawn(None, lines.len(), name, first_line));
+            }
+            let Some(job) = &self.job else {
+                return Visible::default();
+            };
+            let mut state = job.want(first, last);
+            state.shown = (first, last);
+            if feed(&mut state, lines) {
+                job.shared.wake.notify_all();
+            }
+            state.visible(first / CHUNK, last / CHUNK)
+        }
+
+        /// The text was saved: if its first line is now another one that
+        /// could tell the language (`#!/bin/bash` typed into a file with no
+        /// extension), the colours start afresh. Any other save keeps them,
+        /// so Ctrl+S never makes the screen go plain.
+        pub fn saved(&mut self, lines: &[String]) {
+            let first_line = lines.first().map_or("", String::as_str);
+            let telling = |line: &str| {
+                line.starts_with("#!") || line.starts_with("<?") || line.contains("-*-")
+            };
+            if self.job.as_ref().is_some_and(|job| {
+                job.first_line != first_line && (telling(&job.first_line) || telling(first_line))
+            }) {
+                self.job = None;
+            }
+        }
+
+        /// Lines `from..=old_to` of the text were replaced by what's now
+        /// lines `from..=new_to`, and the text is `lines` lines long: the
+        /// colours from `from`'s chunk on are to be worked out again — or,
+        /// for an edit inside one chunk that kept the line count (any
+        /// letter typed), maybe only that chunk's.
+        pub fn edited(&mut self, from: usize, old_to: usize, new_to: usize, lines: usize) {
+            let Some(job) = &self.job else {
+                return;
+            };
+            let mut state = job.shared.lock();
+            keep_stale(&mut state, from, old_to, new_to);
+            let edited = from / CHUNK;
+            let shifted = old_to != new_to || state.lines != lines;
+            state.lines = lines;
+            let soft = !shifted
+                && new_to / CHUNK == edited
+                && state.recheck.is_none_or(|chunk| chunk == edited);
+            let from_chunk = if soft {
+                state.done.remove(&edited);
+                if state.checkpoints.len() > edited + 1 {
+                    state.recheck = Some(edited);
+                }
+                edited
+            } else {
+                let from_chunk = state
+                    .recheck
+                    .take()
+                    .map_or(edited, |chunk| chunk.min(edited));
+                // The checkpoint at the start of `from_chunk` is still
+                // right: nothing before it changed.
+                state.checkpoints.truncate(from_chunk + 1);
+                state.done.retain(|&chunk, _| chunk < from_chunk);
+                from_chunk
+            };
+            // The lines handed over that changed: all after the edit, if
+            // it moved them.
+            let changed_to = if shifted { usize::MAX } else { new_to / CHUNK };
+            state
+                .fed
+                .retain(|&chunk, _| chunk < edited || chunk > changed_to);
+            if let Some((chunk, hit)) = &mut state.parsing
+                && *chunk >= from_chunk
+            {
+                *hit = true;
+            }
+            job.shared.epoch.fetch_add(1, Ordering::Relaxed);
+            job.shared.wake.notify_all();
+        }
+
+        /// Whether colours for what's on screen are still coming.
+        pub fn is_pending(&self) -> bool {
+            self.job.as_ref().is_some_and(Job::is_pending)
+        }
+
+        /// Stops working out colours (the setting turned off).
+        pub fn forget(&mut self) {
+            self.job = None;
+        }
+    }
+
+    /// Hands the worker copies of the chunks it's to parse next that it
+    /// hasn't got (at most `FED_CHUNKS` ahead), and drops those it no
+    /// longer needs. Whether anything new was handed over.
+    fn feed(state: &mut State, lines: &[String]) -> bool {
+        let wanted = state.to_parse();
+        state.fed.retain(|chunk, _| wanted.contains(chunk));
+        let mut fed = false;
+        for chunk in wanted {
+            if state.fed.len() >= FED_CHUNKS {
+                break;
+            }
+            if state.fed.contains_key(&chunk) {
+                continue;
+            }
+            let end = ((chunk + 1) * CHUNK).min(lines.len());
+            let Some(chunk_lines) = lines.get(chunk * CHUNK..end) else {
+                break;
+            };
+            // A line too long to colour isn't copied at all: the editor
+            // takes files with megabytes on one line.
+            let copy = chunk_lines
+                .iter()
+                .map(|line| (line.len() <= LONG_LINE).then(|| line.clone()))
+                .collect();
+            state.fed.insert(chunk, Arc::new(copy));
+            fed = true;
+        }
+        fed
+    }
+
+    /// Before an edit replacing lines `from..=old_to` with `from..=new_to`
+    /// is applied to the colours: keeps the colours of what's on screen,
+    /// moved to where those lines are after it, to show until the new ones
+    /// come. The edited line keeps its old colours (mostly still right for
+    /// a letter typed); lines it gained stay plain till then.
+    fn keep_stale(state: &mut State, from: usize, old_to: usize, new_to: usize) {
+        let (first, last) = state.shown;
+        // A screenful more, for the view moved by the edit (a line added
+        // at the bottom scrolls it on; lines taken away bring more up).
+        let more = new_to.abs_diff(old_to).min(last.saturating_sub(first)) + 1;
+        let mut stale = HashMap::new();
+        for line in first..=last.saturating_add(more) {
+            let old = if line < from {
+                line
+            } else if line == from {
+                from
+            } else if line <= new_to {
+                continue;
+            } else {
+                line - new_to + old_to
+            };
+            if let Some(spans) = state.shown_spans(old) {
+                stale.insert(line, spans);
+            }
+        }
+        state.stale = Some(Arc::new(stale));
     }
 
     #[cfg(test)]
@@ -925,6 +1350,212 @@ mod engine {
             }
             assert!(old.lock().finished, "the old worker ended");
             forget();
+        }
+
+        /// The editor's colours of what's on screen, once they've come.
+        fn settled_edit(
+            colours: &mut Highlight,
+            lines: &[String],
+            first: usize,
+            last: usize,
+        ) -> Visible {
+            for _ in 0..500 {
+                colours.visible(lines, "a.rs", first, last);
+                if !colours.is_pending() {
+                    return colours.visible(lines, "a.rs", first, last);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no colours came");
+        }
+
+        /// Every character of `lines` on screen in `shown` is coloured as
+        /// it is when the whole text is worked out from the start.
+        fn assert_as_from_start(shown: &Visible, lines: &[String]) {
+            for (line, (text, spans)) in lines.iter().zip(from_start(lines)).enumerate() {
+                for col in 0..text.chars().count() {
+                    let expected = spans
+                        .iter()
+                        .find(|&&(start, end, _)| start as usize <= col && col < end as usize)
+                        .map(|&(_, _, category)| category);
+                    assert_eq!(shown.category(line, col), expected, "{line}:{col} {text}");
+                }
+            }
+        }
+
+        /// The editor's text replaced at line `line` (no line break added
+        /// or taken), and the colours told.
+        fn edit_line(colours: &mut Highlight, lines: &mut [String], line: usize, text: &str) {
+            lines[line] = text.to_string();
+            colours.edited(line, line, line, lines.len());
+        }
+
+        fn chunk_of(shown: &Visible, chunk: usize) -> Chunk {
+            Arc::clone(shown.chunks[chunk - shown.first_chunk].as_ref().unwrap())
+        }
+
+        #[test]
+        fn an_edit_in_the_middle_recolours_from_there_and_keeps_what_is_before() {
+            let mut lines = rust_text(CHUNK * 4);
+            let last = lines.len() - 1;
+            let mut colours = Highlight::default();
+            let before = settled_edit(&mut colours, &lines, 0, last);
+            assert_as_from_start(&before, &lines);
+            let line = CHUNK * 2 + 5;
+            edit_line(&mut colours, &mut lines, line, "let x = \"edited\";");
+            // Typing costs the worker that chunk, not the whole text.
+            assert_eq!(colours.job.as_ref().unwrap().shared.lock().to_parse(), [2]);
+            let after = settled_edit(&mut colours, &lines, 0, last);
+            assert_eq!(after.category(line, 0), Some(Category::Keyword));
+            assert_eq!(after.category(line, 9), Some(Category::String));
+            assert_as_from_start(&after, &lines);
+            // The chunks before it kept their colours as they were; and the
+            // one after too, as the edited chunk ended as it did before.
+            for chunk in [0, 1, 3] {
+                assert!(
+                    Arc::ptr_eq(&chunk_of(&before, chunk), &chunk_of(&after, chunk)),
+                    "chunk {chunk}"
+                );
+            }
+            assert!(!Arc::ptr_eq(&chunk_of(&before, 2), &chunk_of(&after, 2)));
+        }
+
+        #[test]
+        fn opening_a_block_comment_recolours_the_lines_after_it() {
+            let mut lines: Vec<String> = (0..CHUNK * 4)
+                .map(|idx| format!("let v{idx} = 1;"))
+                .collect();
+            let last = lines.len() - 1;
+            let mut colours = Highlight::default();
+            let before = settled_edit(&mut colours, &lines, 0, last);
+            assert_eq!(before.category(CHUNK * 3, 0), Some(Category::Keyword));
+            edit_line(&mut colours, &mut lines, CHUNK + 10, "/* open");
+            let after = settled_edit(&mut colours, &lines, 0, last);
+            assert_eq!(after.category(CHUNK + 9, 0), Some(Category::Keyword));
+            assert_eq!(after.category(CHUNK * 3, 0), Some(Category::Comment));
+            assert_as_from_start(&after, &lines);
+            assert!(Arc::ptr_eq(&chunk_of(&before, 0), &chunk_of(&after, 0)));
+            // And closed again: back as it was.
+            edit_line(&mut colours, &mut lines, CHUNK + 10, "let open = 1;");
+            let closed = settled_edit(&mut colours, &lines, 0, last);
+            assert_eq!(closed.category(CHUNK * 3, 0), Some(Category::Keyword));
+            assert_as_from_start(&closed, &lines);
+        }
+
+        #[test]
+        fn lines_added_and_removed_recolour_from_there() {
+            let mut lines = rust_text(CHUNK * 3);
+            let last = lines.len() - 1;
+            let mut colours = Highlight::default();
+            let before = settled_edit(&mut colours, &lines, 0, last + 2);
+            // Enter in the middle of a line in the second chunk.
+            let at = CHUNK + 3;
+            let tail = lines[at].split_off(10);
+            lines.insert(at + 1, tail);
+            colours.edited(at, at, at + 1, lines.len());
+            let after = settled_edit(&mut colours, &lines, 0, last + 1);
+            assert_as_from_start(&after, &lines);
+            assert!(Arc::ptr_eq(&chunk_of(&before, 0), &chunk_of(&after, 0)));
+            // Two lines (one of them the comment's start) joined into one.
+            let joined = lines.remove(251);
+            lines[250].push_str(&joined);
+            colours.edited(250, 251, 250, lines.len());
+            let after = settled_edit(&mut colours, &lines, 0, last);
+            assert_as_from_start(&after, &lines);
+        }
+
+        #[test]
+        fn till_new_colours_come_the_old_ones_show_moved_with_their_lines() {
+            let line = |category| Arc::new(vec![vec![(0, 3, category)]; CHUNK]);
+            let mut state = State {
+                lines: CHUNK,
+                shown: (0, 20),
+                ..State::default()
+            };
+            let mut spans = (*line(Category::Keyword)).clone();
+            spans[5] = vec![(0, 3, Category::Comment)];
+            spans[6] = vec![(0, 3, Category::String)];
+            state.done.insert(0, Arc::new(spans));
+            // Enter on line 5: what was line 6 is now line 7.
+            keep_stale(&mut state, 5, 5, 6);
+            let stale = state.stale.clone().unwrap();
+            assert_eq!(stale[&4][0].2, Category::Keyword);
+            assert_eq!(stale[&5][0].2, Category::Comment, "the edited line");
+            assert!(!stale.contains_key(&6), "the new line");
+            assert_eq!(stale[&7][0].2, Category::String);
+            // Shown while its chunk's new colours haven't come.
+            state.done.clear();
+            let shown = state.visible(0, 0);
+            assert_eq!(shown.category(7, 1), Some(Category::String));
+            assert_eq!(shown.category(6, 1), None);
+        }
+
+        #[test]
+        fn work_on_a_chunk_an_edit_reached_is_thrown_away() {
+            let lines = rust_text(CHUNK * 3);
+            let mut colours = Highlight::default();
+            settled_edit(&mut colours, &lines, 0, lines.len() - 1);
+            let shared = Arc::clone(&colours.job.as_ref().unwrap().shared);
+            // As if the worker were at chunk 0, then 2, when chunk 1 is
+            // edited.
+            shared.lock().parsing = Some((0, false));
+            colours.edited(CHUNK + 1, CHUNK + 1, CHUNK + 2, lines.len() + 1);
+            assert_eq!(shared.lock().parsing, Some((0, false)));
+            shared.lock().parsing = Some((2, false));
+            colours.edited(CHUNK + 1, CHUNK + 1, CHUNK + 1, lines.len() + 1);
+            assert_eq!(shared.lock().parsing, Some((2, true)));
+            shared.lock().parsing = None;
+        }
+
+        #[test]
+        fn another_name_starts_the_editor_colours_afresh() {
+            let lines = vec!["fn main() {}".to_string()];
+            let mut colours = Highlight::default();
+            let shown = settled_edit(&mut colours, &lines, 0, 0);
+            assert_eq!(shown.category(0, 0), Some(Category::Keyword));
+            // Saved as plain text.
+            colours.visible(&lines, "a.txt", 0, 0);
+            for _ in 0..500 {
+                if !colours.is_pending() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!colours.visible(&lines, "a.txt", 0, 0).any());
+            colours.forget();
+            assert!(!colours.is_pending());
+        }
+
+        #[test]
+        fn a_shebang_typed_in_tells_the_language_once_saved() {
+            fn settled(colours: &mut Highlight, lines: &[String]) -> Visible {
+                for _ in 0..500 {
+                    colours.visible(lines, "run", 0, 1);
+                    if !colours.is_pending() {
+                        return colours.visible(lines, "run", 0, 1);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("no colours came");
+            }
+            let mut lines = vec!["".to_string(), "echo 'hi'".to_string()];
+            let mut colours = Highlight::default();
+            assert!(!settled(&mut colours, &lines).any());
+            edit_line(&mut colours, &mut lines, 0, "#!/bin/bash");
+            // Not before it's saved: the language is told when the job starts.
+            assert!(!settled(&mut colours, &lines).any());
+            colours.saved(&lines);
+            assert_eq!(
+                settled(&mut colours, &lines).category(1, 5),
+                Some(Category::String)
+            );
+            // A save that leaves the first line be keeps the colours as they are.
+            let kept = chunk_of(&settled(&mut colours, &lines), 0);
+            colours.saved(&lines);
+            assert!(Arc::ptr_eq(
+                &kept,
+                &chunk_of(&colours.visible(&lines, "run", 0, 1), 0)
+            ));
         }
     }
 }

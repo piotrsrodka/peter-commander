@@ -291,9 +291,7 @@ impl SettingItem {
             SettingItem::ColumnHeaders => [("Show column headers", true), ("No headers", false)],
             SettingItem::PaneTotals => [("Show status bar", true), ("Plain panes", false)],
             SettingItem::GitStatus => [("Show git status", true), ("No git status", false)],
-            SettingItem::SyntaxHighlight => {
-                [("Syntax highlighting", true), ("Plain text preview", false)]
-            }
+            SettingItem::SyntaxHighlight => [("Syntax highlighting", true), ("Plain text", false)],
         }
     }
 
@@ -616,8 +614,8 @@ pub struct App {
     /// Whether panes in a git work tree show each entry's git state, and
     /// the branch and the repo's change counts in the status row.
     pub git_status: bool,
-    /// Whether the quick view colours text by its syntax (built with the
-    /// `syntax` feature only; see `crate::syntax`).
+    /// Whether the quick view and the editor colour text by its syntax
+    /// (built with the `syntax` feature only; see `crate::syntax`).
     pub syntax_highlight: bool,
     /// Whether `git` can be run here, found once at startup: without it
     /// git is off for the session (no status, no Changes view, the setting
@@ -2021,6 +2019,7 @@ impl App {
             || !self.reindexing.is_empty()
             || preview::is_loading()
             || crate::syntax::is_pending()
+            || self.editor.as_ref().is_some_and(Editor::syntax_pending)
     }
 
     /// Called every loop iteration, like `poll_job`: an archive's index

@@ -702,6 +702,9 @@ pub struct Editor {
     layout: RefCell<LayoutCache>,
     /// The text case-folded for search, as of `text_gen`.
     folded: RefCell<Option<(u64, Rc<Vec<String>>)>>,
+    /// The text's syntax colours, worked out in the background and told
+    /// of every edit (see `splice`).
+    syntax: crate::syntax::Highlight,
 }
 
 impl Editor {
@@ -825,6 +828,7 @@ impl Editor {
             text_gen: 0,
             layout: RefCell::default(),
             folded: RefCell::default(),
+            syntax: crate::syntax::Highlight::default(),
             untitled: false,
             new_file: false,
             disk_id: None,
@@ -904,9 +908,36 @@ impl Editor {
         self.saved_hash = text_hash(&self.lines);
         self.saved_bytes = self.bytes;
         self.modified.set(None);
+        self.syntax.saved(&self.lines);
         // Typing on after a save starts a new undo step, so undo can go back
         // to exactly what's on disk.
         self.merge = None;
+    }
+
+    /// The syntax colours there are so far of lines `first..=last`,
+    /// asking for them. Untitled text has none: there's no name to tell
+    /// its language by (the first save gives it one).
+    pub fn syntax_colours(&mut self, first: usize, last: usize) -> crate::syntax::Visible {
+        if self.untitled {
+            self.syntax.forget();
+            return crate::syntax::Visible::default();
+        }
+        let name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.syntax.visible(&self.lines, &name, first, last)
+    }
+
+    /// Whether syntax colours for what's on screen are still coming.
+    pub fn syntax_pending(&self) -> bool {
+        self.syntax.is_pending()
+    }
+
+    /// No syntax colours wanted (the setting off): stops working them out.
+    pub fn forget_syntax(&mut self) {
+        self.syntax.forget();
     }
 
     pub fn file_name(&self) -> String {
@@ -1222,6 +1253,9 @@ impl Editor {
     fn splice(&mut self, start: Pos, end: Pos, text: &str) -> String {
         let removed = self.splice_text(start, end, text);
         self.bytes = self.bytes + text.len() - removed.len();
+        let new_end = start.line + text.matches('\n').count();
+        self.syntax
+            .edited(start.line, end.line, new_end, self.lines.len());
         removed
     }
 
