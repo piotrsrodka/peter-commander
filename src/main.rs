@@ -434,6 +434,11 @@ fn run(
         if sync {
             terminal.backend_mut().execute(BeginSynchronizedUpdate)?;
         }
+        // Kitty: the picture sent before goes before a new one is drawn.
+        // Best-effort, like the frame: not worth leaving the update open.
+        if let Some(delete) = app.image_preview.before_frame(app.quick_view) {
+            let _ = write_raw(terminal, &delete);
+        }
         let drawn = terminal
             .draw(|frame| {
                 ui::draw(frame, &mut app);
@@ -488,9 +493,22 @@ fn run(
         }
     }
 
+    // Kitty keeps pictures in its memory until told otherwise.
+    if let Some(delete) = app.image_preview.close() {
+        let _ = write_raw(terminal, &delete);
+    }
     app.cancel_job_and_wait();
     app.save_state();
     Ok(app.damaged_file.take())
+}
+
+/// Writes an escape sequence through the backend ratatui draws with, so it
+/// can't land in the middle of a frame.
+fn write_raw(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, text: &str) -> io::Result<()> {
+    use io::Write as _;
+    let backend = terminal.backend_mut();
+    backend.write_all(text.as_bytes())?;
+    io::Write::flush(backend)
 }
 
 /// A paste then arrives as one `Event::Paste` instead of a stream of key

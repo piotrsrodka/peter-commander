@@ -2,6 +2,10 @@
 //! Sixel, Kitty or iTerm2 graphics, or colored half blocks as a fallback.
 //! Decoding and encoding can take a while for a big photo, so both happen on
 //! a worker thread and the pane says "Loading" until the result is in.
+//!
+//! Kitty graphics keep every picture sent in the terminal's memory until it
+//! is deleted, so the old one is deleted between frames before a new one is
+//! drawn (see `before_frame`), and when the preview closes.
 
 #[cfg(unix)]
 use std::io::Write as _;
@@ -15,7 +19,6 @@ use std::time::{Duration, Instant};
 use crate::logging;
 use image::imageops::FilterType;
 use ratatui::layout::Size;
-#[cfg(unix)]
 use ratatui_image::picker::cap_parser::Parser;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
@@ -54,6 +57,8 @@ pub struct ImagePreview {
     /// photos shouldn't decode each of them, only whichever is selected when
     /// the current one is done.
     working: Option<(Key, Receiver<Encoded>)>,
+    /// A Kitty picture may be in the terminal's memory and wasn't deleted.
+    kitty_sent: bool,
 }
 
 impl ImagePreview {
@@ -139,10 +144,55 @@ impl ImagePreview {
         self.working.is_some()
     }
 
+    fn is_kitty(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.protocol_type() == ProtocolType::Kitty)
+    }
+
+    /// Called between frames; what to write to the terminal before the next
+    /// one, if anything. With Kitty graphics a finished picture is only taken
+    /// here, never mid-draw, so the one sent before can be deleted ahead of
+    /// it: written inside the same synchronized update as the frame that
+    /// sends the new one, the swap doesn't flicker. With the quick view
+    /// closed (`open` false) the picture is deleted and forgotten.
+    pub fn before_frame(&mut self, open: bool) -> Option<String> {
+        if !self.is_kitty() {
+            return None;
+        }
+        if !open {
+            return self.close();
+        }
+        if !self.collect_finished() {
+            return None;
+        }
+        let sent_before = std::mem::replace(&mut self.kitty_sent, true);
+        sent_before.then(|| self.kitty_delete())
+    }
+
+    /// Deletes the Kitty picture from the terminal, if one was sent: for the
+    /// quick view closing and the app quitting. The picture is forgotten, as
+    /// it can't be drawn again without being sent again.
+    pub fn close(&mut self) -> Option<String> {
+        if !self.is_kitty() || !self.kitty_sent {
+            return None;
+        }
+        self.kitty_sent = false;
+        self.finished = None;
+        Some(self.kitty_delete())
+    }
+
+    fn kitty_delete(&self) -> String {
+        kitty_delete_all(self.picker.as_ref().is_some_and(Picker::tmux_detected))
+    }
+
     /// What to show for `path` in `size` cells right now, starting the work
     /// if it hasn't been done yet. Called on every draw.
     pub fn state_for(&mut self, path: &Path, size: Size) -> ImageState<'_> {
-        self.collect_finished();
+        // Kitty pictures are taken in `before_frame`.
+        if !self.is_kitty() {
+            self.collect_finished();
+        }
         let Some(cell) = self.picker.as_ref().map(|p| pixels(p.font_size())) else {
             return ImageState::Loading;
         };
@@ -163,17 +213,20 @@ impl ImagePreview {
         }
     }
 
-    fn collect_finished(&mut self) {
+    /// Takes the worker's result if it's in; true for a picture.
+    fn collect_finished(&mut self) -> bool {
         let Some((key, receiver)) = &self.working else {
-            return;
+            return false;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err("the preview worker crashed".to_string()),
         };
+        let picture = result.is_ok();
         self.finished = Some((key.clone(), result));
         self.working = None;
+        picture
     }
 
     fn start(&mut self, key: &Key) {
@@ -218,6 +271,17 @@ fn cell_size(columns: u16, rows: u16, width: u16, height: u16) -> Option<(u16, u
     }
     let cell = (width / columns, height / rows);
     (cell.0 > 0 && cell.1 > 0).then_some(cell)
+}
+
+/// The Kitty command deleting every picture and freeing its data. The
+/// library places pictures virtually (Unicode placeholders) under a random
+/// id it keeps to itself, and "delete all" (`d=A`) leaves virtual placements
+/// alone, so it deletes by id range instead: every id there is (0 isn't one).
+/// Uppercase frees the data, not just the placements. Under tmux it's passed
+/// through the way the library passes its own pictures.
+fn kitty_delete_all(is_tmux: bool) -> String {
+    let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
+    format!("{start}{escape}_Ga=d,d=R,x=1,y=4294967295,q=2{escape}\\{end}")
 }
 
 fn pixels(font: FontSize) -> (u16, u16) {
@@ -301,6 +365,71 @@ mod tests {
         assert!(contains_status_reply(b"x\x1b[0ny"));
         assert!(!contains_status_reply(b"\x1b[0"));
         assert!(!contains_status_reply(b"\x1b[3n"));
+    }
+
+    #[test]
+    fn kitty_delete_frees_every_id_also_through_tmux() {
+        assert_eq!(
+            kitty_delete_all(false),
+            "\x1b_Ga=d,d=R,x=1,y=4294967295,q=2\x1b\\"
+        );
+        assert_eq!(
+            kitty_delete_all(true),
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=R,x=1,y=4294967295,q=2\x1b\x1b\\\x1b\\"
+        );
+    }
+
+    #[test]
+    fn kitty_pictures_are_deleted_before_the_next_and_on_close() {
+        let dir = std::env::temp_dir().join("pc_test_image_preview_kitty");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_png(&dir.join("a.png"), 50, 50);
+        write_png(&dir.join("b.png"), 50, 50);
+
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        // Tests may run inside tmux too.
+        let delete = kitty_delete_all(picker.tmux_detected());
+        let mut preview = ImagePreview::default();
+        preview.set_picker(picker);
+        let size = Size::new(10, 10);
+
+        let show = |preview: &mut ImagePreview, name: &str| {
+            let path = dir.join(name);
+            let start = Instant::now();
+            loop {
+                // As the main loop does: between frames, then the frame.
+                let wrote = preview.before_frame(true);
+                if let ImageState::Ready(_) = preview.state_for(&path, size) {
+                    return wrote;
+                }
+                // Never taken mid-draw.
+                assert!(wrote.is_none());
+                assert!(start.elapsed() < Duration::from_secs(10), "still loading");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Nothing was sent before the first.
+        assert_eq!(show(&mut preview, "a.png"), None);
+        assert_eq!(preview.before_frame(true), None);
+        assert_eq!(show(&mut preview, "b.png"), Some(delete.clone()));
+        // Closing deletes it once; reopening sends it again.
+        assert_eq!(preview.before_frame(false), Some(delete.clone()));
+        assert_eq!(preview.before_frame(false), None);
+        assert_eq!(preview.close(), None);
+        assert_eq!(show(&mut preview, "b.png"), None);
+        assert_eq!(preview.close(), Some(delete));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_protocols_delete_nothing() {
+        let mut preview = ImagePreview::default();
+        preview.set_picker(sixel_picker());
+        preview.kitty_sent = true;
+        assert_eq!(preview.before_frame(false), None);
+        assert_eq!(preview.close(), None);
     }
 
     #[test]
