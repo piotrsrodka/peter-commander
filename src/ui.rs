@@ -669,7 +669,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "",
             "Ctrl+G    Git Changes   Changed files under Staged, Changes and",
             "          (or Command)  Untracked; staged and changed: in both",
+            "                        Then Unpushed: commits not on origin yet",
             "Enter     Go to file    The listing, in its directory, on it",
+            "          (commit)      Its files; F3 shows a diff, .. goes back",
             "F2        Stage         Stage the file; on a staged one: Unstage.",
             "                        A conflict with markers left asks first",
             "F3        Diff          Its diff: staged, unstaged or a new file",
@@ -3194,26 +3196,56 @@ fn draw_pane_footer(
     }
 }
 
-/// A Changes view row's path, as pieces of text and whether each is dimmed:
-/// the directory part is, the file's name isn't; a rename is `old → new`.
-fn change_row_pieces(row: &crate::git_diff::ChangeRow) -> Vec<(String, bool)> {
-    let path = |path: &str, pieces: &mut Vec<(String, bool)>| {
-        // A whole directory (`newdir/`) is a name of its own.
-        let bare = path.strip_suffix('/').unwrap_or(path);
-        match bare.rfind('/') {
-            Some(idx) => {
-                pieces.push((path[..=idx].to_string(), true));
-                pieces.push((path[idx + 1..].to_string(), false));
-            }
-            None => pieces.push((path.to_string(), false)),
-        }
-    };
+/// A Changes view row's path (or a commit's file's), as pieces of text and
+/// whether each is dimmed: the directory part is, the file's name isn't; a
+/// rename is `old → new`.
+fn change_row_pieces(orig_path: Option<&str>, path: &str) -> Vec<(String, bool)> {
     let mut pieces = Vec::new();
-    if let Some(orig) = &row.orig_path {
+    if let Some(orig) = orig_path {
         pieces.push((format!("{orig} \u{2192} "), true));
     }
-    path(&row.path, &mut pieces);
+    // A whole directory (`newdir/`) is a name of its own.
+    let bare = path.strip_suffix('/').unwrap_or(path);
+    match bare.rfind('/') {
+        Some(idx) => {
+            pieces.push((path[..=idx].to_string(), true));
+            pieces.push((path[idx + 1..].to_string(), false));
+        }
+        None => pieces.push((path.to_string(), false)),
+    }
     pieces
+}
+
+/// `pieces` cut to `width` cells from the right, `…` last when anything
+/// went: a commit's subject keeps its start.
+fn fit_pieces_head(pieces: Vec<(String, bool)>, width: usize) -> Vec<(String, bool)> {
+    let total: usize = pieces.iter().map(|(text, _)| text.width()).sum();
+    if total <= width {
+        return pieces;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut kept = Vec::new();
+    for (text, dim) in pieces {
+        if room == 0 {
+            break;
+        }
+        let mut head = String::new();
+        for c in text.chars() {
+            let w = c.width().unwrap_or(0);
+            if w > room {
+                room = 0;
+                break;
+            }
+            room -= w;
+            head.push(c);
+        }
+        kept.push((head, dim));
+    }
+    let last_dim = kept.last().is_some_and(|(_, dim)| *dim);
+    if width > 0 {
+        kept.push(("\u{2026}".to_string(), last_dim));
+    }
+    kept
 }
 
 /// `pieces` cut to `width` cells from the left, `…` first when anything
@@ -3318,82 +3350,164 @@ fn draw_changes_pane(
         Color::DarkGray
     };
     let width = usize::from(inner.width);
-    // The rows with their group headers, and where the cursor's row is.
+    let header_style = Style::default()
+        .fg(SORT_INDICATOR_FG)
+        .add_modifier(Modifier::BOLD);
+    let cursor_style = if classic_style {
+        Style::default()
+            .bg(classic::HIGHLIGHT_BG)
+            .fg(classic::HIGHLIGHT_FG)
+    } else {
+        Style::default().bg(Color::Blue).fg(Color::White)
+    }
+    .add_modifier(Modifier::BOLD);
+    // One row: a one-cell marker in its colour, then pieces of text, some
+    // dimmed; on the cursor all of it in the cursor's colours, the width
+    // through.
+    let row_line = |marker: char, marker_fg: Color, pieces: Vec<(String, bool)>, cursor: bool| {
+        if cursor && is_active {
+            let text: String = pieces.into_iter().map(|(text, _)| text).collect();
+            let used = 3 + text.width();
+            let pad = " ".repeat(width.saturating_sub(used));
+            return Line::from(Span::styled(format!(" {marker} {text}{pad}"), cursor_style));
+        }
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(marker.to_string(), Style::default().fg(marker_fg)),
+            Span::raw(" "),
+        ];
+        spans.extend(pieces.into_iter().map(|(text, dim)| {
+            Span::styled(
+                text,
+                Style::default().fg(if dim { dim_fg } else { file_fg }),
+            )
+        }));
+        Line::from(spans)
+    };
+    // The rows with their headers, where the cursor's row is, and whether
+    // the line above it is a header, to be kept in sight with it.
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_line = None;
-    for group in Group::ALL {
-        let rows: Vec<(usize, &crate::git_diff::ChangeRow)> = changes
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.group == group)
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
+    let mut header_above_cursor = false;
+    let offset_cell = match &changes.commit {
+        Some(view) => &view.offset,
+        None => &changes.offset,
+    };
+    if let Some(view) = &changes.commit {
+        // An unpushed commit entered: its hash and subject as the header,
+        // then `..` and the files it changed.
+        let commit = &view.commit;
+        let count = view.file_list().len();
+        let header = format!(" {} {}", commit.short, commit.subject);
         lines.push(Line::from(Span::styled(
-            fit_name(&format!(" {} ({})", group.title(), rows.len()), width),
-            Style::default()
-                .fg(SORT_INDICATOR_FG)
-                .add_modifier(Modifier::BOLD),
+            fit_name(&header, width),
+            header_style,
         )));
-        for (idx, row) in rows {
-            let is_cursor = idx == changes.selected;
-            if is_cursor {
-                cursor_line = Some(lines.len());
-            }
-            // " M " before the path.
-            let pieces = fit_pieces_tail(change_row_pieces(row), width.saturating_sub(3));
-            let used: usize = 3 + pieces.iter().map(|(text, _)| text.width()).sum::<usize>();
-            let pad = " ".repeat(width.saturating_sub(used));
-            let line = if is_cursor && is_active {
-                let style = if classic_style {
-                    Style::default()
-                        .bg(classic::HIGHLIGHT_BG)
-                        .fg(classic::HIGHLIGHT_FG)
-                } else {
-                    Style::default().bg(Color::Blue).fg(Color::White)
-                }
-                .add_modifier(Modifier::BOLD);
-                let text: String = pieces.into_iter().map(|(text, _)| text).collect();
-                Line::from(Span::styled(format!(" {} {text}{pad}", row.letter), style))
-            } else {
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(
-                        row.letter.to_string(),
-                        Style::default().fg(git_marker_fg(row.kind, classic_style)),
-                    ),
-                    Span::raw(" "),
-                ];
-                spans.extend(pieces.into_iter().map(|(text, dim)| {
-                    Span::styled(
-                        text,
-                        Style::default().fg(if dim { dim_fg } else { file_fg }),
-                    )
-                }));
-                Line::from(spans)
-            };
-            lines.push(line);
+        header_above_cursor = view.selected == 0;
+        cursor_line = Some(lines.len() + view.selected.min(count));
+        lines.push(row_line(
+            ' ',
+            file_fg,
+            vec![("..".to_string(), false)],
+            view.selected == 0,
+        ));
+        for (idx, file) in view.file_list().iter().enumerate() {
+            let pieces = fit_pieces_tail(
+                change_row_pieces(file.orig_path.as_deref(), &file.path),
+                width.saturating_sub(3),
+            );
+            lines.push(row_line(
+                file.letter,
+                git_marker_fg(file.kind, classic_style),
+                pieces,
+                view.selected == idx + 1,
+            ));
         }
-    }
-    if lines.is_empty() {
-        let note = if changes.is_waiting() {
-            " Reading\u{2026}"
-        } else {
-            " No changes"
+        let note = match &view.files {
+            None => Some(" Reading\u{2026}".to_string()),
+            Some(Err(err)) => Some(format!(" {err}")),
+            Some(Ok(files)) if files.is_empty() => Some(" No files changed".to_string()),
+            Some(Ok(_)) => None,
         };
-        lines.push(Line::from(Span::styled(note, Style::default().fg(dim_fg))));
+        if let Some(note) = note {
+            lines.push(Line::from(Span::styled(
+                fit_name(&note, width),
+                Style::default().fg(dim_fg),
+            )));
+        }
+    } else {
+        for group in Group::ALL {
+            let rows: Vec<(usize, &crate::git_diff::ChangeRow)> = changes
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.group == group)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            lines.push(Line::from(Span::styled(
+                fit_name(&format!(" {} ({})", group.title(), rows.len()), width),
+                header_style,
+            )));
+            for (n, (idx, row)) in rows.into_iter().enumerate() {
+                let is_cursor = idx == changes.selected;
+                if is_cursor {
+                    cursor_line = Some(lines.len());
+                    header_above_cursor = n == 0;
+                }
+                // " M " before the path.
+                let pieces = fit_pieces_tail(
+                    change_row_pieces(row.orig_path.as_deref(), &row.path),
+                    width.saturating_sub(3),
+                );
+                lines.push(row_line(
+                    row.letter,
+                    git_marker_fg(row.kind, classic_style),
+                    pieces,
+                    is_cursor,
+                ));
+            }
+        }
+        // The branch's commits not on origin yet, newest first: `▸`, the
+        // short hash dimmed and the subject, cut at its end.
+        if !changes.commits.is_empty() {
+            lines.push(Line::from(Span::styled(
+                fit_name(&format!(" Unpushed ({})", changes.commits.len()), width),
+                header_style,
+            )));
+            for (n, commit) in changes.commits.iter().enumerate() {
+                let is_cursor = changes.rows.len() + n == changes.selected;
+                if is_cursor {
+                    cursor_line = Some(lines.len());
+                    header_above_cursor = n == 0;
+                }
+                let pieces = fit_pieces_head(
+                    vec![
+                        (format!("{} ", commit.short), true),
+                        (commit.subject.clone(), false),
+                    ],
+                    width.saturating_sub(3),
+                );
+                lines.push(row_line('\u{25b8}', file_fg, pieces, is_cursor));
+            }
+        }
+        if lines.is_empty() {
+            let note = if changes.is_waiting() {
+                " Reading\u{2026}"
+            } else {
+                " No changes"
+            };
+            lines.push(Line::from(Span::styled(note, Style::default().fg(dim_fg))));
+        }
     }
 
     // Scrolled only as far as the cursor needs, its group's header kept in
     // sight above the group's first row.
     let height = usize::from(list_area.height);
-    let mut offset = changes.offset.get();
+    let mut offset = offset_cell.get();
     if let Some(at) = cursor_line {
-        let sel = changes.selected;
-        let first_in_group = sel == 0 || changes.rows[sel - 1].group != changes.rows[sel].group;
-        let top = if first_in_group { at - 1 } else { at };
+        let top = if header_above_cursor { at - 1 } else { at };
         if top < offset {
             offset = top;
         } else if at >= offset + height {
@@ -3401,7 +3515,7 @@ fn draw_changes_pane(
         }
     }
     offset = offset.min(lines.len().saturating_sub(height));
-    changes.offset.set(offset);
+    offset_cell.set(offset);
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
     frame.render_widget(Paragraph::new(shown), list_area);
 
@@ -3570,6 +3684,10 @@ fn draw_preview_pane(
     } = look;
     let title = match (source.selected_change_file(), source.selected_entry()) {
         (Some((file, _)), _) => file.to_string_lossy().to_string(),
+        // A file in an unpushed commit, where it is in the work tree.
+        (None, _) if let Some((file, _)) = source.selected_commit_file() => {
+            file.to_string_lossy().to_string()
+        }
         (None, Some(entry)) if entry.name != ".." => source
             .shown_path()
             .join(&entry.name)
@@ -3584,6 +3702,7 @@ fn draw_preview_pane(
             crate::git_diff::DiffKind::Worktree => "Diff",
             crate::git_diff::DiffKind::Head => "Diff with HEAD",
             crate::git_diff::DiffKind::Untracked => "New file",
+            crate::git_diff::DiffKind::Commit => "Commit diff",
         },
         _ => preview::compressed_kind(source).map_or("Preview", |kind| kind.view_label()),
     };
@@ -6819,6 +6938,98 @@ mod tests {
             text.lines().nth(1).unwrap().contains("Untracked (20)"),
             "{text}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unpushed_commits_are_listed_below_and_one_is_entered_like_a_directory() {
+        use crate::git::{Commit, Kind};
+        use crate::git_diff::CommitFile;
+        use crate::pane::CommitView;
+        use ratatui::backend::TestBackend;
+        let dir = std::env::temp_dir().join("pc_ui_unpushed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let commit = |short: &str, subject: &str| Commit {
+            hash: format!("{short}0000"),
+            short: short.into(),
+            parent: Some("p".into()),
+            subject: subject.into(),
+        };
+        // No working changes: just the commits.
+        let mut status = crate::git::parse_status(
+            b"# branch.oid abc\0# branch.head master\0# branch.upstream origin/master\0\
+# branch.ab +2 -0\0",
+        );
+        status.root = dir.join("myrepo");
+        status.unpushed = vec![
+            commit("d1cd579", "Short one"),
+            commit("8c6c905", "Colour files of similar languages alike"),
+        ];
+        let mut pane = Pane::new(dir.clone(), false).unwrap();
+        pane.git.set_view(&dir, status, "");
+        pane.open_changes();
+        let look = PaneLook {
+            classic_style: false,
+            show_totals: true,
+            show_headers: true,
+            show_git: true,
+            columns_width: u16::MAX,
+        };
+        let draw = |pane: &Pane| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 10)).unwrap();
+            let mut state = ListState::default();
+            terminal
+                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+        let text = draw(&pane);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("\u{2502} Unpushed (2)"), "{text}");
+        assert!(
+            lines[2].starts_with("\u{2502} \u{25b8} d1cd579 Short one"),
+            "{text}"
+        );
+        // A long subject keeps its start.
+        assert!(
+            lines[3].starts_with("\u{2502} \u{25b8} 8c6c905 Colour files of similar la\u{2026}"),
+            "{text}"
+        );
+        // No working changes: no "No changes" in the list (the status row
+        // still says the work tree has none).
+        assert_eq!(lines[4].trim_matches(['\u{2502}', ' ']), "", "{text}");
+        let changes = pane.changes.as_ref().unwrap();
+        assert_eq!(changes.selected_commit().unwrap().short, "d1cd579");
+        assert!(changes.selected_row().is_none());
+
+        // In it: the commit as the header, `..`, then its files.
+        let file = |letter, kind, path: &str, orig: Option<&str>| CommitFile {
+            path: path.into(),
+            orig_path: orig.map(String::from),
+            letter,
+            kind,
+        };
+        pane.changes.as_mut().unwrap().commit = Some(CommitView::with_files(
+            commit("d1cd579", "Short one"),
+            vec![
+                file('A', Kind::Added, "dir/b c.txt", None),
+                file('R', Kind::Renamed, "new.rs", Some("old.rs")),
+            ],
+        ));
+        let text = draw(&pane);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("\u{2502} d1cd579 Short one"), "{text}");
+        assert!(lines[2].starts_with("\u{2502}   .."), "{text}");
+        assert!(lines[3].starts_with("\u{2502} A dir/b c.txt"), "{text}");
+        assert!(
+            lines[4].starts_with("\u{2502} R old.rs \u{2192} new.rs"),
+            "{text}"
+        );
+        pane.move_to_bottom();
+        let changes = pane.changes.as_ref().unwrap();
+        assert_eq!(changes.selected_commit_file().unwrap().1.path, "new.rs");
+        assert!(changes.selected_row().is_none() && changes.selected_commit().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

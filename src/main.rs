@@ -2119,6 +2119,45 @@ mod tests {
     }
 
     #[test]
+    fn enter_goes_into_an_unpushed_commit_and_out_and_f3_still_closes_on_one() {
+        use git::test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_test_keys_unpushed";
+        let work = with_origin(name, &[("a.txt", "a\n")]);
+        push(&work);
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        let hash = commit_all(&work, "Add b");
+        std::fs::write(work.join("a.txt"), "dirty\n").unwrap();
+        let mut app = App::new().unwrap();
+        app.left = pane::Pane::new(work.clone(), false).unwrap();
+        app.active = app::Side::Left;
+        let fresh = git::query(&work).unwrap();
+        app.left
+            .git
+            .set_view(&work, (*fresh.status).clone(), &fresh.prefix);
+        ctrl(&mut app, 'g');
+        let changes = |app: &App| app.left.changes.as_ref().unwrap().selected;
+        assert_eq!(changes(&app), 0);
+        // F3 on the changed file, then down onto the commit: F3 closes.
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(changes(&app), 1);
+        press(&mut app, KeyCode::F(3));
+        assert!(!app.quick_view);
+        // Enter: into the commit; Enter on `..`: back, on it.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.left.changes.as_ref().unwrap().commit.is_some());
+        press(&mut app, KeyCode::Enter);
+        let view = app.left.changes.as_ref().unwrap();
+        assert!(view.commit.is_none());
+        assert_eq!(view.selected_commit().unwrap().hash, hash);
+        remove(name);
+    }
+
+    #[test]
     fn ctrl_f_on_the_preview_finds_in_it_and_on_the_listing_searches_names() {
         let (mut app, dir) = previewing("preview_find_keys", "kot pies\nKOT\nkot\n");
         ctrl(&mut app, 'f');

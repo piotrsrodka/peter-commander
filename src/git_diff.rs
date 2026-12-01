@@ -10,7 +10,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::git::{Kind, RepoStatus};
+use crate::git::{Commit, Kind, RepoStatus};
 
 /// The groups the Changes view lists, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,6 +114,110 @@ pub fn change_rows(status: &RepoStatus) -> Vec<ChangeRow> {
     groups.into_iter().flatten().collect()
 }
 
+/// A file an unpushed commit changed, as the Changes view lists it once
+/// the commit is entered: what the commit did to it against its first
+/// parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFile {
+    /// From the repo root, `/`-separated.
+    pub path: String,
+    /// Where a renamed or copied file came from.
+    pub orig_path: Option<String>,
+    /// M, A, D, R or C, as in the Changes view.
+    pub letter: char,
+    pub kind: Kind,
+}
+
+/// `git diff-tree -r -z --name-status` output, parsed: a status (`M`,
+/// `R100`…) then its path, NUL-separated — two paths, old then new, for a
+/// rename or a copy. Paths come as they are, spaces and all.
+pub fn parse_name_status(bytes: &[u8]) -> Vec<CommitFile> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut fields = text.split('\0').map(|field| field.trim_start_matches('\n'));
+    let mut files = Vec::new();
+    while let Some(code) = fields.next() {
+        let Some(first) = code.chars().next() else {
+            continue;
+        };
+        let (letter, kind) = letter_of(first);
+        let orig_path = if matches!(letter, 'R' | 'C') {
+            fields.next().map(String::from)
+        } else {
+            None
+        };
+        let Some(path) = fields.next().filter(|path| !path.is_empty()) else {
+            break;
+        };
+        files.push(CommitFile {
+            path: path.to_string(),
+            orig_path,
+            letter,
+            kind,
+        });
+    }
+    files
+}
+
+/// The revisions a commit's changes are between, for `git diff-tree`:
+/// its first parent and it (a merge's other parents aside), or for a root
+/// commit the commit alone with `--root`, against nothing.
+fn commit_revs(commit: &Commit) -> Vec<String> {
+    match &commit.parent {
+        Some(parent) => vec![parent.clone(), commit.hash.clone()],
+        None => vec!["--root".to_string(), commit.hash.clone()],
+    }
+}
+
+/// The files `commit` changed, from git — run off the UI thread (see
+/// `pane::CommitView`); git's message if it fails.
+pub fn commit_files(root: &Path, commit: &Commit) -> Result<Vec<CommitFile>, String> {
+    let mut args = words(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "-M",
+        "--name-status",
+        "--no-commit-id",
+    ]);
+    args.extend(commit_revs(commit));
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(&args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(match stderr.trim() {
+            "" => format!("git diff-tree failed ({})", output.status),
+            message => message.to_string(),
+        });
+    }
+    Ok(parse_name_status(&output.stdout))
+}
+
+/// The arguments to `git -C <root>` for the diff of `path` (and of where
+/// it was renamed from) in `commit`, against its first parent.
+pub fn commit_diff_args(commit: &Commit, path: &str, orig_path: Option<&str>) -> Vec<String> {
+    let mut args = words(&[
+        "-c",
+        "core.quotePath=false",
+        "diff-tree",
+        "-p",
+        "-M",
+        "--no-commit-id",
+        "--no-color",
+        "--no-ext-diff",
+    ]);
+    args.extend(commit_revs(commit));
+    args.push("--".into());
+    args.extend(orig_path.map(String::from));
+    args.push(path.to_string());
+    args
+}
+
 /// Which diff to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffKind {
@@ -125,6 +229,9 @@ pub enum DiffKind {
     Head,
     /// A new file, all of it added — read straight from the disk.
     Untracked,
+    /// What an unpushed commit (`DiffRequest::commit`) did to the file:
+    /// `git diff-tree -p` against its first parent.
+    Commit,
 }
 
 /// One diff to get: which, of what, in which repo.
@@ -137,6 +244,8 @@ pub struct DiffRequest {
     pub path: String,
     /// A rename's old path, so git shows it as one.
     pub orig_path: Option<String>,
+    /// The commit a `DiffKind::Commit` diff is of.
+    pub commit: Option<Commit>,
 }
 
 impl DiffRequest {
@@ -149,7 +258,8 @@ impl DiffRequest {
 
 /// The arguments to `git -C <root>` for `kind` of `path` (and of where it
 /// was renamed from). `None` for an untracked file, which git has no diff
-/// of: it's read from the disk instead.
+/// of: it's read from the disk instead — and for a commit's, which takes
+/// the commit (`commit_diff_args`).
 pub fn diff_args(kind: DiffKind, path: &str, orig_path: Option<&str>) -> Option<Vec<String>> {
     let mut args: Vec<String> = [
         "-c",
@@ -165,7 +275,7 @@ pub fn diff_args(kind: DiffKind, path: &str, orig_path: Option<&str>) -> Option<
         DiffKind::Staged => args.push("--cached".into()),
         DiffKind::Head => args.push("HEAD".into()),
         DiffKind::Worktree => {}
-        DiffKind::Untracked => return None,
+        DiffKind::Untracked | DiffKind::Commit => return None,
     }
     args.push("--".into());
     // The old path only where the rename is in what's compared: against
@@ -504,6 +614,13 @@ fn read_capped(read: impl std::io::Read, limit: usize) -> std::io::Result<(Vec<u
 /// an untracked file from the file itself. `git diff HEAD` in a repo with
 /// no commit yet fails: the index is all there is to compare with then.
 pub fn run(request: &DiffRequest) -> anyhow::Result<DiffText> {
+    if request.kind == DiffKind::Commit {
+        let Some(commit) = &request.commit else {
+            anyhow::bail!("no commit to show the diff of");
+        };
+        let args = commit_diff_args(commit, &request.path, request.orig_path.as_deref());
+        return run_git_diff(&request.root, &args);
+    }
     let Some(args) = diff_args(request.kind, &request.path, request.orig_path.as_deref()) else {
         // Only a regular file is read: a pipe would never end.
         let file = request.file();
@@ -880,6 +997,7 @@ index 1,2..0
             root: PathBuf::from("/r"),
             kind: DiffKind::Untracked,
             path: "newdir/".into(),
+            commit: None,
             orig_path: None,
         };
         assert_eq!(request.file(), Path::new("/r").join("newdir"));
@@ -899,5 +1017,155 @@ index 1,2..0
         assert!(!has_conflict_markers(&dir.join("missing.txt")));
         assert!(!has_conflict_markers(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_commits_files_come_with_their_letters_renames_and_copies() {
+        let output = "M\0src/a b.rs\0R087\0old name.txt\0nowa nazwa ż.txt\0\
+A\0dir/added.rs\0D\0gone.rs\0C100\0orig.rs\0copy.rs\0T\0link\0";
+        let files: Vec<(char, Kind, String, Option<String>)> = parse_name_status(output.as_bytes())
+            .into_iter()
+            .map(|file| (file.letter, file.kind, file.path, file.orig_path))
+            .collect();
+        let file = |letter, kind, path: &str, orig: Option<&str>| {
+            (letter, kind, path.to_string(), orig.map(String::from))
+        };
+        assert_eq!(
+            files,
+            [
+                file('M', Kind::Modified, "src/a b.rs", None),
+                file('R', Kind::Renamed, "nowa nazwa ż.txt", Some("old name.txt")),
+                file('A', Kind::Added, "dir/added.rs", None),
+                file('D', Kind::Deleted, "gone.rs", None),
+                file('C', Kind::Added, "copy.rs", Some("orig.rs")),
+                file('M', Kind::Modified, "link", None),
+            ]
+        );
+        assert!(parse_name_status(b"").is_empty());
+        // Cut short: what's whole is kept.
+        assert_eq!(parse_name_status(b"M\0a.rs\0R100\0old").len(), 1);
+    }
+
+    #[test]
+    fn a_commits_diff_is_against_its_first_parent_or_nothing() {
+        let commit = |parent: Option<&str>| Commit {
+            hash: "c1".into(),
+            short: "c1".into(),
+            parent: parent.map(String::from),
+            subject: "s".into(),
+        };
+        let args = |parent, orig| commit_diff_args(&commit(parent), "a b.rs", orig).join(" ");
+        let start =
+            "-c core.quotePath=false diff-tree -p -M --no-commit-id --no-color --no-ext-diff";
+        assert_eq!(args(Some("p1"), None), format!("{start} p1 c1 -- a b.rs"));
+        assert_eq!(
+            args(Some("p1"), Some("old.rs")),
+            format!("{start} p1 c1 -- old.rs a b.rs")
+        );
+        assert_eq!(args(None, None), format!("{start} --root c1 -- a b.rs"));
+    }
+
+    #[test]
+    fn a_real_commits_files_and_diffs_root_rename_and_merge() {
+        use crate::git::test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_git_diff_commit";
+        let work = with_origin(name, &[("old name.txt", "one\ntwo\nthree\n")]);
+        let commit_of = |hash: &str| {
+            let parents = git(&work, &["rev-list", "--parents", "-n", "1", hash]);
+            Commit {
+                hash: hash.to_string(),
+                short: hash[..7].to_string(),
+                parent: parents.split(' ').nth(1).map(String::from),
+                subject: String::new(),
+            }
+        };
+        // The root commit: everything added.
+        let root = git(&work, &["rev-parse", "HEAD"]);
+        let files = commit_files(&work, &commit_of(&root)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            (files[0].letter, files[0].path.as_str()),
+            ('A', "old name.txt")
+        );
+
+        // A rename to a unicode name with spaces, and a new file in a
+        // directory.
+        std::fs::rename(work.join("old name.txt"), work.join("nowa ż.txt")).unwrap();
+        std::fs::create_dir_all(work.join("dir")).unwrap();
+        std::fs::write(work.join("dir/new.rs"), "fn main() {}\n").unwrap();
+        let renamed = commit_of(&commit_all(&work, "rename"));
+        let files = commit_files(&work, &renamed).unwrap();
+        let listed: Vec<(char, &str, Option<&str>)> = files
+            .iter()
+            .map(|f| (f.letter, f.path.as_str(), f.orig_path.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ('A', "dir/new.rs", None),
+                ('R', "nowa ż.txt", Some("old name.txt"))
+            ]
+        );
+        let request = DiffRequest {
+            root: work.clone(),
+            kind: DiffKind::Commit,
+            path: "dir/new.rs".into(),
+            orig_path: None,
+            commit: Some(renamed.clone()),
+        };
+        let diff = run(&request).unwrap();
+        assert!(
+            diff.lines.iter().any(|l| l == "+fn main() {}"),
+            "{:?}",
+            diff.lines
+        );
+        assert!(
+            !diff.lines.iter().any(|l| l.starts_with(&renamed.hash)),
+            "no commit id"
+        );
+        let request = DiffRequest {
+            path: "nowa ż.txt".into(),
+            orig_path: Some("old name.txt".into()),
+            ..request
+        };
+        let diff = run(&request).unwrap();
+        assert!(
+            diff.lines.iter().any(|l| l == "rename to nowa ż.txt"),
+            "{:?}",
+            diff.lines
+        );
+
+        // A merge: its files are what it brought against its first parent.
+        let main = git(&work, &["symbolic-ref", "--short", "HEAD"]);
+        git(&work, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(work.join("side.txt"), "side\n").unwrap();
+        commit_all(&work, "side");
+        git(&work, &["checkout", "-q", &main]);
+        std::fs::write(work.join("main.txt"), "main\n").unwrap();
+        commit_all(&work, "main");
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "-q",
+                "--no-edit",
+                "--no-ff",
+                "side",
+            ],
+        );
+        let merge = commit_of(&git(&work, &["rev-parse", "HEAD"]));
+        let files = commit_files(&work, &merge).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["side.txt"]);
+        remove(name);
     }
 }

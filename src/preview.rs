@@ -531,18 +531,29 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
 }
 
 /// The diff F3 shows for what's under the pane's cursor, if it's one: a
-/// row of the Changes view, or in the listing a file git has as changed
+/// row of the Changes view or a file in a commit entered there, or in the listing a file git has as changed
 /// (against HEAD). A new file there, and anything unchanged, keeps the
 /// plain preview.
 pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
     let view = pane.git.view.as_ref()?;
-    if pane.in_changes() {
-        let row = pane.selected_change()?;
+    if let Some(changes) = &pane.changes {
+        // A file in an unpushed commit: what the commit did to it.
+        if let Some((commit, file)) = changes.selected_commit_file() {
+            return Some(DiffRequest {
+                root: view.status.root.clone(),
+                kind: DiffKind::Commit,
+                path: file.path.clone(),
+                orig_path: file.orig_path.clone(),
+                commit: Some(commit.clone()),
+            });
+        }
+        let row = changes.selected_row()?;
         return Some(DiffRequest {
             root: view.status.root.clone(),
             kind: row.diff_kind(),
             path: row.path.clone(),
             orig_path: row.orig_path.clone(),
+            commit: None,
         });
     }
     if pane.in_archive() {
@@ -566,6 +577,7 @@ pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
         kind: DiffKind::Head,
         path,
         orig_path,
+        commit: None,
     })
 }
 

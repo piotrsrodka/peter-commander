@@ -111,6 +111,22 @@ pub struct RepoStatus {
     pub changes: BTreeMap<String, Change>,
     /// Ignored paths, the same way (a whole ignored directory as `dir/`).
     pub ignored: BTreeSet<String>,
+    /// The branch's commits not on its upstream on origin yet, newest
+    /// first (see `unpushed`): empty without such an upstream.
+    pub unpushed: Vec<Commit>,
+}
+
+/// A commit, as the Changes view lists one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Commit {
+    pub hash: String,
+    /// The abbreviated hash, as git abbreviates it here.
+    pub short: String,
+    /// The first parent, which the commit's changes are against; `None`
+    /// for a root commit.
+    pub parent: Option<String>,
+    /// The first line of the message.
+    pub subject: String,
 }
 
 impl RepoStatus {
@@ -492,6 +508,67 @@ fn insert(changes: &mut BTreeMap<String, Change>, path: &str, change: Change) {
     }
 }
 
+/// The format `unpushed` asks `git log -z` for: hash, short hash,
+/// parents and subject, NUL-separated.
+const LOG_FORMAT: &str = "%H%x00%h%x00%P%x00%s";
+
+/// `git log -z --format=LOG_FORMAT` output, parsed: four NUL-separated
+/// fields a commit, and a NUL between commits — so fours all through. A
+/// root commit has no parents; a merge's first one is what counts.
+pub fn parse_log(bytes: &[u8]) -> Vec<Commit> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_suffix('\0').unwrap_or(&text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let fields: Vec<&str> = text.split('\0').collect();
+    let (commits, _) = fields.as_chunks::<4>();
+    commits
+        .iter()
+        .filter_map(|[hash, short, parents, subject]| {
+            // Anything git puts between commits besides the NUL.
+            let hash = hash.trim_matches('\n');
+            (!hash.is_empty()).then(|| Commit {
+                hash: hash.to_string(),
+                short: short.to_string(),
+                parent: parents
+                    .split(' ')
+                    .next()
+                    .filter(|p| !p.is_empty())
+                    .map(String::from),
+                subject: subject.trim_end_matches('\n').to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The commits of the branch `status` is on that its upstream doesn't
+/// have, newest first — only when that upstream is a branch of origin's
+/// that's here (its remote-tracking ref is). Never fetches: it's as of
+/// the last fetch or push. Git leaves the ahead count out when the
+/// remote-tracking ref is gone, so with none ahead nothing is asked; a
+/// local branch as the upstream isn't one of origin's.
+fn unpushed(dir: &Path, status: &RepoStatus) -> Vec<Commit> {
+    if status.ahead == 0 || !matches!(status.head, Head::Branch(_)) {
+        return Vec::new();
+    }
+    let Some(upstream) = run_git(dir, &["rev-parse", "--symbolic-full-name", "@{upstream}"]) else {
+        return Vec::new();
+    };
+    let upstream = String::from_utf8_lossy(&upstream).trim().to_string();
+    if !upstream.starts_with("refs/remotes/origin/") {
+        return Vec::new();
+    }
+    let range = format!("{upstream}..HEAD");
+    let format = format!("--format={LOG_FORMAT}");
+    run_git(
+        dir,
+        &["log", "-z", "--no-show-signature", &format, &range, "--"],
+    )
+    .map(|output| parse_log(&output))
+    .unwrap_or_default()
+}
+
 /// What `git rev-parse` says about a directory in a work tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevParse {
@@ -700,6 +777,7 @@ pub fn query(dir: &Path) -> Option<PaneGit> {
     };
     let mut status = parse_status(&output);
     status.root = rev.root;
+    status.unpushed = unpushed(dir, &status);
     // Which refs those are is only known now; a commit made meanwhile
     // changed the index and `logs/HEAD` too, looked at before.
     if let Some(common_dir) = &common_dir {
@@ -1512,5 +1590,177 @@ u UU N... 1 1 1 1 a b c d/y/conflict\0";
     #[test]
     fn a_program_that_isnt_there_cant_be_run() {
         assert!(!can_run("pc-test-no-such-program"));
+    }
+
+    #[test]
+    fn the_log_gives_hash_short_hash_first_parent_and_subject() {
+        // As `git log -z --format=LOG_FORMAT` gives it: a merge, a commit
+        // with a unicode subject, and a root commit (no parents).
+        let log = "m1\0m1s\0p1 p2\0Merge branch 'x'\0\
+c2\0c2s\0m0\0Zażółć… gęślą jaźń\0\
+r0\0r0s\0\0first\0";
+        let commits = parse_log(log.as_bytes());
+        let commit = |hash: &str, short: &str, parent: Option<&str>, subject: &str| Commit {
+            hash: hash.into(),
+            short: short.into(),
+            parent: parent.map(String::from),
+            subject: subject.into(),
+        };
+        assert_eq!(
+            commits,
+            [
+                commit("m1", "m1s", Some("p1"), "Merge branch 'x'"),
+                commit("c2", "c2s", Some("m0"), "Zażółć… gęślą jaźń"),
+                commit("r0", "r0s", None, "first"),
+            ]
+        );
+        // Without the last NUL, and nothing at all.
+        assert_eq!(parse_log(b"a\0b\0\0s").len(), 1);
+        assert!(parse_log(b"").is_empty());
+        assert!(parse_log(b"\n").is_empty());
+    }
+
+    #[test]
+    fn unpushed_commits_need_an_upstream_on_origin_that_is_here() {
+        use test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_git_unpushed";
+        let work = with_origin(name, &[("a.txt", "a\n")]);
+        // Never pushed: no upstream, no commits listed.
+        let unpushed = |work: &Path| query(work).unwrap().status.unpushed.clone();
+        assert!(unpushed(&work).is_empty());
+
+        push(&work);
+        assert!(unpushed(&work).is_empty(), "all pushed");
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        let older = commit_all(&work, "Add b");
+        std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+        let newer = commit_all(&work, "Zmień a… ż");
+        let listed = unpushed(&work);
+        let hashes: Vec<&str> = listed.iter().map(|c| c.hash.as_str()).collect();
+        assert_eq!(hashes, [newer.as_str(), older.as_str()], "newest first");
+        assert_eq!(listed[0].subject, "Zmień a… ż");
+        assert_eq!(listed[0].parent.as_deref(), Some(older.as_str()));
+        assert!(newer.starts_with(&listed[0].short));
+
+        // A detached HEAD has no branch to have pushed.
+        git(&work, &["checkout", "-q", "--detach"]);
+        assert!(unpushed(&work).is_empty(), "detached");
+        git(&work, &["checkout", "-q", "-"]);
+        assert_eq!(unpushed(&work).len(), 2);
+
+        // An upstream that's a local branch isn't origin's.
+        git(&work, &["branch", "-q", "local-base", "HEAD~2"]);
+        git(&work, &["branch", "-q", "--set-upstream-to=local-base"]);
+        assert!(unpushed(&work).is_empty(), "local upstream");
+
+        // Back on origin's; then that gone from here (pruned): nothing,
+        // and no error.
+        let branch = git(&work, &["symbolic-ref", "--short", "HEAD"]);
+        let tracking = format!("origin/{branch}");
+        git(&work, &["branch", "-q", "--set-upstream-to", &tracking]);
+        assert_eq!(unpushed(&work).len(), 2);
+        git(
+            &work,
+            &["update-ref", "-d", &format!("refs/remotes/{tracking}")],
+        );
+        let status = query(&work).unwrap().status;
+        assert_eq!(status.upstream.as_deref(), Some(tracking.as_str()));
+        assert!(status.unpushed.is_empty(), "tracking ref gone");
+        remove(name);
+    }
+}
+
+/// For tests elsewhere too: real repos made with git, each with a bare
+/// "origin" beside it, for what only git itself can tell.
+#[cfg(test)]
+pub mod test_repo {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// Whether git can be run here; a test without it says so and skips.
+    pub fn has_git() -> bool {
+        let found = super::available();
+        if !found {
+            eprintln!("skipped: no git in PATH");
+        }
+        found
+    }
+
+    /// Runs `git -C dir args`, its output trimmed; the test fails if git
+    /// does.
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Everything in the work tree committed as `message`, whoever the
+    /// user is and whatever their hooks and signing are; the new hash.
+    pub fn commit_all(dir: &Path, message: &str) -> String {
+        git(dir, &["add", "-A"]);
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A fresh `<temp>/<name>/work` repo with `files` in its first commit
+    /// and `<temp>/<name>/origin.git` as its origin, not pushed to yet (no
+    /// upstream). The work tree's path.
+    pub fn with_origin(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let base = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let origin = base.join("origin.git");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(&work, &["init", "-q"]);
+        // Byte for byte as written, on Windows too.
+        git(&work, &["config", "core.autocrlf", "false"]);
+        git(
+            &work,
+            &["remote", "add", "origin", &origin.to_string_lossy()],
+        );
+        for (path, text) in files {
+            let file = work.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        commit_all(&work, "first");
+        work
+    }
+
+    /// The branch pushed to origin, which becomes its upstream.
+    pub fn push(work: &Path) {
+        git(work, &["push", "-q", "-u", "origin", "HEAD"]);
+    }
+
+    /// `<temp>/<name>`, once a test is done with it.
+    pub fn remove(name: &str) {
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(name));
     }
 }

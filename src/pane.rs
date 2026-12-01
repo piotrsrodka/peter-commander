@@ -7,8 +7,8 @@ use std::time::SystemTime;
 use anyhow::Result;
 
 use crate::archive::{self, Archive};
-use crate::git::RepoStatus;
-use crate::git_diff::{self, ChangeRow, Group};
+use crate::git::{Commit, RepoStatus};
+use crate::git_diff::{self, ChangeRow, CommitFile, Group};
 
 /// Whether `path` counts as "executable" — the same thing Enter checks to
 /// decide whether to run it. On Unix this is the permission bit; Windows
@@ -216,13 +216,17 @@ impl Location {
 }
 
 /// Ctrl+G: the repo's changes listed in the pane instead of its directory,
-/// as VS Code's Source Control lists them (see `git_diff::change_rows`).
-/// The directory listing stays as it was behind it, cursor and all, for
-/// Esc to go back to.
+/// as VS Code's Source Control lists them (see `git_diff::change_rows`),
+/// then the branch's commits not pushed yet. A commit is entered like a
+/// directory (`CommitView`). The directory listing stays as it was behind
+/// it, cursor and all, for Esc to go back to.
 #[derive(Debug, Default)]
 pub struct ChangesView {
     pub rows: Vec<ChangeRow>,
-    /// Into `rows`; the group headers between them aren't rows.
+    /// The unpushed commits, newest first, listed after `rows`.
+    pub commits: Vec<Commit>,
+    /// Into `rows`, then on into `commits`; the group headers between
+    /// them aren't rows.
     pub selected: usize,
     /// The status the rows are from: a new one rebuilds them.
     built_from: Option<Arc<RepoStatus>>,
@@ -232,6 +236,8 @@ pub struct ChangesView {
     /// Where the cursor goes once a status asked after F2 comes: the file
     /// it staged or unstaged, in the group it went to.
     pub follow: Option<Follow>,
+    /// The commit entered, listed in place of all the above.
+    pub commit: Option<CommitView>,
 }
 
 /// A path for the Changes view's cursor to follow to its new row.
@@ -244,19 +250,114 @@ pub struct Follow {
     pub since: std::time::Instant,
 }
 
+/// An unpushed commit entered from the Changes view: `..` and then the
+/// files it changed, which git is asked for on a thread of its own. A
+/// commit never changes, so they're asked once.
+#[derive(Debug)]
+pub struct CommitView {
+    pub commit: Commit,
+    /// `None` while git is reading them; git's message if it failed.
+    pub files: Option<Result<Vec<CommitFile>, String>>,
+    reading: Option<std::thread::JoinHandle<Result<Vec<CommitFile>, String>>>,
+    /// 0 is `..`, then into `files`.
+    pub selected: usize,
+    /// As `ChangesView::offset`.
+    pub offset: std::cell::Cell<usize>,
+}
+
+impl CommitView {
+    fn new(commit: Commit, root: PathBuf) -> Self {
+        let asked = commit.clone();
+        let reading = std::thread::spawn(move || git_diff::commit_files(&root, &asked));
+        CommitView {
+            commit,
+            files: None,
+            reading: Some(reading),
+            selected: 0,
+            offset: Default::default(),
+        }
+    }
+
+    /// For tests: a commit entered whose files git has given already.
+    #[cfg(test)]
+    pub fn with_files(commit: Commit, files: Vec<CommitFile>) -> Self {
+        CommitView {
+            commit,
+            files: Some(Ok(files)),
+            reading: None,
+            selected: 0,
+            offset: Default::default(),
+        }
+    }
+
+    /// The files, once git has said (none if it failed).
+    pub fn file_list(&self) -> &[CommitFile] {
+        match &self.files {
+            Some(Ok(files)) => files,
+            _ => &[],
+        }
+    }
+
+    /// The file under the cursor; `None` on `..`.
+    pub fn selected_file(&self) -> Option<&CommitFile> {
+        self.file_list().get(self.selected.checked_sub(1)?)
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Takes in the files once git is done.
+    fn poll(&mut self) {
+        if let Some(reading) = self.reading.take_if(|reading| reading.is_finished()) {
+            self.files = Some(
+                reading
+                    .join()
+                    .unwrap_or_else(|_| Err("git diff-tree failed".to_string())),
+            );
+        }
+    }
+}
+
 impl ChangesView {
     /// Whether git has answered yet.
     pub fn is_waiting(&self) -> bool {
         self.built_from.is_none()
     }
 
+    /// The working-tree change under the cursor — none on a commit, or in
+    /// one: F2 and F8 never touch what a commit has.
     pub fn selected_row(&self) -> Option<&ChangeRow> {
+        if self.commit.is_some() {
+            return None;
+        }
         self.rows.get(self.selected)
     }
 
+    /// The unpushed commit under the cursor, in the list.
+    pub fn selected_commit(&self) -> Option<&Commit> {
+        if self.commit.is_some() {
+            return None;
+        }
+        self.commits
+            .get(self.selected.checked_sub(self.rows.len())?)
+    }
+
+    /// The file under the cursor in the commit entered, and the commit.
+    pub fn selected_commit_file(&self) -> Option<(&Commit, &CommitFile)> {
+        let view = self.commit.as_ref()?;
+        Some((&view.commit, view.selected_file()?))
+    }
+
+    /// The rows the cursor goes through: the changes and the commits.
+    fn len(&self) -> usize {
+        self.rows.len() + self.commits.len()
+    }
+
     /// The rows from `status`, unless they're from it already — the
-    /// cursor on the same path in the same group if it's still there,
-    /// else where it was.
+    /// cursor on the same path in the same group (or the same commit) if
+    /// it's still there, else where it was. A commit entered that's no
+    /// longer unpushed (pushed, amended) is left, back to the list.
     fn update(&mut self, status: &Arc<RepoStatus>) {
         if self
             .built_from
@@ -265,10 +366,12 @@ impl ChangesView {
         {
             return;
         }
-        let was = self.selected_row().map(|row| (row.group, row.path.clone()));
+        let was_row = self.selected_row().map(|row| (row.group, row.path.clone()));
+        let was_commit = self.selected_commit().map(|commit| commit.hash.clone());
         self.rows = git_diff::change_rows(status);
+        self.commits = status.unpushed.clone();
         self.built_from = Some(Arc::clone(status));
-        if let Some((group, path)) = was
+        if let Some((group, path)) = was_row
             && let Some(idx) = self
                 .rows
                 .iter()
@@ -276,7 +379,25 @@ impl ChangesView {
         {
             self.selected = idx;
         }
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        if let Some(hash) = was_commit {
+            self.select_commit(&hash);
+        }
+        let gone = self
+            .commit
+            .as_ref()
+            .is_some_and(|view| !self.commits.iter().any(|c| c.hash == view.commit.hash));
+        if gone {
+            self.commit = None;
+            self.selected = self.rows.len();
+        }
+        self.selected = self.selected.min(self.len().saturating_sub(1));
+    }
+
+    /// The cursor on the commit `hash`, if it's listed.
+    fn select_commit(&mut self, hash: &str) {
+        if let Some(idx) = self.commits.iter().position(|c| c.hash == hash) {
+            self.selected = self.rows.len() + idx;
+        }
     }
 
     /// The cursor on `path`'s row in `group` (or its first row, or where it
@@ -291,10 +412,46 @@ impl ChangesView {
         }
     }
 
-    /// Moves the cursor by `step` rows, held to the list.
+    /// Moves the cursor by `step` rows, held to the list (or to the
+    /// commit's `..` and files).
     fn step(&mut self, step: isize) {
-        let last = self.rows.len().saturating_sub(1);
+        if let Some(view) = &mut self.commit {
+            let last = view.file_list().len();
+            view.selected = view.selected.saturating_add_signed(step).min(last);
+            return;
+        }
+        let last = self.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(step).min(last);
+    }
+
+    /// The cursor on the first row.
+    fn cursor_to_top(&mut self) {
+        match &mut self.commit {
+            Some(view) => view.selected = 0,
+            None => self.selected = 0,
+        }
+    }
+
+    /// Enter on a commit: its files listed (`root` is the repo's top, for
+    /// git). `false` if the cursor isn't on one.
+    pub fn enter_commit(&mut self, root: &Path) -> bool {
+        let Some(commit) = self.selected_commit().cloned() else {
+            return false;
+        };
+        self.commit = Some(CommitView::new(commit, root.to_path_buf()));
+        true
+    }
+
+    /// `..` in a commit: back to the list, on that commit.
+    pub fn leave_commit(&mut self) {
+        if let Some(view) = self.commit.take() {
+            self.select_commit(&view.commit.hash);
+        }
+    }
+
+    /// Whether a commit's files are still being read.
+    pub fn is_reading_commit(&self) -> bool {
+        self.commit.as_ref().is_some_and(CommitView::is_reading)
     }
 }
 
@@ -452,6 +609,9 @@ impl Pane {
         let Some(changes) = &mut self.changes else {
             return false;
         };
+        if let Some(view) = &mut changes.commit {
+            view.poll();
+        }
         match &self.git.view {
             Some(view) => {
                 changes.update(&view.status);
@@ -513,6 +673,13 @@ impl Pane {
     pub fn selected_change_file(&self) -> Option<(PathBuf, Group)> {
         let row = self.selected_change()?;
         Some((self.repo_root()?.join(row.bare_path()), row.group))
+    }
+
+    /// Where the file under the cursor in an unpushed commit is in the
+    /// work tree (it may be gone, or another file now), and the commit.
+    pub fn selected_commit_file(&self) -> Option<(PathBuf, &Commit)> {
+        let (commit, file) = self.changes.as_ref()?.selected_commit_file()?;
+        Some((self.repo_root()?.join(&file.path), commit))
     }
 
     /// Lists the pane's place again. An archive that can't be read any more
@@ -1050,7 +1217,7 @@ impl Pane {
 
     pub fn move_to_top(&mut self) {
         if let Some(changes) = &mut self.changes {
-            changes.selected = 0;
+            changes.cursor_to_top();
             return;
         }
         self.selected = 0;

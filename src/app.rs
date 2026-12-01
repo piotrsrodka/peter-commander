@@ -395,8 +395,8 @@ pub struct PreviewFind {
 }
 
 /// What the quick view is of: a path, and in the Changes view the group its
-/// row is in.
-type PreviewKey = (PathBuf, Option<crate::git_diff::Group>);
+/// row is in, or the commit it's a file of.
+type PreviewKey = (PathBuf, Option<crate::git_diff::Group>, Option<String>);
 
 /// What the other pane showed before F4 put the editor there, brought back
 /// when it closes: typically F3's quick view of the same file, scrolled
@@ -1061,10 +1061,20 @@ impl App {
         }
 
         // The Changes view: Enter goes to the file, F3 shows its diff, F4
-        // edits it while it's there.
+        // edits it while it's there. Enter goes into an unpushed commit
+        // too, and on its `..` back out; F2 and F8 leave commits be.
         if let Some(changes) = &self.active_pane_ref().changes {
             match action {
-                Action::Open | Action::View | Action::Rename | Action::Delete => {
+                Action::Open => {
+                    return changes.selected_row().is_some()
+                        || changes.selected_commit().is_some()
+                        || changes.commit.is_some();
+                }
+                Action::View => {
+                    return changes.selected_row().is_some()
+                        || changes.selected_commit_file().is_some();
+                }
+                Action::Rename | Action::Delete => {
                     return changes.selected_row().is_some();
                 }
                 // Only where it does more than F8: deletes a file for good.
@@ -1075,9 +1085,8 @@ impl App {
                 }
                 Action::Edit => {
                     return self
-                        .active_pane_ref()
-                        .selected_change_file()
-                        .is_some_and(|(file, _)| file.is_file());
+                        .changes_file_to_edit()
+                        .is_some_and(|file| file.is_file());
                 }
                 _ => {}
             }
@@ -1688,9 +1697,12 @@ impl App {
         preview::cancel_diff_unless(diff.as_ref().filter(|_| self.quick_view));
         // In the Changes view a path can have two rows (staged, and
         // changed since), each with its own diff.
-        let target = match pane.selected_change_file() {
-            Some((file, group)) => Some((file, Some(group))),
-            None => target.map(|target| (target, None)),
+        // A file in an unpushed commit: the same path in another commit
+        // is another diff.
+        let target = match (pane.selected_change_file(), pane.selected_commit_file()) {
+            (Some((file, group)), _) => Some((file, Some(group), None)),
+            (None, Some((file, commit))) => Some((file, None, Some(commit.hash.clone()))),
+            (None, None) => target.map(|target| (target, None, None)),
         };
         if target != self.last_preview_target {
             self.preview_scroll = 0;
@@ -1766,9 +1778,16 @@ impl App {
         self.git_status && self.git_available
     }
 
-    /// Whether a `git status` is still running for either pane.
+    /// Whether a `git status` is still running for either pane, or the
+    /// files of a commit entered in its Changes view are being read.
     pub fn git_pending(&self) -> bool {
-        self.left.git.is_pending() || self.right.git.is_pending()
+        [&self.left, &self.right].into_iter().any(|pane| {
+            pane.git.is_pending()
+                || pane
+                    .changes
+                    .as_ref()
+                    .is_some_and(|changes| changes.is_reading_commit())
+        })
     }
 
     /// Each pane in a repo asks git again when git's own files changed
@@ -3492,7 +3511,9 @@ impl App {
     fn has_preview_subject(&self) -> bool {
         let pane = self.active_pane_ref();
         match &pane.changes {
-            Some(changes) => changes.selected_row().is_some(),
+            Some(changes) => {
+                changes.selected_row().is_some() || changes.selected_commit_file().is_some()
+            }
             None => pane.selected_entry().is_some(),
         }
     }
@@ -3526,14 +3547,36 @@ impl App {
     /// Enter in the Changes view: back to the listing, in the directory of
     /// the file under the cursor, on it. A deleted file's directory (or
     /// the nearest one still there) is shown, saying the file is gone.
+    /// An unpushed commit is entered instead, like a directory, and its
+    /// `..` goes back to the list; a file in it is gone to in the work
+    /// tree, as a changed one is.
     fn go_to_change(&mut self) {
+        let pane = self.active_pane();
+        let root = pane.repo_root().map(Path::to_path_buf);
+        if let (Some(changes), Some(root)) = (&mut pane.changes, &root) {
+            if changes
+                .commit
+                .as_ref()
+                .is_some_and(|view| view.selected == 0)
+            {
+                changes.leave_commit();
+                return;
+            }
+            if changes.enter_commit(root) {
+                return;
+            }
+        }
         let pane = self.active_pane_ref();
-        let (Some(row), Some(root)) = (pane.selected_change(), pane.repo_root()) else {
+        let in_commit = pane.changes.as_ref().and_then(|c| c.selected_commit_file());
+        let (shown, path) = match (pane.selected_change(), in_commit) {
+            (Some(row), _) => (row.path.clone(), row.bare_path().to_string()),
+            (None, Some((_, file))) => (file.path.clone(), file.path.clone()),
+            (None, None) => return,
+        };
+        let Some(root) = root else {
             return;
         };
-        let shown = row.path.clone();
-        let file = root.join(row.bare_path());
-        let root = root.to_path_buf();
+        let file = root.join(path);
         let exists = std::fs::symlink_metadata(&file).is_ok();
         let Some(mut dir) = file.parent().map(Path::to_path_buf) else {
             return;
@@ -3566,10 +3609,21 @@ impl App {
         }
     }
 
+    /// The file F4 edits in the Changes view: a changed one's, or for a
+    /// file in an unpushed commit, the one in the work tree now (it may
+    /// be gone, or changed since).
+    fn changes_file_to_edit(&self) -> Option<PathBuf> {
+        let pane = self.active_pane_ref();
+        match pane.selected_change_file() {
+            Some((file, _)) => Some(file),
+            None => pane.selected_commit_file().map(|(file, _)| file),
+        }
+    }
+
     /// F4 in the Changes view: the file under the cursor in the editor,
     /// while there's one on disk.
     fn edit_change(&mut self) {
-        let Some((file, _)) = self.active_pane_ref().selected_change_file() else {
+        let Some(file) = self.changes_file_to_edit() else {
             return;
         };
         if !file.is_file() {
@@ -8663,5 +8717,147 @@ mod tests {
         app.scroll_preview_to_bottom();
         assert_eq!(app.preview_hex_top, (625 - 10) * 8);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The left pane's Changes view as git has it in `work` now.
+    fn changes_now(app: &mut App, work: &Path) {
+        let fresh = crate::git::query(work).expect("a repo");
+        if app.left.git.view.is_none() {
+            app.left
+                .git
+                .set_view(work, (*fresh.status).clone(), &fresh.prefix);
+        }
+        if app.left.changes.is_none() {
+            app.left.open_changes();
+        }
+        app.left.share_git(&fresh);
+    }
+
+    fn commit_subjects(app: &App) -> Vec<String> {
+        let changes = app.left.changes.as_ref().unwrap();
+        changes.commits.iter().map(|c| c.subject.clone()).collect()
+    }
+
+    #[test]
+    fn unpushed_commits_are_entered_listed_diffed_and_left_untouched() {
+        use crate::git::test_repo::*;
+        use crate::git_diff::DiffKind;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_test_changes_unpushed";
+        let work = with_origin(name, &[("a.txt", "a\n")]);
+        push(&work);
+        std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+        commit_all(&work, "Change a");
+        std::fs::write(work.join("b c ż.txt"), "new\n").unwrap();
+        let newest = commit_all(&work, "Add b");
+        std::fs::write(work.join("a.txt"), "dirty\n").unwrap();
+        let log_before = git(&work, &["log", "--format=%H"]);
+
+        let mut app = app_with_panes(&work, &work);
+        changes_now(&mut app, &work);
+        assert_eq!(change_rows(&app), ["Changes M a.txt"]);
+        assert_eq!(commit_subjects(&app), ["Add b", "Change a"]);
+
+        // On a commit: Enter goes in; F2, F3, F4 and F8 have nothing to do.
+        app.left.move_down();
+        let changes = app.left.changes.as_ref().unwrap();
+        assert_eq!(changes.selected_commit().unwrap().hash, newest);
+        assert!(app.action_enabled(Action::Open));
+        for action in [
+            Action::View,
+            Action::Edit,
+            Action::Rename,
+            Action::Delete,
+            Action::DeletePermanently,
+        ] {
+            assert!(!app.action_enabled(action), "{action:?}");
+            app.run_action(action).unwrap();
+            assert!(matches!(app.dialog, Dialog::None), "{action:?}");
+        }
+        assert!(!app.quick_view);
+
+        app.run_action(Action::Open).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while app.left.changes.as_ref().unwrap().is_reading_commit() {
+            assert!(std::time::Instant::now() < deadline, "git took too long");
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_git();
+        }
+        let view = app.left.changes.as_ref().unwrap().commit.as_ref().unwrap();
+        assert_eq!(view.commit.hash, newest);
+        let files: Vec<(char, &str)> = view
+            .file_list()
+            .iter()
+            .map(|f| (f.letter, f.path.as_str()))
+            .collect();
+        assert_eq!(files, [('A', "b c ż.txt")]);
+
+        // Its file: F3 shows what the commit did to it, F4 edits it as it
+        // is in the work tree; F2 and F8 still do nothing.
+        app.left.move_down();
+        let request = preview::diff_request(&app.left).unwrap();
+        assert_eq!(
+            (request.kind, request.path.as_str()),
+            (DiffKind::Commit, "b c ż.txt")
+        );
+        assert_eq!(request.commit.as_ref().unwrap().hash, newest);
+        assert!(app.action_enabled(Action::View));
+        assert!(app.action_enabled(Action::Edit));
+        for action in [Action::Rename, Action::Delete, Action::DeletePermanently] {
+            assert!(!app.action_enabled(action), "{action:?}");
+            app.run_action(action).unwrap();
+            assert!(matches!(app.dialog, Dialog::None), "{action:?}");
+        }
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view);
+        app.run_action(Action::View).unwrap();
+        assert!(!app.quick_view);
+
+        // A status coming meanwhile keeps the commit open.
+        changes_now(&mut app, &work);
+        assert!(app.left.changes.as_ref().unwrap().commit.is_some());
+
+        // `..` goes back to the list, on the commit.
+        app.left.move_to_top();
+        app.run_action(Action::Open).unwrap();
+        let changes = app.left.changes.as_ref().unwrap();
+        assert!(changes.commit.is_none());
+        assert_eq!(changes.selected_commit().unwrap().hash, newest);
+        assert!(app.left.in_changes());
+
+        // Nothing was touched.
+        assert_eq!(read(&work, "a.txt"), "dirty\n");
+        assert_eq!(git(&work, &["log", "--format=%H"]), log_before);
+
+        // Pushed while a commit is open: back to the list, which has none.
+        app.run_action(Action::Open).unwrap();
+        assert!(app.left.changes.as_ref().unwrap().commit.is_some());
+        push(&work);
+        changes_now(&mut app, &work);
+        let changes = app.left.changes.as_ref().unwrap();
+        assert!(changes.commit.is_none() && changes.commits.is_empty());
+        assert_eq!(change_rows(&app), ["Changes M a.txt"]);
+        remove(name);
+    }
+
+    #[test]
+    fn without_an_upstream_there_are_no_commits_and_a_clean_repo_has_no_changes() {
+        use crate::git::test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_test_changes_no_upstream";
+        let work = with_origin(name, &[("a.txt", "a\n")]);
+        std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+        commit_all(&work, "Change a");
+        let mut app = app_with_panes(&work, &work);
+        changes_now(&mut app, &work);
+        let changes = app.left.changes.as_ref().unwrap();
+        assert!(changes.rows.is_empty() && changes.commits.is_empty());
+        assert!(!changes.is_waiting());
+        assert!(!app.action_enabled(Action::Open));
+        remove(name);
     }
 }
