@@ -38,7 +38,9 @@ fn is_console_path(path: &Path) -> bool {
 pub struct Screen {
     card: File,
     vt: VtSwitch,
-    connector_id: u32,
+    /// Every monitor the CRTC drives: more than one when the console shows
+    /// the same picture on several (clone mode), and all must stay lit.
+    connector_ids: Vec<u32>,
     /// What the console had on the CRTC, put back on leaving.
     console_crtc: DrmModeCrtc,
     /// Our front buffer on the same CRTC, set again on coming back.
@@ -107,10 +109,10 @@ impl Screen {
         let mut screen = Screen {
             card,
             vt,
-            connector_id: output.connector_id,
+            connector_ids: output.connector_ids,
             console_crtc,
             // The actual mode setting: this CRTC, in this mode, scanning out
-            // this framebuffer (to this connector, added by `set_crtc`).
+            // this framebuffer (to these connectors, added by `set_crtc`).
             picture_crtc: DrmModeCrtc {
                 crtc_id: output.crtc_id,
                 fb_id: buffers[0].fb_id,
@@ -201,12 +203,13 @@ impl Screen {
         Ok(())
     }
 
-    /// SETCRTC with `crtc` driving our one connector — or none, for a
-    /// CRTC the console had switched off.
+    /// SETCRTC with `crtc` driving our connectors — or none, for a CRTC
+    /// the console had switched off. The kernel copies the array during
+    /// the call, and `self` keeps it alive until then.
     fn set_crtc(&self, mut crtc: DrmModeCrtc) -> Result<()> {
         if crtc.mode_valid != 0 {
-            crtc.set_connectors_ptr = &self.connector_id as *const u32 as u64;
-            crtc.count_connectors = 1;
+            crtc.set_connectors_ptr = self.connector_ids.as_ptr() as u64;
+            crtc.count_connectors = self.connector_ids.len() as u32;
         }
         ioctl(
             self.card.as_raw_fd(),
@@ -389,7 +392,9 @@ impl Drop for VtSwitch {
 
 /// A connected monitor: its preferred mode and the CRTC to drive it with.
 struct Output {
-    connector_id: u32,
+    /// The monitor, then any others the console shows the same picture on
+    /// with this CRTC (clone mode).
+    connector_ids: Vec<u32>,
     crtc_id: u32,
     mode: DrmModeModeinfo,
     /// Whether the console is showing on it right now.
@@ -401,7 +406,10 @@ struct Output {
 /// framebuffer can hold card0 early in boot), so try them all.
 fn find_output() -> Result<(File, Output)> {
     let mut dark = None;
-    for n in 0..16 {
+    for n in card_order(|n| {
+        std::fs::read_to_string(format!("/sys/class/drm/card{n}/device/boot_vga"))
+            .is_ok_and(|flag| flag.trim() == "1")
+    }) {
         let path = format!("/dev/dri/card{n}");
         let Ok(card) = OpenOptions::new().read(true).write(true).open(&path) else {
             continue;
@@ -414,6 +422,15 @@ fn find_output() -> Result<(File, Output)> {
         }
     }
     dark.context("no graphics card with a connected monitor in /dev/dri")
+}
+
+/// Cards 0..16, the one the firmware booted on first: with a monitor wired
+/// to two cards (say HDMI to one GPU, DisplayPort to the other) both may
+/// report it lit, and the console lives on the boot card.
+fn card_order(is_boot: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut cards: Vec<u32> = (0..16).collect();
+    cards.sort_by_key(|&n| !is_boot(n));
+    cards
 }
 
 /// Every DRM query is asked twice: first for the counts, then again with
@@ -437,14 +454,23 @@ fn connected_output(card: &File) -> Result<Option<Output>> {
     connectors.truncate(res.count_connectors as usize);
     crtcs.truncate(res.count_crtcs as usize);
 
+    let mut lit: Option<Output> = None;
     let mut dark = None;
+    // (connector, connected, CRTC through its current encoder) for every
+    // connector, to find all monitors sharing the lit one's CRTC.
+    let mut bindings = Vec::with_capacity(connectors.len());
     for &connector_id in &connectors {
         let mut conn = DrmModeGetConnector {
             connector_id,
             ..Default::default()
         };
         ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn, "GETCONNECTOR")?;
-        if conn.connection != DRM_MODE_CONNECTED || conn.count_modes == 0 {
+        let connected = conn.connection == DRM_MODE_CONNECTED;
+        // The CRTC the console is using for this monitor, reached through
+        // its current encoder.
+        let crtc_id = get_encoder(fd, conn.encoder_id).map_or(0, |enc| enc.crtc_id);
+        bindings.push((connector_id, connected, crtc_id));
+        if lit.is_some() || !connected || conn.count_modes == 0 {
             continue;
         }
         let mut modes = vec![DrmModeModeinfo::default(); conn.count_modes as usize];
@@ -468,17 +494,14 @@ fn connected_output(card: &File) -> Result<Option<Output>> {
             continue;
         };
 
-        // The CRTC the console is using for this monitor, reached through
-        // its current encoder.
-        if let Some(enc) = get_encoder(fd, conn.encoder_id)
-            && enc.crtc_id != 0
-        {
-            return Ok(Some(Output {
-                connector_id,
-                crtc_id: enc.crtc_id,
+        if crtc_id != 0 {
+            lit = Some(Output {
+                connector_ids: Vec::new(),
+                crtc_id,
                 mode,
                 lit: true,
-            }));
+            });
+            continue;
         }
         if dark.is_some() {
             continue;
@@ -497,14 +520,28 @@ fn connected_output(card: &File) -> Result<Option<Output>> {
         };
         if let Some(crtc_id) = pick_crtc(possible, &crtcs, free) {
             dark = Some(Output {
-                connector_id,
+                connector_ids: vec![connector_id],
                 crtc_id,
                 mode,
                 lit: false,
             });
         }
     }
+    if let Some(mut output) = lit {
+        output.connector_ids = connectors_on_crtc(&bindings, output.crtc_id);
+        return Ok(Some(output));
+    }
     Ok(dark)
+}
+
+/// The connected monitors in `bindings` — (connector, connected, CRTC) —
+/// that `crtc_id` drives, in order.
+fn connectors_on_crtc(bindings: &[(u32, bool, u32)], crtc_id: u32) -> Vec<u32> {
+    bindings
+        .iter()
+        .filter(|&&(_, connected, crtc)| connected && crtc == crtc_id)
+        .map(|&(id, _, _)| id)
+        .collect()
 }
 
 fn get_encoder(fd: i32, encoder_id: u32) -> Option<DrmModeGetEncoder> {
@@ -814,12 +851,38 @@ mod tests {
     }
 
     #[test]
+    fn card_order_puts_the_boot_card_first() {
+        let order = card_order(|n| n == 1);
+        assert_eq!(&order[..3], [1, 0, 2]);
+        assert_eq!(order.len(), 16);
+        assert_eq!(card_order(|_| false)[..2], [0, 1]);
+    }
+
+    #[test]
     fn pick_crtc_takes_a_free_possible_one() {
         let crtcs = [40, 41, 42];
         assert_eq!(pick_crtc(0b110, &crtcs, |_| true), Some(41));
         assert_eq!(pick_crtc(0b110, &crtcs, |id| id != 41), Some(42));
         assert_eq!(pick_crtc(0b001, &crtcs, |id| id != 40), None);
         assert_eq!(pick_crtc(0, &crtcs, |_| true), None);
+    }
+
+    #[test]
+    fn connectors_on_crtc_takes_every_connected_clone() {
+        // One monitor.
+        assert_eq!(connectors_on_crtc(&[(30, true, 40)], 40), [30]);
+        // Two on the same CRTC (clone mode), one on another, one unplugged
+        // but still bound, one dark.
+        let bindings = [
+            (30, true, 40),
+            (31, true, 41),
+            (32, false, 40),
+            (33, true, 40),
+            (34, true, 0),
+        ];
+        assert_eq!(connectors_on_crtc(&bindings, 40), [30, 33]);
+        assert_eq!(connectors_on_crtc(&bindings, 41), [31]);
+        assert_eq!(connectors_on_crtc(&bindings, 42), [] as [u32; 0]);
     }
 
     #[test]
@@ -868,8 +931,8 @@ mod tests {
         let (card, output) = find_output().unwrap();
         let show = |m: &DrmModeModeinfo| format!("{}x{}@{}", m.hdisplay, m.vdisplay, m.vrefresh);
         println!(
-            "connector {} crtc {} lit {} preferred {}",
-            output.connector_id,
+            "connectors {:?} crtc {} lit {} preferred {}",
+            output.connector_ids,
             output.crtc_id,
             output.lit,
             show(&output.mode)
