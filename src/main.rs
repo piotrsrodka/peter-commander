@@ -2754,6 +2754,11 @@ mod tests {
     fn a_file_replaced_by_another_one_is_noticed_and_saved_through_save_as() {
         let (mut app, dir) = editing_beside_a_list("outside_replace_edited");
         // Another program writes a new file over it, the way many save.
+        // On Windows a file is told by its creation time, which ticks only
+        // every ~16 ms: one made right after the first could share it.
+        if cfg!(windows) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         std::fs::write(dir.join("new.tmp"), "theirs, longer\n").unwrap();
         std::fs::rename(dir.join("new.tmp"), dir.join("a.txt")).unwrap();
         app.refresh_from_disk();
