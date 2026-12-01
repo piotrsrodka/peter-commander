@@ -132,10 +132,166 @@ mod engine {
     ) -> Option<&'a SyntaxReference> {
         let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
         set.find_syntax_by_extension(name)
+            .or_else(|| alias(name, extension).and_then(|ext| set.find_syntax_by_extension(ext)))
             .or_else(|| set.find_syntax_by_extension(name.trim_start_matches('.')))
             .or_else(|| extension.and_then(|ext| set.find_syntax_by_extension(ext)))
             .or_else(|| set.find_syntax_by_first_line(first_line))
             .filter(|syntax| syntax.name != "Plain Text")
+    }
+
+    /// Whole file names the bundled syntaxes don't know, and the extension
+    /// of a known syntax close enough to colour them.
+    const NAME_ALIASES: &[(&str, &str)] = &[
+        ("PKGBUILD", "sh"),
+        ("APKBUILD", "sh"),
+        (".zshrc", "sh"),
+        (".zshenv", "sh"),
+        (".zprofile", "sh"),
+        (".zlogin", "sh"),
+        (".envrc", "sh"),
+        (".env", "sh"),
+        (".gitignore", "sh"),
+        (".dockerignore", "sh"),
+        (".gitattributes", "sh"),
+        ("Dockerfile", "sh"),
+        ("Containerfile", "sh"),
+        ("CMakeLists.txt", "sh"),
+        ("justfile", "make"),
+        ("Justfile", "make"),
+        (".gitconfig", "properties"),
+        (".editorconfig", "properties"),
+        ("BUILD.bazel", "py"),
+        ("WORKSPACE", "py"),
+    ];
+
+    /// Extensions (in lower case) the bundled syntaxes don't know, and the
+    /// extension of a known syntax close enough to colour them: keywords
+    /// may be missed, but strings, comments and numbers come out right.
+    const EXTENSION_ALIASES: &[(&str, &str)] = &[
+        // JavaScript's relatives.
+        ("ts", "js"),
+        ("tsx", "js"),
+        ("mts", "js"),
+        ("cts", "js"),
+        ("jsx", "js"),
+        ("mjs", "js"),
+        ("cjs", "js"),
+        // Markup with embedded code: HTML colours its <script> and <style>.
+        ("vue", "html"),
+        ("svelte", "html"),
+        ("astro", "html"),
+        ("cshtml", "html"),
+        ("razor", "html"),
+        ("hbs", "html"),
+        ("handlebars", "html"),
+        ("mustache", "html"),
+        ("njk", "html"),
+        ("ejs", "html"),
+        ("liquid", "html"),
+        ("twig", "html"),
+        // XML in other clothes.
+        ("csproj", "xml"),
+        ("fsproj", "xml"),
+        ("vbproj", "xml"),
+        ("props", "xml"),
+        ("targets", "xml"),
+        ("nuspec", "xml"),
+        ("xaml", "xml"),
+        ("axaml", "xml"),
+        ("resx", "xml"),
+        ("config", "xml"),
+        ("manifest", "xml"),
+        ("plist", "xml"),
+        ("xul", "xml"),
+        ("wsdl", "xml"),
+        ("kml", "xml"),
+        ("gpx", "xml"),
+        ("xsl", "xml"),
+        // JSON with a different name.
+        ("json5", "json"),
+        ("jsonc", "json"),
+        ("jsonl", "json"),
+        ("ndjson", "json"),
+        ("geojson", "json"),
+        ("webmanifest", "json"),
+        ("ipynb", "json"),
+        ("har", "json"),
+        // key = value files, [sections] included.
+        ("toml", "properties"),
+        ("ini", "properties"),
+        ("cfg", "properties"),
+        ("conf", "properties"),
+        ("desktop", "properties"),
+        ("service", "properties"),
+        ("timer", "properties"),
+        ("socket", "properties"),
+        ("mount", "properties"),
+        // Stylesheets.
+        ("scss", "css"),
+        ("less", "css"),
+        ("pcss", "css"),
+        // C-like.
+        ("cu", "cpp"),
+        ("cuh", "cpp"),
+        ("ino", "cpp"),
+        ("glsl", "cpp"),
+        ("vert", "cpp"),
+        ("frag", "cpp"),
+        ("hlsl", "cpp"),
+        ("kt", "java"),
+        ("kts", "java"),
+        ("dart", "java"),
+        ("swift", "java"),
+        ("zig", "rs"),
+        ("ron", "rs"),
+        // F# is a child of OCaml.
+        ("fs", "ml"),
+        ("fsi", "ml"),
+        ("fsx", "ml"),
+        // Shell-like.
+        ("ps1", "sh"),
+        ("psm1", "sh"),
+        ("dockerfile", "sh"),
+        ("cmake", "sh"),
+        ("ebuild", "sh"),
+        ("env", "sh"),
+        // Python-like.
+        ("bzl", "py"),
+        ("star", "py"),
+        ("gd", "py"),
+        ("nim", "py"),
+        ("jl", "py"),
+        // Ruby-like.
+        ("ex", "rb"),
+        ("exs", "rb"),
+        ("cr", "rb"),
+        // Lisps.
+        ("rkt", "lisp"),
+        ("fnl", "lisp"),
+        ("cljs", "clj"),
+        ("cljc", "clj"),
+        ("edn", "clj"),
+        // Others.
+        ("mdx", "md"),
+        ("qmd", "md"),
+        ("rmd", "md"),
+        ("psql", "sql"),
+        ("pgsql", "sql"),
+        ("mysql", "sql"),
+        ("just", "make"),
+    ];
+
+    /// The extension of a known syntax that a file the bundled syntaxes
+    /// don't recognise can borrow: by its whole name, else its extension.
+    fn alias(name: &str, extension: Option<&str>) -> Option<&'static str> {
+        let by_name = NAME_ALIASES.iter().find(|(alias, _)| *alias == name);
+        let by_extension = || {
+            let extension = extension?.to_ascii_lowercase();
+            EXTENSION_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == extension)
+        };
+        by_name.or_else(by_extension).map(|(_, target)| *target)
     }
 
     /// Scope prefixes and what they make a stretch of text; the first that
@@ -517,6 +673,44 @@ mod engine {
             assert_eq!(syntax_for("notes.txt", ""), None);
             assert_eq!(syntax_for("README", "hello"), None);
             assert_eq!(syntax_for("x.unknownext", "plain"), None);
+        }
+
+        #[test]
+        fn similar_languages_borrow_a_known_syntax() {
+            assert_eq!(syntax_for("app.ts", "").as_deref(), Some("JavaScript"));
+            assert_eq!(syntax_for("App.Vue", "").as_deref(), Some("HTML"));
+            assert_eq!(
+                syntax_for("Cargo.toml", "").as_deref(),
+                Some("Java Properties")
+            );
+            assert_eq!(syntax_for("App.csproj", "").as_deref(), Some("XML"));
+            assert_eq!(syntax_for("Program.fs", "").as_deref(), Some("OCaml"));
+            assert_eq!(
+                syntax_for("PKGBUILD", "").as_deref(),
+                Some("Bourne Again Shell (bash)")
+            );
+            assert_eq!(
+                syntax_for("CMakeLists.txt", "").as_deref(),
+                Some("Bourne Again Shell (bash)")
+            );
+        }
+
+        #[test]
+        fn aliases_point_at_known_syntaxes_and_never_shadow_one() {
+            let set = syntaxes();
+            for (alias, target) in NAME_ALIASES.iter().chain(EXTENSION_ALIASES) {
+                assert!(
+                    set.find_syntax_by_extension(target).is_some(),
+                    "{alias} borrows unknown {target}"
+                );
+                assert!(
+                    set.find_syntax_by_extension(alias).is_none(),
+                    "{alias} is known already"
+                );
+            }
+            for (alias, _) in EXTENSION_ALIASES {
+                assert_eq!(*alias, alias.to_ascii_lowercase(), "{alias}");
+            }
         }
 
         fn scopes(names: &[&str]) -> Vec<Scope> {
