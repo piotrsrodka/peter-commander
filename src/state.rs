@@ -107,6 +107,35 @@ pub fn save_pack_format(label: &str) {
     let _ = fs::write(path, format!("{label}\n"));
 }
 
+fn split_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("split"))
+}
+
+/// The left side's share of the panes' width, in per-mille, as the divider
+/// was last dragged to — in a file of its own, like the Pack format:
+/// `settings` holds only on/off switches. `None` if missing, unreadable or
+/// out of range.
+pub fn load_split() -> Option<u16> {
+    parse_split(&fs::read_to_string(split_file()?).ok()?)
+}
+
+fn parse_split(contents: &str) -> Option<u16> {
+    contents
+        .trim()
+        .parse()
+        .ok()
+        .filter(|permille| (1..1000).contains(permille))
+}
+
+pub fn save_split(permille: u16) {
+    let Some(path) = split_file() else { return };
+    let Some(parent) = path.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _ = fs::write(path, format!("{permille}\n"));
+}
+
 fn settings_file() -> Option<PathBuf> {
     Some(config_dir()?.join("settings"))
 }
@@ -194,6 +223,14 @@ mod tests {
         );
         assert_eq!(parse_sorts("size false\n"), None);
         assert_eq!(parse_sorts("bogus false\nname true\n"), None);
+    }
+
+    #[test]
+    fn parses_the_split_and_rejects_garbage() {
+        assert_eq!(parse_split("620\n"), Some(620));
+        assert_eq!(parse_split("0"), None);
+        assert_eq!(parse_split("1000"), None);
+        assert_eq!(parse_split("wide"), None);
     }
 
     #[test]

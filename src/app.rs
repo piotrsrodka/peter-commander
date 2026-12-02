@@ -60,6 +60,9 @@ const INDEX_GRACE: Duration = Duration::from_millis(30);
 /// How long a flash message (`App::flash`) stays on the screen.
 pub const FLASH_FOR: Duration = Duration::from_secs(2);
 
+/// `App::split` for two sides of equal width.
+pub const EQUAL_SPLIT: u16 = 500;
+
 /// What a click lands on in a dialog: one of its buttons (by position in
 /// the button row, left to right), its text field, a choice of a radio row
 /// (Pack's format, by position) or one side of a settings switch; in the
@@ -767,6 +770,20 @@ pub struct App {
     /// preview, whichever is showing), used to hit-test mouse events.
     pub left_pane_area: Rect,
     pub right_pane_area: Rect,
+    /// The left side's share of the panes' width, in per-mille
+    /// (`EQUAL_SPLIT` for 50/50), as the divider between them was dragged
+    /// to: kept as a share so a resized terminal scales it. The drawing
+    /// holds each side to its minimum width (see `ui::split_panes`).
+    pub split: u16,
+    /// The divider between the two sides in the last drawn frame — the
+    /// left side's right border and the right side's left one — where a
+    /// press starts dragging it. Empty when there's nothing to drag (a
+    /// full-screen editor, a screen too narrow).
+    pub split_handle: Rect,
+    /// While the divider is being dragged: how far right of the left
+    /// side's right border the press was (0 on it, 1 on the right side's
+    /// left one), so the divider doesn't jump a cell when the drag starts.
+    pub split_drag: Option<u16>,
     /// Clickable regions of the last drawn F-key bar: each tile's screen
     /// area paired with the action pressing that F-key would run (`None`
     /// for F9, which opens the menu instead of running an action).
@@ -1020,6 +1037,13 @@ impl App {
             right_list_state: ListState::default(),
             left_pane_area: Rect::default(),
             right_pane_area: Rect::default(),
+            split: if editor_only {
+                EQUAL_SPLIT
+            } else {
+                state::load_split().unwrap_or(EQUAL_SPLIT)
+            },
+            split_handle: Rect::default(),
+            split_drag: None,
             fn_key_tiles: Vec::new(),
             menu_bar_tiles: Vec::new(),
             menu_item_tiles: Vec::new(),
@@ -1054,6 +1078,15 @@ impl App {
             (self.left.sort_key, self.left.sort_reversed),
             (self.right.sort_key, self.right.sort_reversed),
         );
+    }
+
+    /// The divider between the two sides moved to `permille` of the
+    /// panes' width for the left one, kept for the next start.
+    pub fn set_split(&mut self, permille: u16) {
+        self.split = permille;
+        if !self.editor_only {
+            state::save_split(permille);
+        }
     }
 
     /// Restores each pane's sort from last session.
@@ -1248,6 +1281,7 @@ impl App {
                     | Action::FindNext
                     | Action::Help
                     | Action::Settings
+                    | Action::EqualPanes
                     | Action::About
                     | Action::ShowLogs
                     | Action::Quit
@@ -1323,6 +1357,11 @@ impl App {
             Action::RenameSelected => self.active_pane_ref().marked.len() >= 2,
             Action::ShowProgress => self.job.is_some(),
             Action::HexView => self.preview_hex_switchable(),
+            // Only where there's something it wraps: the quick view or the
+            // editor (the setting is kept for them either way).
+            Action::WrapLines => self.quick_view || self.editor.is_some(),
+            // `pce` has no panes.
+            Action::EqualPanes => !self.editor_only && self.split != EQUAL_SPLIT,
             Action::Separator => false,
             Action::Save
             | Action::SaveAs
@@ -1341,7 +1380,6 @@ impl App {
             | Action::SortBySize
             | Action::SortByDate
             | Action::Help
-            | Action::WrapLines
             | Action::Settings
             | Action::About
             | Action::ShowTerminal
@@ -2749,13 +2787,12 @@ impl App {
     }
 
     /// The menu bar as it is now: with the Edit menu while editing (the
-    /// usual one while the file list has the keyboard), Wrap Lines in
-    /// Options while the quick view is open.
+    /// usual one while the file list has the keyboard).
     pub fn menu_bar(&self) -> &'static [MenuCategory] {
         if self.editor_only {
             return menu::PCE_MENU_BAR;
         }
-        menu::menu_bar(self.editor_has_focus(), self.quick_view)
+        menu::menu_bar(self.editor_has_focus())
     }
 
     /// The menu category whose title starts with `letter` (case
@@ -2977,6 +3014,7 @@ impl App {
             Action::Close => self.close_editor(),
             Action::WrapLines => self.toggle_wrap_lines(),
             Action::HexView => self.toggle_preview_hex(),
+            Action::EqualPanes => self.set_split(EQUAL_SPLIT),
             Action::SelectAll => self.apply_to_editor(EditorCommand::SelectAll),
             Action::Find => self.apply_to_editor(EditorCommand::Find),
             Action::FindNext => self.apply_to_editor(EditorCommand::FindNext),
@@ -5650,6 +5688,7 @@ fn existing_destinations(items: &[(String, PathBuf)], dest_dir: &Path) -> Vec<St
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

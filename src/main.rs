@@ -898,9 +898,14 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         || app.dialog_is_settings()
         || !matches!(app.dialog, Dialog::None)
     {
+        end_split_drag(app);
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             click_dialog(app, Position::new(mouse.column, mouse.row))?;
         }
+        return Ok(());
+    }
+
+    if drag_split(app, mouse) {
         return Ok(());
     }
 
@@ -959,6 +964,51 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// The divider between the two sides (see `App::split_handle`): a press on
+/// it takes hold of it, a drag moves it, drawn as it goes, and letting go
+/// keeps it there for the next start. Returns whether the event was the
+/// divider's — then it does nothing else (no row gets picked).
+fn drag_split(app: &mut App, mouse: MouseEvent) -> bool {
+    let pos = Position::new(mouse.column, mouse.row);
+    match (mouse.kind, app.split_drag) {
+        (MouseEventKind::Drag(MouseButton::Left), Some(grab)) => {
+            let (left, right) = (app.left_pane_area, app.right_pane_area);
+            let panes = ratatui::layout::Rect {
+                width: left.width + right.width,
+                ..left
+            };
+            let border = mouse.column.saturating_sub(grab);
+            app.split = ui::split_at(panes, border);
+            true
+        }
+        (MouseEventKind::Up(_), Some(_)) => {
+            end_split_drag(app);
+            true
+        }
+        (MouseEventKind::Down(MouseButton::Left), None)
+            if !app.menu_open && app.split_handle.contains(pos) =>
+        {
+            app.split_drag = Some(mouse.column - app.split_handle.x);
+            app.last_click = None;
+            true
+        }
+        // A press without the release before it (let go outside the
+        // window): the drag ended there.
+        (MouseEventKind::Down(_), Some(_)) => {
+            end_split_drag(app);
+            false
+        }
+        _ => app.split_drag.is_some(),
+    }
+}
+
+/// Lets go of the divider, if it's held, keeping where it went.
+fn end_split_drag(app: &mut App) {
+    if app.split_drag.take().is_some() {
+        app.set_split(app.split);
+    }
 }
 
 /// Two clicks on the same row of a pane this close together are a double
@@ -1687,6 +1737,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -3436,6 +3487,10 @@ mod tests {
             .flat_map(|c| c.items.iter().copied())
             .collect();
         assert!(!items.contains(&Action::ShowLogs) && items.contains(&Action::SaveAs));
+        // Options as everywhere, with no panes or quick view to act on.
+        app.split = 300;
+        assert!(app.action_enabled(Action::Settings) && app.action_enabled(Action::WrapLines));
+        assert!(!app.action_enabled(Action::HexView) && !app.action_enabled(Action::EqualPanes));
         typed(&mut app, "Fix the thing");
         ctrl(&mut app, 's');
         press(&mut app, KeyCode::Esc);
@@ -4422,6 +4477,200 @@ mod tests {
         assert!(!app.list_focus);
         let editor = app.editor.as_ref().unwrap();
         assert!(editor.is_modified() && editor.file_name() == "a.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The screen's text, row by row.
+    fn screen_rows(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dragging_the_divider_moves_it_and_keeps_it_for_the_next_start() {
+        let config = std::env::temp_dir().join(format!("pc_test_split_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(&config).unwrap();
+        state::test_dir::set(Some(config.clone()));
+        let (mut app, dir) = app_on_a_long_list("drag_split");
+        app.active = app::Side::Right;
+        let (left_selected, right_selected) = (app.left.selected, app.right.selected);
+        draw_screen(&mut app);
+        let handle = app.split_handle;
+        assert_eq!((handle.x, handle.width), (39, 2));
+        assert_eq!(app.left_pane_area.width, 40);
+
+        // Pressed on a row's height: no row picked, no focus moved.
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        mouse(&mut app, down, 39, 5);
+        assert_eq!(
+            (app.left.selected, app.right.selected),
+            (left_selected, right_selected)
+        );
+        assert_eq!(app.active, app::Side::Right);
+        mouse(&mut app, drag, 55, 6);
+        draw_screen(&mut app);
+        // The left side's border went where the pointer is, drawn live.
+        assert_eq!(app.left_pane_area.width, 56);
+        assert_eq!(app.right_pane_area.x, 56);
+        assert!(!config.join("split").exists(), "saved on release");
+        mouse(&mut app, up, 55, 6);
+        assert_eq!(app.split_drag, None);
+        let saved = std::fs::read_to_string(config.join("split")).unwrap();
+        assert_eq!(saved.trim(), app.split.to_string());
+        assert_eq!(App::new().unwrap().split, app.split);
+
+        // Grabbed by the right side's border: no jump on the press.
+        draw_screen(&mut app);
+        mouse(&mut app, down, 56, 3);
+        mouse(&mut app, drag, 56, 3);
+        mouse(&mut app, up, 56, 3);
+        draw_screen(&mut app);
+        assert_eq!(app.left_pane_area.width, 56);
+
+        // Each side keeps its minimum width, however far the drag goes.
+        mouse(&mut app, down, 55, 3);
+        mouse(&mut app, drag, 2, 3);
+        draw_screen(&mut app);
+        assert_eq!(app.left_pane_area.width, ui::MIN_SIDE_WIDTH);
+        mouse(&mut app, drag, 79, 3);
+        draw_screen(&mut app);
+        assert_eq!(app.right_pane_area.width, ui::MIN_SIDE_WIDTH);
+        // Back to the middle: equal again, so Options > Equal Panes is greyed.
+        mouse(&mut app, drag, 39, 3);
+        mouse(&mut app, up, 39, 3);
+        assert_eq!(app.split, app::EQUAL_SPLIT);
+        assert!(!app.action_enabled(Action::EqualPanes));
+        // Options > Equal Panes is kept as well.
+        app.set_split(700);
+        app.run_action(Action::EqualPanes).unwrap();
+        let saved = std::fs::read_to_string(config.join("split")).unwrap();
+        assert_eq!(saved.trim(), "500");
+        assert_eq!(
+            (app.left.selected, app.right.selected),
+            (left_selected, right_selected)
+        );
+
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_divider_drags_beside_the_editor_without_selecting_text() {
+        let (mut app, dir) = editing_beside_a_list("drag_split_editor");
+        draw_screen(&mut app);
+        let cursor = app.editor.as_ref().unwrap().cursor();
+        assert_eq!(app.editor.as_ref().unwrap().selection(), None);
+        assert!(!app.list_focus);
+        let handle = app.split_handle;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            handle.x + 1,
+            4,
+        );
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 30, 4);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 30, 4);
+        let terminal = draw_screen(&mut app);
+        assert_eq!(app.left_pane_area.width, 30);
+        assert_eq!(app.editor_area, app.right_pane_area);
+        assert_eq!(app.editor.as_ref().unwrap().cursor(), cursor);
+        assert_eq!(app.editor.as_ref().unwrap().selection(), None);
+        assert!(!app.list_focus);
+        let rows = screen_rows(&terminal);
+        assert!(rows.iter().any(|row| row.contains("jeden")), "{rows:#?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_equal_panes_puts_the_divider_back_in_the_middle() {
+        let (mut app, dir) = editing_beside_a_list("equal_panes");
+        assert!(!app.action_enabled(Action::EqualPanes), "greyed when equal");
+        app.split = 700;
+        assert!(
+            app.action_enabled(Action::EqualPanes),
+            "with the editor's keyboard too"
+        );
+        app.run_action(Action::EqualPanes).unwrap();
+        assert_eq!(app.split, app::EQUAL_SPLIT);
+        assert!(!app.action_enabled(Action::EqualPanes));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every side-by-side view, with either side at its narrowest.
+    #[test]
+    fn an_unequal_split_draws_every_side_by_side_view() {
+        let (mut app, dir) = app_on_a_long_list("split_views");
+        let narrow = ui::MIN_SIDE_WIDTH;
+        for split in [1, 999] {
+            app.split = split;
+            let (narrow_side, wide_side) = if split < 500 {
+                (app::Side::Left, app::Side::Right)
+            } else {
+                (app::Side::Right, app::Side::Left)
+            };
+            // Two listings: the wide one keeps its Date and Time columns.
+            let terminal = draw_screen(&mut app);
+            let rows = screen_rows(&terminal);
+            let (narrow_area, wide_area) = match narrow_side {
+                app::Side::Left => (app.left_pane_area, app.right_pane_area),
+                app::Side::Right => (app.right_pane_area, app.left_pane_area),
+            };
+            assert_eq!(narrow_area.width, narrow, "{rows:#?}");
+            assert_eq!(wide_area.width, 80 - narrow);
+            let wide_headers: Vec<_> = app
+                .pane_hits(wide_side)
+                .headers
+                .iter()
+                .map(|&(_, key)| key)
+                .collect();
+            assert!(wide_headers.contains(&pane::SortKey::Modified), "{rows:#?}");
+            let (_, _, text) = pane_row(&app, &terminal, narrow_side, 1);
+            assert!(text.contains("f0") || text.contains("sub"), "{text:?}");
+
+            // A listing beside the quick view, either way round.
+            app.active = wide_side;
+            press(&mut app, KeyCode::F(3));
+            assert!(app.quick_view);
+            let rows = screen_rows(&draw_screen(&mut app));
+            assert!(app.preview_visible_width > 0, "{rows:#?}");
+            press(&mut app, KeyCode::F(3));
+            app.active = narrow_side;
+            press(&mut app, KeyCode::F(3));
+            draw_screen(&mut app);
+            assert!(app.quick_view);
+            press(&mut app, KeyCode::Esc);
+            if app.quick_view {
+                press(&mut app, KeyCode::F(3));
+            }
+            assert!(!app.quick_view);
+
+            // The editor beside the listing, on either side.
+            for (list_side, editor_width) in [(narrow_side, 80 - narrow), (wide_side, narrow)] {
+                app.active = list_side;
+                let name = entry_index(app.pane_mut(list_side), "a.txt");
+                app.pane_mut(list_side).selected = name;
+                app.run_action(Action::Edit).unwrap();
+                assert!(app.editor.is_some());
+                let terminal = draw_screen(&mut app);
+                let rows = screen_rows(&terminal);
+                assert_eq!(app.editor_area.width, editor_width, "{rows:#?}");
+                let text = app.editor_text_area;
+                let first = &terminal.backend().buffer()[(text.x, text.y)];
+                assert_eq!(first.symbol(), "x", "{rows:#?}");
+                app.run_action(Action::Close).unwrap();
+                assert!(app.editor.is_none());
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -48,6 +48,9 @@ pub enum Action {
     /// Options > Hex View, with the quick view open: the file it shows as
     /// hex, or back (F3 with its keyboard).
     HexView,
+    /// Options > Equal Panes: the divider between the two sides back in
+    /// the middle, after a drag moved it.
+    EqualPanes,
     SelectAll,
     Find,
     FindNext,
@@ -95,6 +98,7 @@ impl Action {
             Action::Close => "Close",
             Action::WrapLines => "Wrap Lines",
             Action::HexView => "Hex View",
+            Action::EqualPanes => "Equal Panes",
             Action::SelectAll => "Select All",
             Action::Find => "Find...",
             Action::FindNext => "Find Next",
@@ -134,17 +138,20 @@ pub struct MenuCategory {
     pub items: &'static [Action],
 }
 
+/// Options, the same in every menu bar (with the panes, the quick view,
+/// the editor, and `pce`): Settings first, then the rest always in this
+/// order, grayed out where they do nothing (see `App::action_enabled`)
+/// instead of coming and going, so each item stays where the hand expects
+/// it.
 const OPTIONS: MenuCategory = MenuCategory {
     title: "Options",
-    items: &[Action::Settings],
-};
-
-/// Options while F3's quick view is open: Wrap Lines too, which it follows
-/// as the editor does (the editor has it in its own Edit menu), and Hex
-/// View, for the file it shows.
-const PREVIEW_OPTIONS: MenuCategory = MenuCategory {
-    title: "Options",
-    items: &[Action::WrapLines, Action::HexView, Action::Settings],
+    items: &[
+        Action::Settings,
+        Action::Separator,
+        Action::WrapLines,
+        Action::HexView,
+        Action::EqualPanes,
+    ],
 };
 
 const FILE: MenuCategory = MenuCategory {
@@ -198,10 +205,6 @@ const COMMAND: MenuCategory = MenuCategory {
 
 pub const MENU_BAR: &[MenuCategory] = &[FILE, OPTIONS, COMMAND];
 
-/// `MENU_BAR` with the quick view open: the same categories, so an index
-/// into one is good in the other.
-pub const PREVIEW_MENU_BAR: &[MenuCategory] = &[FILE, PREVIEW_OPTIONS, COMMAND];
-
 /// The menu bar while the built-in editor is open: only what makes sense
 /// there — the panes' items would act on the listing hidden behind it, so
 /// they aren't offered at all. Settings stays (its dialog works over the
@@ -251,14 +254,10 @@ pub const PCE_MENU_BAR: &[MenuCategory] = &[
     },
 ];
 
-/// The menu bar to show: `EDITOR_MENU_BAR` while the editor is open,
-/// `PREVIEW_MENU_BAR` while the quick view is.
-pub fn menu_bar(editing: bool, previewing: bool) -> &'static [MenuCategory] {
-    match (editing, previewing) {
-        (true, _) => EDITOR_MENU_BAR,
-        (false, true) => PREVIEW_MENU_BAR,
-        (false, false) => MENU_BAR,
-    }
+/// The menu bar to show: `EDITOR_MENU_BAR` while the editor has the
+/// keyboard, `MENU_BAR` otherwise.
+pub fn menu_bar(editing: bool) -> &'static [MenuCategory] {
+    if editing { EDITOR_MENU_BAR } else { MENU_BAR }
 }
 
 pub struct FnKey {
@@ -344,30 +343,36 @@ mod tests {
                 Action::Find,
                 Action::FindNext,
                 Action::Settings,
+                Action::WrapLines,
+                Action::HexView,
+                Action::EqualPanes,
                 Action::ShowLogs,
                 Action::About,
                 Action::Quit,
             ]
         );
         assert_eq!(Action::Close.shortcut(), Some("Esc"));
-        // Outside the editor, Wrap Lines is in Options only with the quick
-        // view open, the bar otherwise the same.
-        assert_eq!(MENU_BAR[1].items, [Action::Settings]);
-        assert_eq!(
-            PREVIEW_MENU_BAR[1].items,
-            [Action::WrapLines, Action::HexView, Action::Settings]
-        );
-        assert_eq!(MENU_BAR.len(), PREVIEW_MENU_BAR.len());
-        for (plain, preview) in MENU_BAR.iter().zip(PREVIEW_MENU_BAR) {
-            assert_eq!(plain.title, preview.title);
+        // Options is the same everywhere: Settings, a separator, the rest.
+        for bar in [MENU_BAR, EDITOR_MENU_BAR, PCE_MENU_BAR] {
+            let options = bar.iter().find(|c| c.title == "Options").unwrap();
+            assert_eq!(
+                options.items,
+                [
+                    Action::Settings,
+                    Action::Separator,
+                    Action::WrapLines,
+                    Action::HexView,
+                    Action::EqualPanes
+                ]
+            );
         }
-        assert_eq!(menu_bar(true, true)[1].title, "Edit");
+        assert_eq!(menu_bar(true)[1].title, "Edit");
         assert_eq!(Action::Quit.shortcut(), Some("F10"));
     }
 
     #[test]
     fn menu_titles_start_with_different_letters() {
-        for bar in [MENU_BAR, PREVIEW_MENU_BAR, EDITOR_MENU_BAR] {
+        for bar in [MENU_BAR, EDITOR_MENU_BAR, PCE_MENU_BAR] {
             let mut letters: Vec<char> = bar
                 .iter()
                 .map(|category| category.title.chars().next().unwrap())

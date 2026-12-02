@@ -10,7 +10,9 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap,
 };
 
-use crate::app::{App, ChangeConfirm, Dialog, DialogHit, DialogKind, PaneHits, SettingItem, Side};
+use crate::app::{
+    App, ChangeConfirm, Dialog, DialogHit, DialogKind, EQUAL_SPLIT, PaneHits, SettingItem, Side,
+};
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
 use crate::git;
@@ -94,6 +96,7 @@ fn draw_full_screen_editor(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.left_pane_area = Rect::default();
     app.right_pane_area = Rect::default();
+    app.split_handle = Rect::default();
     app.left_pane_hits = PaneHits::default();
     app.right_pane_hits = PaneHits::default();
     app.fn_key_tiles.clear();
@@ -223,6 +226,49 @@ impl PanelLayout {
     }
 }
 
+/// Narrowest a side may be dragged to: still the name column and the
+/// sizes in a listing, a few words a line in the quick view or the editor.
+pub const MIN_SIDE_WIDTH: u16 = 20;
+
+/// The panes' area split into the left and right sides, the left one
+/// taking `permille` of its width — held so each side keeps
+/// `MIN_SIDE_WIDTH`, and 50/50 on a screen too narrow for both to.
+/// `EQUAL_SPLIT` gives exactly what the panes always had.
+pub fn split_panes(area: Rect, permille: u16) -> (Rect, Rect) {
+    let too_narrow = area.width < 2 * MIN_SIDE_WIDTH;
+    let constraints = if permille == EQUAL_SPLIT || too_narrow {
+        [Constraint::Percentage(50), Constraint::Percentage(50)]
+    } else {
+        let left = (u32::from(area.width) * u32::from(permille) + 500) / 1000;
+        let left = (left as u16).clamp(MIN_SIDE_WIDTH, area.width - MIN_SIDE_WIDTH);
+        [Constraint::Length(left), Constraint::Fill(1)]
+    };
+    let sides = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+    (sides[0], sides[1])
+}
+
+/// The split that puts the left side's last column (its right border) at
+/// `column`, for a drag of the divider over panes in `area`: `EQUAL_SPLIT`
+/// where that's the middle, so the panes count as equal again.
+pub fn split_at(area: Rect, column: u16) -> u16 {
+    let width = u32::from(area.width.max(1));
+    let left = u32::from(column.saturating_sub(area.x)) + 1;
+    let permille = ((left * 1000 + width / 2) / width).clamp(1, 999) as u16;
+    let (equal, _) = split_panes(area, EQUAL_SPLIT);
+    // As drawn, held to the minimum widths.
+    let (left, _) = split_panes(area, permille);
+    if left.width == equal.width {
+        EQUAL_SPLIT
+    } else {
+        // The share that draws as that width, the same either way round.
+        let left = u32::from(left.width);
+        ((left * 1000 + width / 2) / width) as u16
+    }
+}
+
 /// Where `side`'s rows and headers are recorded.
 fn pane_hits_mut(app: &mut App, side: Side) -> &mut PaneHits {
     match side {
@@ -241,16 +287,30 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         app.menu_bar_tiles.clear();
     }
 
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(layout.panes);
+    let (left, right) = split_panes(layout.panes, app.split);
+    let panes = [left, right];
+    app.split_handle = if layout.panes.width >= 2 * MIN_SIDE_WIDTH {
+        Rect {
+            x: left.right() - 1,
+            width: 2,
+            ..left
+        }
+    } else {
+        Rect::default()
+    };
 
     // -2 for the pane's own top/bottom border, and 2 more for the divider +
     // status footer row when that's on (see `draw_pane`), so PgUp/PgDn page
     // by exactly what's actually visible in the file listing.
+    // Two listings of (nearly) the same width show the same columns; once
+    // the divider's been dragged off the middle each shows what fits it.
+    let shared_columns = left.width.abs_diff(right.width) <= 1;
     let mut look = PaneLook {
-        columns_width: panes[0].width.min(panes[1].width).saturating_sub(2),
+        columns_width: if shared_columns {
+            left.width.min(right.width).saturating_sub(2)
+        } else {
+            u16::MAX
+        },
         ..PaneLook::of(app)
     };
     // On a short screen the status row and the headers give their rows to
@@ -2078,12 +2138,16 @@ fn job_fraction(progress: &crate::job::Progress) -> f64 {
 }
 
 /// Short human-readable size for progress readouts, e.g. "1.5 GB".
+/// Decimal units, as disks and file managers count them: 1 KB is 1,000
+/// bytes, 1 MB 1,000,000.
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    // 999,960 B is "1.0 MB", not "1000.0 KB": a step up wherever the
+    // rounded value would reach 1000.
+    while (unit == 0 && value >= 1000.0 || unit > 0 && value >= 999.95) && unit < UNITS.len() - 1 {
+        value /= 1000.0;
         unit += 1;
     }
     if unit == 0 {
@@ -2625,7 +2689,7 @@ const TIME_PART_WIDTH: usize = 5;
 const SIZE_COLUMN_WIDTH: usize = 10;
 /// Above this, the size column shows megabytes instead of a raw byte count
 /// — a precise byte count stops being useful reading once it's this large.
-const SIZE_COLLAPSE_THRESHOLD: u64 = 100 * 1024 * 1024;
+const SIZE_COLLAPSE_THRESHOLD: u64 = 100_000_000;
 
 /// Inserts a comma every 3 digits, e.g. `1234567` -> `"1,234,567"`.
 fn with_thousands_separators(n: u64) -> String {
@@ -2642,11 +2706,12 @@ fn with_thousands_separators(n: u64) -> String {
 }
 
 /// Formats a file size for the listing: a comma-grouped byte count below
-/// `SIZE_COLLAPSE_THRESHOLD`, or a comma-grouped megabyte count above it —
+/// `SIZE_COLLAPSE_THRESHOLD`, or a comma-grouped megabyte count (decimal,
+/// as `human_bytes`: 1 MB is 1,000,000 bytes) above it —
 /// an exact byte count stops being readable/useful once a file is that big.
 fn format_size(bytes: u64) -> String {
     if bytes >= SIZE_COLLAPSE_THRESHOLD {
-        format!("{} MB", with_thousands_separators(bytes / (1024 * 1024)))
+        format!("{} MB", with_thousands_separators(bytes / 1_000_000))
     } else {
         with_thousands_separators(bytes)
     }
@@ -5513,7 +5578,56 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn the_split_holds_each_side_to_its_minimum_and_falls_back_on_a_narrow_screen() {
+        let area = Rect::new(0, 1, 81, 20);
+        // 50/50 is what it always was, the odd column included.
+        let equal = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        assert_eq!(split_panes(area, EQUAL_SPLIT), (equal[0], equal[1]));
+        let (left, right) = split_panes(area, 700);
+        assert_eq!((left.width, right.x, right.width), (57, 57, 24));
+        assert_eq!(split_panes(area, 1).0.width, MIN_SIDE_WIDTH);
+        assert_eq!(split_panes(area, 999).1.width, MIN_SIDE_WIDTH);
+        // Too narrow for both minimums: halves, whatever the split.
+        let tiny = Rect::new(0, 0, 2 * MIN_SIDE_WIDTH - 1, 5);
+        assert_eq!(split_panes(tiny, 900), split_panes(tiny, EQUAL_SPLIT));
+        let one = Rect::new(0, 0, 1, 1);
+        assert_eq!(split_panes(one, 900), split_panes(one, EQUAL_SPLIT));
+        // A drag's column turns into a share that draws its border there,
+        // and the middle into 50/50.
+        for column in MIN_SIDE_WIDTH - 1..area.width - MIN_SIDE_WIDTH {
+            let (left, _) = split_panes(area, split_at(area, column));
+            assert_eq!(left.right() - 1, column);
+        }
+        assert_eq!(split_at(area, equal[0].right() - 1), EQUAL_SPLIT);
+        assert_eq!(split_at(area, 0), split_at(area, MIN_SIDE_WIDTH - 1));
+    }
+
+    #[test]
+    fn a_tiny_screen_has_no_divider_to_drag() {
+        let mut app = App::new().unwrap();
+        app.split = 800;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.split_handle, Rect::default());
+        assert_eq!(app.left_pane_area.width, 15);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        // 80% would leave the right side 16 columns: held at 20.
+        assert_eq!(app.left_pane_area.width, 60);
+        assert_eq!(
+            app.split_handle,
+            Rect::new(59, app.left_pane_area.y, 2, app.left_pane_area.height)
+        );
+    }
 
     #[test]
     fn thousands_separators_are_inserted_every_3_digits() {
@@ -5528,14 +5642,30 @@ mod tests {
     fn size_below_threshold_shows_a_comma_grouped_byte_count() {
         assert_eq!(format_size(0), "0");
         assert_eq!(format_size(1_234_567), "1,234,567");
-        assert_eq!(format_size(SIZE_COLLAPSE_THRESHOLD - 1), "104,857,599");
+        assert_eq!(format_size(SIZE_COLLAPSE_THRESHOLD - 1), "99,999,999");
     }
 
     #[test]
     fn size_at_or_above_threshold_collapses_to_megabytes() {
         assert_eq!(format_size(SIZE_COLLAPSE_THRESHOLD), "100 MB");
-        assert_eq!(format_size(250 * 1024 * 1024), "250 MB");
-        assert_eq!(format_size(2_000 * 1024 * 1024), "2,000 MB");
+        assert_eq!(format_size(250_000_000), "250 MB");
+        assert_eq!(format_size(250 * 1024 * 1024), "262 MB");
+        assert_eq!(format_size(2_000_000_000), "2,000 MB");
+    }
+
+    #[test]
+    fn human_bytes_counts_in_thousands() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1000), "1.0 KB");
+        assert_eq!(human_bytes(1024), "1.0 KB");
+        assert_eq!(human_bytes(405_932), "405.9 KB");
+        assert_eq!(human_bytes(64 * 1024), "65.5 KB");
+        assert_eq!(human_bytes(999_949), "999.9 KB");
+        assert_eq!(human_bytes(999_960), "1.0 MB");
+        assert_eq!(human_bytes(1_500_000_000), "1.5 GB");
+        assert_eq!(human_bytes(2_000_000_000_000), "2.0 TB");
+        assert_eq!(human_bytes(5_000_000_000_000_000), "5000.0 TB");
     }
 
     #[test]
@@ -7728,8 +7858,10 @@ mod tests {
         }
         assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("line 5 "));
         app.open_menu_at(1);
-        assert_eq!(app.menu_bar()[1].items[0], Action::WrapLines);
+        assert_eq!(app.menu_bar()[1].items[2], Action::WrapLines);
         assert!(app.action_enabled(Action::WrapLines));
+        app.menu_down();
+        assert_eq!(app.menu_item, 2, "past the separator");
         app.confirm_menu_selection().unwrap();
         assert!(app.wrap_lines);
         let rows = rows_in(&mut app, RIGHT_INSIDE);
@@ -8018,34 +8150,66 @@ mod tests {
     }
 
     #[test]
-    fn wrap_lines_is_in_options_only_with_the_quick_view_open() {
+    fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
         let (mut app, dir) = editing_app("options_wrap", "x\n");
         app.editor = None;
+        let all = [
+            Action::Settings,
+            Action::Separator,
+            Action::WrapLines,
+            Action::HexView,
+            Action::EqualPanes,
+        ];
         let options = |app: &App| {
             let bar = app.menu_bar();
             let options = bar.iter().find(|c| c.title == "Options").unwrap();
             options.items.to_vec()
         };
-        assert_eq!(options(&app), [Action::Settings]);
+        let enabled = |app: &App| {
+            all.iter()
+                .copied()
+                .filter(|&a| app.action_enabled(a))
+                .collect::<Vec<_>>()
+        };
+        // Down from Settings: past the separator and the grayed items.
+        let down_from_settings = |app: &mut App| {
+            app.open_menu_at(1);
+            assert_eq!(app.menu_item, 0, "Settings first");
+            app.menu_down();
+            let action = app.menu_bar()[1].items[app.menu_item];
+            app.close_menu();
+            action
+        };
+
+        // Just the panes: Settings only.
+        assert_eq!(options(&app), all);
+        assert_eq!(enabled(&app), [Action::Settings]);
+        assert_eq!(down_from_settings(&mut app), Action::Settings);
+        // The quick view: Wrap Lines and Hex View for its file.
         app.run_action(Action::View).unwrap();
+        assert_eq!(options(&app), all);
         assert_eq!(
-            options(&app),
-            [Action::WrapLines, Action::HexView, Action::Settings]
+            enabled(&app),
+            [Action::Settings, Action::WrapLines, Action::HexView]
         );
-        // Drawn open, its items' click areas follow the bar shown.
+        assert_eq!(down_from_settings(&mut app), Action::WrapLines);
+        // Drawn open, every item has its click area, the separator too.
         app.open_menu_at(1);
         draw_app(&mut app);
-        assert_eq!(app.menu_item_tiles.len(), 3);
+        assert_eq!(app.menu_item_tiles.len(), all.len());
         app.close_menu();
+        // The editor: Wrap Lines (in Edit as well), no Hex View.
         app.run_action(Action::Edit).unwrap();
-        assert_eq!(options(&app), [Action::Settings], "the editor's is in Edit");
+        assert_eq!(options(&app), all);
+        assert_eq!(enabled(&app), [Action::Settings, Action::WrapLines]);
         app.run_action(Action::Close).unwrap();
         app.run_action(Action::View).unwrap();
         assert!(!app.quick_view);
-        assert_eq!(options(&app), [Action::Settings]);
+        assert_eq!(options(&app), all);
+        assert_eq!(enabled(&app), [Action::Settings]);
         app.open_menu_at(1);
         draw_app(&mut app);
-        assert_eq!(app.menu_item_tiles.len(), 1);
+        assert_eq!(app.menu_item_tiles.len(), all.len());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
