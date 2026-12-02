@@ -10,7 +10,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap,
 };
 
-use crate::app::{App, ChangeConfirm, Dialog, DialogKind, SettingItem, Side};
+use crate::app::{App, ChangeConfirm, Dialog, DialogHit, DialogKind, SettingItem, Side};
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
 use crate::git;
@@ -310,42 +310,38 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
 
 /// Dialogs and boxes over everything else, in either layout.
 fn draw_overlays(frame: &mut Frame, app: &mut App) {
-    match &app.dialog {
-        Dialog::Confirm { kind, items } => {
-            draw_confirm_dialog(
-                frame,
-                app.classic_style,
-                *kind,
-                &item_summary(items),
-                app.dialog_cancel_focused,
-            );
-        }
-        Dialog::Transfer(transfer) => {
-            draw_transfer_dialog(
-                frame,
-                app.classic_style,
-                transfer,
-                app.dialog_cancel_focused,
-            );
-        }
+    // The topmost box drawn takes the clicks: each one drawn replaces
+    // what the one under it left.
+    let mut tiles = match &app.dialog {
+        Dialog::Confirm { kind, items } => draw_confirm_dialog(
+            frame,
+            app.classic_style,
+            *kind,
+            &item_summary(items),
+            app.dialog_cancel_focused,
+        ),
+        Dialog::Transfer(transfer) => draw_transfer_dialog(
+            frame,
+            app.classic_style,
+            transfer,
+            app.dialog_cancel_focused,
+        ),
         Dialog::Pack(pack) => {
-            draw_pack_dialog(frame, app.classic_style, pack, app.dialog_cancel_focused);
+            draw_pack_dialog(frame, app.classic_style, pack, app.dialog_cancel_focused)
         }
         Dialog::TextInput {
             kind,
             field,
             editing,
-        } => {
-            draw_input_dialog(
-                frame,
-                app.classic_style,
-                kind.title(),
-                kind.prompt(),
-                field,
-                *editing,
-                app.dialog_cancel_focused,
-            );
-        }
+        } => draw_input_dialog(
+            frame,
+            app.classic_style,
+            kind.title(),
+            kind.prompt(),
+            field,
+            *editing,
+            app.dialog_cancel_focused,
+        ),
         Dialog::Rename {
             field,
             editing,
@@ -363,82 +359,74 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
                 field,
                 *editing,
                 app.dialog_cancel_focused,
-            );
+            )
         }
-        Dialog::ConfirmRenameSelected { dir, plan } => {
-            draw_rename_selected_dialog(
-                frame,
-                app.classic_style,
-                &dir.display().to_string(),
-                plan,
-                app.dialog_cancel_focused,
-            );
-        }
+        Dialog::ConfirmRenameSelected { dir, plan } => draw_rename_selected_dialog(
+            frame,
+            app.classic_style,
+            &dir.display().to_string(),
+            plan,
+            app.dialog_cancel_focused,
+        ),
         Dialog::UnsavedChanges { focused, .. } => {
             let name = app
                 .editor
                 .as_ref()
                 .map_or_else(|| "the file".to_string(), Editor::file_name);
-            draw_unsaved_dialog(frame, app.classic_style, &name, *focused);
+            draw_unsaved_dialog(frame, app.classic_style, &name, *focused)
         }
         Dialog::ConfirmSaveAs { target } => {
             let name = target.file_name().map_or_else(
                 || target.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            draw_save_over_dialog(frame, app.classic_style, &name, app.dialog_cancel_focused);
+            draw_save_over_dialog(frame, app.classic_style, &name, app.dialog_cancel_focused)
         }
-        Dialog::ConfirmQuit => {
-            draw_quit_dialog(
-                frame,
-                app.classic_style,
-                app.job.as_ref(),
-                app.dialog_cancel_focused,
-            );
-        }
-        Dialog::Settings { selected, .. } => {
-            draw_settings_dialog(frame, app, *selected);
-        }
+        Dialog::ConfirmQuit => draw_quit_dialog(
+            frame,
+            app.classic_style,
+            app.job.as_ref(),
+            app.dialog_cancel_focused,
+        ),
+        Dialog::Settings { selected, .. } => draw_settings_dialog(frame, app, *selected),
         Dialog::ConfirmChange(confirm) => {
-            draw_change_confirm_dialog(
-                frame,
-                app.classic_style,
-                confirm,
-                app.dialog_cancel_focused,
-            );
+            draw_change_confirm_dialog(frame, app.classic_style, confirm, app.dialog_cancel_focused)
         }
-        Dialog::None => {}
-    }
+        Dialog::None => Vec::new(),
+    };
 
     if app.job_visible
         && let Some(job) = &app.job
     {
-        draw_job_dialog(frame, app, job);
+        tiles = draw_job_dialog(frame, app, job);
     }
 
     if let Some(load) = &app.archive_load {
-        draw_archive_load_dialog(frame, app.classic_style, &load.path);
+        tiles = draw_archive_load_dialog(frame, app.classic_style, &load.path);
     }
 
     if app.help_open {
+        tiles.clear();
         draw_help(frame, app.classic_style, app.help_page);
     }
 
     if app.logs_open {
+        tiles.clear();
         draw_logs(frame, app.classic_style);
     }
 
     if app.about_open {
-        draw_about(frame, app.classic_style);
+        tiles = draw_about(frame, app.classic_style);
     }
 
     if let Some(message) = &app.error_dialog {
         if app.error_dialog_is_notice {
-            draw_notice_dialog(frame, app.classic_style, message);
+            tiles = draw_notice_dialog(frame, app.classic_style, message);
         } else {
-            draw_error_dialog(frame, app.classic_style, message);
+            tiles = draw_error_dialog(frame, app.classic_style, message);
         }
     }
+    app.dialog_tiles = tiles;
 }
 
 /// A blocking "in your face" popup for `App::set_error` — unlike a routine
@@ -446,16 +434,21 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
 /// `main.rs`) so it can't be missed the way the log-only status line can.
 /// Same double-bordered box as every other dialog, in the classic red of
 /// Norton Commander's error boxes.
-fn draw_error_dialog(frame: &mut Frame, classic_style: bool, message: &str) {
-    draw_message_box(frame, &error_palette(classic_style), "Error", message);
+fn draw_error_dialog(frame: &mut Frame, classic_style: bool, message: &str) -> DialogTiles {
+    draw_message_box(frame, &error_palette(classic_style), "Error", message)
 }
 
 /// `App::set_notice`: the error box's shape, in the ordinary dialog colors.
-fn draw_notice_dialog(frame: &mut Frame, classic_style: bool, message: &str) {
-    draw_message_box(frame, &dialog_palette(classic_style), "Note", message);
+fn draw_notice_dialog(frame: &mut Frame, classic_style: bool, message: &str) -> DialogTiles {
+    draw_message_box(frame, &dialog_palette(classic_style), "Note", message)
 }
 
-fn draw_message_box(frame: &mut Frame, pal: &DialogPalette, title: &str, message: &str) {
+fn draw_message_box(
+    frame: &mut Frame,
+    pal: &DialogPalette,
+    title: &str,
+    message: &str,
+) -> DialogTiles {
     let wrap_width = (frame.area().width as usize)
         .saturating_sub(16)
         .clamp(20, 64);
@@ -469,7 +462,7 @@ fn draw_message_box(frame: &mut Frame, pal: &DialogPalette, title: &str, message
         })
         .collect();
     let sections = vec![lines, vec![button_row(&[("OK", true)], pal)]];
-    draw_dialog_box(frame, pal, title, sections, 0);
+    draw_dialog_box(frame, pal, title, sections, 0)
 }
 
 /// Greedy word-wrap to at most `width` columns per line — good enough for
@@ -830,7 +823,15 @@ enum DialogLine<'a> {
         fill_bg: Color,
     },
     Centered(Line<'a>),
+    /// A line with parts that take clicks: each `(span, hit)` names one of
+    /// the line's own spans by index, or the whole line (a field's bar) for
+    /// `None`. The frame records where they land as it draws them.
+    Clickable(Box<DialogLine<'a>>, Vec<(Option<usize>, DialogHit)>),
 }
+
+/// Where the clickable parts of a drawn dialog landed (see
+/// `App::dialog_tiles`).
+type DialogTiles = Vec<(Rect, DialogHit)>;
 
 impl DialogLine<'_> {
     fn natural_width(&self) -> usize {
@@ -839,6 +840,7 @@ impl DialogLine<'_> {
             DialogLine::Field { content, .. } => {
                 content.iter().map(Span::width).sum::<usize>() + 2 * DIALOG_PAD
             }
+            DialogLine::Clickable(line, _) => line.natural_width(),
         }
     }
 }
@@ -859,7 +861,10 @@ fn button_row<'a>(buttons: &[(&'a str, bool)], pal: &DialogPalette) -> DialogLin
         };
         spans.push(Span::styled(format!("[ {label} ]"), style));
     }
-    DialogLine::Centered(Line::from(spans))
+    let hits = (0..buttons.len())
+        .map(|idx| (Some(2 * idx), DialogHit::Button(idx)))
+        .collect();
+    DialogLine::Clickable(Box::new(DialogLine::Centered(Line::from(spans))), hits)
 }
 
 /// Renders `sections` stacked inside a double-bordered box, each section
@@ -884,7 +889,7 @@ fn draw_dialog_frame(
     title: &str,
     sections: Vec<Vec<DialogLine>>,
     min_half_screen: bool,
-) {
+) -> DialogTiles {
     // Never narrower than half the screen, however short the content is —
     // applied to the full outer footprint, border pad included. Quit opts
     // out, staying sized to its (short) content instead.
@@ -899,7 +904,7 @@ fn draw_dialog_frame(
         title,
         sections,
         min_width,
-    );
+    )
 }
 
 /// `draw_dialog_frame` with an explicit palette (e.g. the red error box)
@@ -910,7 +915,7 @@ fn draw_dialog_box(
     title: &str,
     sections: Vec<Vec<DialogLine>>,
     min_width: u16,
-) {
+) -> DialogTiles {
     let content_width = sections
         .iter()
         .flat_map(|section| section.iter())
@@ -985,13 +990,23 @@ fn draw_dialog_box(
 
     let mut lines: Vec<Line> = Vec::new();
     let mut divider_rows: Vec<u16> = Vec::new();
+    // Clickable parts as (content row, first cell, width, hit), relative to
+    // the box's inside; placed on the screen once the box is.
+    let mut hit_cells: Vec<(u16, usize, usize, DialogHit)> = Vec::new();
     for (idx, section) in sections.into_iter().enumerate() {
         if idx > 0 {
             divider_rows.push(lines.len() as u16);
             lines.push(divider.clone());
         }
         for dialog_line in section {
-            lines.push(match dialog_line {
+            let (dialog_line, hits) = match dialog_line {
+                DialogLine::Clickable(line, hits) => (*line, hits),
+                line => (line, Vec::new()),
+            };
+            // Every line is laid out from the left edge, one span of
+            // padding first, so where a span lands is the sum of the
+            // widths before it — the same numbers the click goes by.
+            let line = match dialog_line {
                 DialogLine::Text(mut line) => {
                     line.spans.insert(
                         0,
@@ -999,7 +1014,12 @@ fn draw_dialog_box(
                     );
                     line
                 }
-                DialogLine::Centered(line) => line.centered(),
+                DialogLine::Centered(mut line) => {
+                    // As ratatui centers a line.
+                    let offset = (inner_width / 2).saturating_sub(line.width() / 2);
+                    line.spans.insert(0, Span::raw(" ".repeat(offset)));
+                    line
+                }
                 DialogLine::Field { content, fill_bg } => {
                     let content_width: usize = content.iter().map(Span::width).sum();
                     let mut spans = vec![Span::styled(
@@ -1017,7 +1037,20 @@ fn draw_dialog_box(
                     }
                     Line::from(spans)
                 }
-            });
+                DialogLine::Clickable(..) => unreachable!("clickable lines aren't nested"),
+            };
+            let row = lines.len() as u16;
+            for (span, hit) in hits {
+                let (start, width) = match span {
+                    Some(span) => (
+                        line.spans[..=span].iter().map(Span::width).sum::<usize>(),
+                        line.spans.get(span + 1).map_or(0, Span::width),
+                    ),
+                    None => (DIALOG_PAD, inner_width.saturating_sub(2 * DIALOG_PAD)),
+                };
+                hit_cells.push((row, start, width, hit));
+            }
+            lines.push(line);
         }
     }
 
@@ -1047,6 +1080,28 @@ fn draw_dialog_box(
             cell.set_symbol("╢").set_style(border_style);
         }
     }
+
+    // Only what's inside the border, cut to it: a row or the end of a
+    // line the screen had no room for takes no clicks.
+    let inside = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: width.saturating_sub(2),
+        height: height.saturating_sub(2),
+    };
+    hit_cells
+        .into_iter()
+        .map(|(row, start, cells, hit)| {
+            let rect = Rect {
+                x: inside.x.saturating_add(start as u16),
+                y: inside.y + row,
+                width: cells as u16,
+                height: 1,
+            };
+            (rect.intersection(inside), hit)
+        })
+        .filter(|(rect, _)| !rect.is_empty())
+        .collect()
 }
 
 /// How many lines of each section (`lens`, top to bottom) fit in `room`
@@ -1091,7 +1146,7 @@ fn draw_confirm_dialog(
     kind: DialogKind,
     summary: &str,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let verb = kind.verb();
 
@@ -1131,7 +1186,7 @@ fn draw_confirm_dialog(
         &pal,
     )]);
 
-    draw_dialog_frame(frame, classic_style, verb, sections, true);
+    draw_dialog_frame(frame, classic_style, verb, sections, true)
 }
 
 /// What F8's confirm in the Changes view says: its title, the line before
@@ -1253,7 +1308,7 @@ fn draw_change_confirm_dialog(
     classic_style: bool,
     confirm: &ChangeConfirm,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let text = change_confirm_text(confirm);
     let plain = |line: String| {
@@ -1287,7 +1342,7 @@ fn draw_change_confirm_dialog(
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, text.title, sections, true);
+    draw_dialog_frame(frame, classic_style, text.title, sections, true)
 }
 
 /// How many cells of a dialog's width a `DialogLine::Field` can use, on a
@@ -1367,10 +1422,11 @@ fn text_field_line(
     if end < chars.len() {
         content.push(Span::styled("…", style));
     }
-    DialogLine::Field {
+    let line = DialogLine::Field {
         content,
         fill_bg: pal.field_bg,
-    }
+    };
+    DialogLine::Clickable(Box::new(line), vec![(None, DialogHit::Field)])
 }
 
 /// Copy/Move: the question, the editable target, and the buttons — or the
@@ -1380,7 +1436,7 @@ fn draw_transfer_dialog(
     classic_style: bool,
     transfer: &Transfer,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let field = text_field_line(&transfer.field, transfer.editing, frame.area().width, &pal);
     let (primary_focused, cancel_focused) = focused_buttons(transfer.editing, cancel_focused);
@@ -1405,8 +1461,7 @@ fn draw_transfer_dialog(
                 &pal,
             )],
         ];
-        draw_dialog_frame(frame, classic_style, "Decompress", sections, true);
-        return;
+        return draw_dialog_frame(frame, classic_style, "Decompress", sections, true);
     }
     if let Some(overwrite) = &transfer.overwrite {
         // A compressed file's own size says nothing of what it gives.
@@ -1421,7 +1476,7 @@ fn draw_transfer_dialog(
                 }),
             _ => None,
         };
-        draw_overwrite_dialog(
+        return draw_overwrite_dialog(
             frame,
             classic_style,
             &overwrite.conflicts,
@@ -1432,7 +1487,6 @@ fn draw_transfer_dialog(
                 &pal,
             ),
         );
-        return;
     }
     let verb = transfer.kind.verb();
     // Extract names the archive (or compressed file), not what it gives.
@@ -1456,7 +1510,7 @@ fn draw_transfer_dialog(
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, verb, sections, true);
+    draw_dialog_frame(frame, classic_style, verb, sections, true)
 }
 
 /// `path` cut to its last `width` cells or so, with `…` where its start
@@ -1474,7 +1528,12 @@ fn fit_path_start(path: &str, width: usize) -> String {
 /// `(•) zip   ( ) tar.gz`, Left/Right picking one while the row
 /// has the focus — and the buttons. Once the name is taken: whether to
 /// replace that file.
-fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, cancel: bool) {
+fn draw_pack_dialog(
+    frame: &mut Frame,
+    classic_style: bool,
+    pack: &PackDialog,
+    cancel: bool,
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let text =
         |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
@@ -1509,8 +1568,7 @@ fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, c
                 &pal,
             )],
         ];
-        draw_dialog_frame(frame, classic_style, "Overwrite", sections, true);
-        return;
+        return draw_dialog_frame(frame, classic_style, "Overwrite", sections, true);
     }
     let mut formats = vec![Span::styled("Format:  ", Style::default().fg(pal.fg))];
     for (idx, format) in crate::archive::Format::PACKABLE.into_iter().enumerate() {
@@ -1538,13 +1596,19 @@ fn draw_pack_dialog(frame: &mut Frame, classic_style: bool, pack: &PackDialog, c
                 fit_path_start(&dest, width.saturating_sub(3))
             )),
         ],
-        vec![DialogLine::Text(Line::from(formats))],
+        // Each `(•) name` is the span after the label, then every second.
+        vec![DialogLine::Clickable(
+            Box::new(DialogLine::Text(Line::from(formats))),
+            (0..crate::archive::Format::PACKABLE.len())
+                .map(|idx| (Some(1 + 2 * idx), DialogHit::Choice(idx)))
+                .collect(),
+        )],
         vec![button_row(
             &[("Compress", primary), ("Cancel", cancel)],
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, "Compress", sections, true);
+    draw_dialog_frame(frame, classic_style, "Compress", sections, true)
 }
 
 /// Size and modified time of one side of an overwrite, as the listing shows
@@ -1584,7 +1648,7 @@ fn draw_overwrite_dialog(
     field: DialogLine<'static>,
     comparison: Option<(EntrySummary, EntrySummary)>,
     buttons: DialogLine<'static>,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let text =
         |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
@@ -1633,7 +1697,7 @@ fn draw_overwrite_dialog(
 
     sections.push(vec![buttons]);
 
-    draw_dialog_frame(frame, classic_style, "Overwrite", sections, true);
+    draw_dialog_frame(frame, classic_style, "Overwrite", sections, true)
 }
 
 fn draw_quit_dialog(
@@ -1641,7 +1705,7 @@ fn draw_quit_dialog(
     classic_style: bool,
     job: Option<&Job>,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let mut message = vec![DialogLine::Text(Line::from(Span::styled(
         "Quit Peter Commander?",
@@ -1668,11 +1732,16 @@ fn draw_quit_dialog(
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, "Quit", sections, false);
+    draw_dialog_frame(frame, classic_style, "Quit", sections, false)
 }
 
 /// Saving onto a file that's there already: replace it?
-fn draw_save_over_dialog(frame: &mut Frame, classic_style: bool, name: &str, cancel: bool) {
+fn draw_save_over_dialog(
+    frame: &mut Frame,
+    classic_style: bool,
+    name: &str,
+    cancel: bool,
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let sections = vec![
         vec![DialogLine::Text(Line::from(Span::styled(
@@ -1684,11 +1753,16 @@ fn draw_save_over_dialog(frame: &mut Frame, classic_style: bool, name: &str, can
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, "Save As", sections, false);
+    draw_dialog_frame(frame, classic_style, "Save As", sections, false)
 }
 
 /// Closing the editor (or quitting) with unsaved changes, as Notepad asks.
-fn draw_unsaved_dialog(frame: &mut Frame, classic_style: bool, name: &str, focused: usize) {
+fn draw_unsaved_dialog(
+    frame: &mut Frame,
+    classic_style: bool,
+    name: &str,
+    focused: usize,
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let sections = vec![
         vec![DialogLine::Text(Line::from(Span::styled(
@@ -1704,7 +1778,7 @@ fn draw_unsaved_dialog(frame: &mut Frame, classic_style: bool, name: &str, focus
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, "Unsaved Changes", sections, false);
+    draw_dialog_frame(frame, classic_style, "Unsaved Changes", sections, false)
 }
 
 /// How many `old → new` lines the bulk-rename prompt shows before summing
@@ -1720,7 +1794,7 @@ fn draw_rename_selected_dialog(
     dir: &str,
     plan: &Plan,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let text =
         |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
@@ -1773,7 +1847,7 @@ fn draw_rename_selected_dialog(
         &[(primary, !cancel_focused), ("Cancel", cancel_focused)],
         &pal,
     )]);
-    draw_dialog_frame(frame, classic_style, "Rename Selected", sections, true);
+    draw_dialog_frame(frame, classic_style, "Rename Selected", sections, true)
 }
 
 /// Width of the progress window's bar, in cells.
@@ -1781,7 +1855,7 @@ const PROGRESS_BAR_WIDTH: usize = 40;
 
 /// The Copy/Move progress window: which item, which file, a bar with the
 /// percentage and byte counts, and [ Background ] [ Cancel ].
-fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
+fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) -> DialogTiles {
     let classic_style = app.classic_style;
     let cancel_focused = app.job_cancel_focused;
     let pal = dialog_palette(classic_style);
@@ -1876,13 +1950,13 @@ fn draw_job_dialog(frame: &mut Frame, app: &App, job: &Job) {
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, verb, sections, true);
+    draw_dialog_frame(frame, classic_style, verb, sections, true)
 }
 
 /// Enter on an archive that's still being indexed: what's being read, and
 /// the way out — Esc, which leaves the cursor on the archive (or F10 and
 /// Ctrl+Q, on to Quit).
-fn draw_archive_load_dialog(frame: &mut Frame, classic_style: bool, path: &Path) {
+fn draw_archive_load_dialog(frame: &mut Frame, classic_style: bool, path: &Path) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let text =
         |s: String| DialogLine::Text(Line::from(Span::styled(s, Style::default().fg(pal.fg))));
@@ -1901,7 +1975,7 @@ fn draw_archive_load_dialog(frame: &mut Frame, classic_style: bool, path: &Path)
         ],
         vec![button_row(&[("Cancel", true)], &pal)],
     ];
-    draw_dialog_frame(frame, classic_style, "Archive", sections, false);
+    draw_dialog_frame(frame, classic_style, "Archive", sections, false)
 }
 
 /// How far along a job is, 0.0–1.0: by bytes (an item that can't report
@@ -1953,7 +2027,7 @@ fn draw_input_dialog(
     field: &TextField,
     editing: bool,
     cancel_focused: bool,
-) {
+) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let (ok_focused, cancel_focused) = focused_buttons(editing, cancel_focused);
     let sections = vec![
@@ -1967,7 +2041,7 @@ fn draw_input_dialog(
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, title, sections, true);
+    draw_dialog_frame(frame, classic_style, title, sections, true)
 }
 
 /// After the git status switch's right label when git can't be run.
@@ -1984,7 +2058,7 @@ const SETTINGS_HINT: &str =
 /// highlighted bar, like the fields in the other dialogs.
 const SWITCH_TRACK: &str = "----";
 
-fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
+fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> DialogTiles {
     let pal = dialog_palette(app.classic_style);
     let left_col_width = SettingItem::ALL
         .iter()
@@ -2019,9 +2093,11 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
         } else {
             ("[ ]", "[x]")
         };
-        let text = format!(
-            " {left_label:<left_col_width$} {left_box}{SWITCH_TRACK}{right_box} {right_label:<right_col_width$} ",
-        );
+        // Split at the middle of the track: a click on either half picks
+        // that side, as Left/Right do.
+        let (track_left, track_right) = SWITCH_TRACK.split_at(SWITCH_TRACK.len() / 2);
+        let left = format!(" {left_label:<left_col_width$} {left_box}{track_left}");
+        let right = format!("{track_right}{right_box} {right_label:<right_col_width$} ");
         let (mut style, fill_bg) = if idx == selected {
             (
                 Style::default()
@@ -2041,10 +2117,12 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
                 Color::DarkGray
             });
         }
-        DialogLine::Field {
-            content: vec![Span::styled(text, style)],
+        let line = DialogLine::Field {
+            content: vec![Span::styled(left, style), Span::styled(right, style)],
             fill_bg,
-        }
+        };
+        let side = |side| (Some(side), DialogHit::Setting { row: idx, side });
+        DialogLine::Clickable(Box::new(line), vec![side(0), side(1)])
     }));
     rows.push(DialogLine::Text(Line::from("")));
 
@@ -2056,7 +2134,7 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) {
         )))],
         vec![button_row(&[("Save", true), ("Cancel", false)], &pal)],
     ];
-    draw_dialog_frame(frame, app.classic_style, "Settings", sections, false);
+    draw_dialog_frame(frame, app.classic_style, "Settings", sections, false)
 }
 
 fn draw_menu_bar(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -4608,7 +4686,7 @@ fn author_names() -> String {
 
 /// Command > About: name, version, author, license and repository, all
 /// taken from Cargo.toml so they can't drift from the packaged release.
-fn draw_about(frame: &mut Frame, classic_style: bool) {
+fn draw_about(frame: &mut Frame, classic_style: bool) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let centered = |s: String, bold: bool| {
         let style = if bold {
@@ -4640,7 +4718,7 @@ fn draw_about(frame: &mut Frame, classic_style: bool) {
         ],
         vec![button_row(&[("OK", true)], &pal)],
     ];
-    draw_dialog_frame(frame, classic_style, "About", sections, false);
+    draw_dialog_frame(frame, classic_style, "About", sections, false)
 }
 
 /// A tile whose key and label don't fit (`needs`) gets
@@ -7317,7 +7395,9 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| draw_change_confirm_dialog(frame, false, &confirm, true))
+            .draw(|frame| {
+                draw_change_confirm_dialog(frame, false, &confirm, true);
+            })
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
         assert!(

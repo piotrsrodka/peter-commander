@@ -57,6 +57,17 @@ pub struct ArchiveLoad {
 /// archive…": a small one is there by then, and opens without a flash.
 const INDEX_GRACE: Duration = Duration::from_millis(30);
 
+/// What a click lands on in a dialog: one of its buttons (by position in
+/// the button row, left to right), its text field, a choice of a radio row
+/// (Pack's format, by position) or one side of a settings switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogHit {
+    Button(usize),
+    Field,
+    Choice(usize),
+    Setting { row: usize, side: usize },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
@@ -657,6 +668,10 @@ pub struct App {
     /// one's index into the current category's item list. Empty unless
     /// `menu_open`.
     pub menu_item_tiles: Vec<(Rect, usize)>,
+    /// Clickable parts of the topmost dialog in the last drawn frame (see
+    /// `DialogHit`), recorded by the shared dialog frame as it draws them.
+    /// Empty with no dialog open.
+    pub dialog_tiles: Vec<(Rect, DialogHit)>,
     /// When the last scroll-wheel event was processed, to debounce
     /// duplicate events some terminals/compositors emit for a single
     /// physical wheel click (see `debounced_scroll`).
@@ -867,6 +882,7 @@ impl App {
             fn_key_tiles: Vec::new(),
             menu_bar_tiles: Vec::new(),
             menu_item_tiles: Vec::new(),
+            dialog_tiles: Vec::new(),
             last_scroll_at: None,
             last_refresh_check: None,
             pending_notice: None,

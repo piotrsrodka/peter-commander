@@ -51,7 +51,7 @@ use ratatui::layout::Position;
 use signal_hook::consts::TERM_SIGNALS;
 use signal_hook::flag;
 
-use app::{App, Dialog, ExternalRequest, StartDirs};
+use app::{App, Dialog, DialogHit, ExternalRequest, StartDirs};
 use editor::Editor;
 use menu::{Action, FN_KEYS};
 
@@ -871,9 +871,10 @@ fn side_at(app: &App, column: u16, row: u16) -> Option<app::Side> {
 /// Mouse support: wheel scrolls a pane (or the quick-view preview, if that's
 /// what's showing under the pointer) by exactly one row per notch, and
 /// clicking an F-key bar tile does whatever pressing that key would do.
-/// Ignored while a dialog or help is open, matching how `handle_key` gates
-/// those same keyboard shortcuts; with the pulldown menu open, the wheel
-/// scrolls it and a click picks an item or closes it.
+/// With a dialog or help open, only a click on the dialog does something
+/// (see `click_dialog`), matching how `handle_key` gives them the keyboard;
+/// with the pulldown menu open, the wheel scrolls it and a click picks an
+/// item or closes it.
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     if app.error_dialog.is_some()
         || app.job_visible
@@ -884,6 +885,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         || app.dialog_is_settings()
         || !matches!(app.dialog, Dialog::None)
     {
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            click_dialog(app, Position::new(mouse.column, mouse.row))?;
+        }
         return Ok(());
     }
 
@@ -1018,6 +1022,87 @@ fn handle_editor_mouse(app: &mut App, mouse: MouseEvent) -> Result<bool> {
         _ => {}
     }
     Ok(true)
+}
+
+/// A click on the dialog on top: a button does what Enter on it would, the
+/// text field takes the keyboard, a radio choice or a side of a settings
+/// switch gets picked. Anywhere else, even outside the dialog, does nothing:
+/// a dialog closes only by its buttons or keys.
+fn click_dialog(app: &mut App, pos: Position) -> Result<()> {
+    let Some(&(_, hit)) = app.dialog_tiles.iter().find(|(rect, _)| rect.contains(pos)) else {
+        return Ok(());
+    };
+    // The same order `handle_key` gives the keyboard in.
+    if app.error_dialog.is_some() {
+        if let DialogHit::Button(_) = hit {
+            app.error_dialog = None;
+        }
+        return Ok(());
+    }
+    if app.archive_load.is_some() {
+        if let DialogHit::Button(_) = hit {
+            app.cancel_archive_load();
+        }
+        return Ok(());
+    }
+    if app.job_visible {
+        if let DialogHit::Button(idx) = hit {
+            app.job_cancel_focused = idx == 1;
+            app.activate_job_button();
+        }
+        return Ok(());
+    }
+    if app.help_open || app.logs_open {
+        return Ok(());
+    }
+    if app.about_open {
+        if let DialogHit::Button(_) = hit {
+            app.about_open = false;
+        }
+        return Ok(());
+    }
+    match (&mut app.dialog, hit) {
+        (Dialog::Settings { .. }, DialogHit::Button(0)) => app.settings_save(),
+        (Dialog::Settings { .. }, DialogHit::Button(_)) => app.settings_cancel(),
+        (Dialog::Settings { selected, .. }, DialogHit::Setting { row, side }) => {
+            *selected = row;
+            if side == 0 {
+                app.settings_select_left();
+            } else {
+                app.settings_select_right();
+            }
+        }
+        (Dialog::UnsavedChanges { focused, .. }, DialogHit::Button(idx)) => {
+            *focused = idx;
+            app.activate_unsaved_button();
+        }
+        (Dialog::Pack(pack), DialogHit::Choice(idx)) => {
+            if let Some(&format) = archive::Format::PACKABLE.get(idx) {
+                pack.set_format(format);
+                pack.editing = false;
+                pack.on_format = true;
+            }
+        }
+        (_, DialogHit::Field) => {
+            if let Dialog::Pack(pack) = &mut app.dialog {
+                pack.on_format = false;
+            }
+            app.focus_dialog_field();
+        }
+        (_, DialogHit::Button(idx)) => {
+            app.dialog_cancel_focused = idx == 1;
+            if app.dialog_has_field() {
+                app.focus_dialog_buttons();
+                app.activate_dialog_button()?;
+            } else if app.dialog_cancel_focused {
+                app.cancel_dialog();
+            } else {
+                app.confirm_dialog()?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A click on a menu bar title opens that menu, whether or not one is
@@ -3255,5 +3340,182 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(app.should_quit);
         assert!(app.damaged_file.is_some());
+    }
+
+    fn draw_screen(app: &mut App) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        terminal
+    }
+
+    /// Where the last drawn dialog put `hit`, and what's written there.
+    fn dialog_tile(
+        app: &App,
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        hit: DialogHit,
+    ) -> (ratatui::layout::Rect, String) {
+        let (rect, _) = *app
+            .dialog_tiles
+            .iter()
+            .find(|(_, h)| *h == hit)
+            .unwrap_or_else(|| panic!("no {hit:?} among {:?}", app.dialog_tiles));
+        let buf = terminal.backend().buffer();
+        let text = (rect.x..rect.right())
+            .map(|x| buf[(x, rect.y)].symbol().to_string())
+            .collect();
+        (rect, text)
+    }
+
+    /// Draws, then clicks the middle of `hit`.
+    fn click_hit(app: &mut App, hit: DialogHit) -> String {
+        let terminal = draw_screen(app);
+        let (rect, text) = dialog_tile(app, &terminal, hit);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(app, down, rect.x + rect.width / 2, rect.y);
+        text
+    }
+
+    #[test]
+    fn quit_dialog_buttons_take_clicks_and_the_rest_of_the_screen_does_not() {
+        for classic in [true, false] {
+            let (mut app, dir) = app_on_a_file("click_quit", "x\n", false);
+            app.classic_style = classic;
+            app.run_action(Action::Quit).unwrap();
+            assert!(matches!(app.dialog, Dialog::ConfirmQuit));
+            let terminal = draw_screen(&mut app);
+            let (quit, text) = dialog_tile(&app, &terminal, DialogHit::Button(0));
+            assert_eq!(text, "[ Quit ]");
+            assert_eq!(
+                dialog_tile(&app, &terminal, DialogHit::Button(1)).1,
+                "[ Cancel ]"
+            );
+            // Beside a button, on the panes, on the F-key bar: nothing.
+            let down = MouseEventKind::Down(MouseButton::Left);
+            for (column, row) in [(quit.x - 1, quit.y), (2, 2), (76, 23), (2, 0)] {
+                mouse(&mut app, down, column, row);
+                assert!(matches!(app.dialog, Dialog::ConfirmQuit));
+                assert!(!app.menu_open && !app.should_quit);
+            }
+            assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Cancel ]");
+            assert!(matches!(app.dialog, Dialog::None) && !app.should_quit);
+
+            app.run_action(Action::Quit).unwrap();
+            click_hit(&mut app, DialogHit::Button(0));
+            assert!(app.should_quit);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_field_gives_it_the_keyboard_and_ok_goes_ahead() {
+        let (mut app, dir) = app_on_a_file("click_mkdir", "x\n", false);
+        app.run_action(Action::MkDir).unwrap();
+        press(&mut app, KeyCode::Down);
+        let editing = |app: &App| matches!(app.dialog, Dialog::TextInput { editing: true, .. });
+        assert!(!editing(&app));
+        click_hit(&mut app, DialogHit::Field);
+        assert!(editing(&app));
+        for c in "nowy".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(mkdir_field(&app), "nowy");
+        // OK from the field: the button is chosen, then pressed.
+        assert_eq!(click_hit(&mut app, DialogHit::Button(0)), "[ OK ]");
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(dir.join("nowy").is_dir());
+
+        app.run_action(Action::MkDir).unwrap();
+        press(&mut app, KeyCode::Char('z'));
+        click_hit(&mut app, DialogHit::Button(1));
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!dir.join("z").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_formats_take_clicks() {
+        let (mut app, dir) = app_on_a_file("click_pack", "text", false);
+        app.open_menu_at(0);
+        let items = app.menu_bar()[0].items;
+        app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
+        press(&mut app, KeyCode::Enter);
+        let pack = |app: &App| match &app.dialog {
+            Dialog::Pack(pack) => (pack.field.text().to_string(), pack.editing, pack.on_format),
+            _ => panic!("no Pack dialog"),
+        };
+        assert_eq!(click_hit(&mut app, DialogHit::Choice(1)), "( ) tar.gz");
+        assert_eq!(pack(&app), ("a.txt.tar.gz".to_string(), false, true));
+        assert_eq!(click_hit(&mut app, DialogHit::Choice(0)), "( ) zip");
+        assert_eq!(pack(&app), ("a.txt.zip".to_string(), false, true));
+        click_hit(&mut app, DialogHit::Field);
+        assert_eq!(pack(&app), ("a.txt.zip".to_string(), true, false));
+        assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Cancel ]");
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!dir.join("a.txt.zip").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_switches_take_clicks_and_cancel_puts_them_back() {
+        let (mut app, dir) = app_on_a_file("click_settings", "x\n", false);
+        let row = app::SettingItem::ALL
+            .iter()
+            .position(|&item| item == app::SettingItem::MouseCapture)
+            .unwrap();
+        let before = app.mouse_capture;
+        app.run_action(Action::Settings).unwrap();
+        let left = click_hit(&mut app, DialogHit::Setting { row, side: 0 });
+        assert!(left.contains("Terminal mouse"), "{left:?}");
+        assert!(!app.mouse_capture);
+        assert!(matches!(app.dialog, Dialog::Settings { selected, .. } if selected == row));
+        let right = click_hit(&mut app, DialogHit::Setting { row, side: 1 });
+        assert!(right.contains("App mouse clicks"), "{right:?}");
+        assert!(app.mouse_capture);
+        click_hit(&mut app, DialogHit::Setting { row, side: 0 });
+        assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Cancel ]");
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(app.mouse_capture, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unsaved_changes_buttons_take_clicks() {
+        let (mut app, dir) = editing_beside_a_list("click_unsaved");
+        press(&mut app, KeyCode::F(10));
+        assert!(app.dialog_is_unsaved_changes());
+        assert_eq!(click_hit(&mut app, DialogHit::Button(2)), "[ Cancel ]");
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.editor.is_some() && !app.should_quit);
+        press(&mut app, KeyCode::F(10));
+        assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Don't Save ]");
+        assert!(app.should_quit);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "jeden\ndwa\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An error over a dialog takes the clicks; its OK leaves the dialog.
+    #[test]
+    fn the_error_box_on_top_takes_the_clicks() {
+        let (mut app, dir) = app_on_a_file("click_error", "x\n", false);
+        app.run_action(Action::Quit).unwrap();
+        app.set_error("Coś nie tak".to_string());
+        let terminal = draw_screen(&mut app);
+        assert_eq!(app.dialog_tiles.len(), 1);
+        assert_eq!(
+            dialog_tile(&app, &terminal, DialogHit::Button(0)).1,
+            "[ OK ]"
+        );
+        click_hit(&mut app, DialogHit::Button(0));
+        assert!(app.error_dialog.is_none());
+        assert!(matches!(app.dialog, Dialog::ConfirmQuit) && !app.should_quit);
+        // Closed, nothing is left to click.
+        app.dialog = Dialog::None;
+        draw_screen(&mut app);
+        assert!(app.dialog_tiles.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
