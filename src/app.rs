@@ -3586,7 +3586,7 @@ impl App {
             dir = up.to_path_buf();
         }
         let pane = self.active_pane();
-        pane.close_changes();
+        pane.leave_changes();
         let moved = if fs_ops::is_same_path(pane.real_dir(), &dir) {
             None
         } else {
@@ -8840,6 +8840,166 @@ mod tests {
         assert!(changes.commit.is_none() && changes.commits.is_empty());
         assert_eq!(change_rows(&app), ["Changes M a.txt"]);
         remove(name);
+    }
+
+    /// Polls git, as the main loop does, until `done` holds.
+    fn poll_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline, "git took too long");
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_git();
+        }
+    }
+
+    /// A repo at `<temp>/<name>/work` with one commit not pushed (adding
+    /// `sub/b.txt`) and `a.txt`, `c.txt` and `d.txt` changed; an app whose
+    /// left pane has its Changes view open. The commit's hash too.
+    fn app_with_unpushed(name: &str) -> (App, PathBuf, String) {
+        use crate::git::test_repo::*;
+        let work = with_origin(
+            name,
+            &[("a.txt", "a\n"), ("c.txt", "c\n"), ("d.txt", "d\n")],
+        );
+        push(&work);
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("sub/b.txt"), "b\n").unwrap();
+        let newest = commit_all(&work, "Add b");
+        for file in ["a.txt", "c.txt", "d.txt"] {
+            std::fs::write(work.join(file), "dirty\n").unwrap();
+        }
+        let mut app = app_with_panes(&work, &work);
+        changes_now(&mut app, &work);
+        assert_eq!(
+            change_rows(&app),
+            ["Changes M a.txt", "Changes M c.txt", "Changes M d.txt"]
+        );
+        (app, work, newest)
+    }
+
+    /// Into the (only) unpushed commit, and onto its file.
+    fn onto_the_commits_file(app: &mut App) {
+        app.left.move_to_bottom();
+        app.run_action(Action::Open).unwrap();
+        poll_until(app, |app| {
+            !app.left.changes.as_ref().unwrap().is_reading_commit()
+        });
+        app.left.move_down();
+    }
+
+    #[test]
+    fn ctrl_g_after_enter_on_a_file_opens_the_changes_view_where_it_was_left() {
+        if !crate::git::test_repo::has_git() {
+            return;
+        }
+        let name = "pc_test_changes_reopen";
+        let (mut app, work, newest) = app_with_unpushed(name);
+        // Enter on a file and Ctrl+G back: on the same file, though the
+        // row above it has gone meanwhile.
+        app.left.move_down();
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_changes());
+        assert_eq!(app.left.selected_entry().unwrap().name, "c.txt");
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        assert_eq!(app.left.selected_change().unwrap().path, "c.txt");
+        changes_now(&mut app, &work);
+        assert_eq!(change_rows(&app), ["Changes M c.txt", "Changes M d.txt"]);
+        assert_eq!(app.left.selected_change().unwrap().path, "c.txt");
+
+        // Enter on a commit's file goes to it in `sub`; Ctrl+G is back in
+        // the commit, on that file.
+        onto_the_commits_file(&mut app);
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_changes());
+        assert!(fs_ops::is_same_path(app.left.real_dir(), &work.join("sub")));
+        assert_eq!(app.left.selected_entry().unwrap().name, "b.txt");
+        app.run_action(Action::GitChanges).unwrap();
+        let changes = app.left.changes.as_ref().unwrap();
+        let (commit, file) = changes.selected_commit_file().unwrap();
+        assert_eq!(
+            (commit.hash.as_str(), file.path.as_str()),
+            (newest.as_str(), "sub/b.txt")
+        );
+
+        // Brought back once: closed and opened again, it starts afresh.
+        app.run_action(Action::GitChanges).unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        let changes = app.left.changes.as_ref().unwrap();
+        assert!(changes.commit.is_none());
+        assert_eq!(changes.selected, 0);
+
+        // Pushed after Enter left the commit: back to the list once git
+        // says so.
+        onto_the_commits_file(&mut app);
+        app.run_action(Action::Open).unwrap();
+        crate::git::test_repo::push(&work);
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(app.left.changes.as_ref().unwrap().commit.is_some());
+        poll_until(&mut app, |app| {
+            app.left.changes.as_ref().unwrap().commit.is_none()
+        });
+        assert!(app.left.changes.as_ref().unwrap().commits.is_empty());
+        assert_eq!(change_rows(&app), ["Changes M c.txt", "Changes M d.txt"]);
+        crate::git::test_repo::remove(name);
+    }
+
+    #[test]
+    fn ctrl_g_closing_the_changes_view_forgets_it() {
+        if !crate::git::test_repo::has_git() {
+            return;
+        }
+        let name = "pc_test_changes_forget";
+        let (mut app, _work, _) = app_with_unpushed(name);
+        onto_the_commits_file(&mut app);
+        app.run_action(Action::GitChanges).unwrap();
+        assert!(!app.left.in_changes());
+        app.run_action(Action::GitChanges).unwrap();
+        let changes = app.left.changes.as_ref().unwrap();
+        assert!(changes.commit.is_none());
+        assert_eq!(changes.selected, 0);
+
+        // A view Enter left comes back once; Ctrl+G closing that forgets it.
+        app.left.move_down();
+        app.run_action(Action::Open).unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        assert_eq!(app.left.selected_change().unwrap().path, "c.txt");
+        app.left.move_down();
+        app.run_action(Action::GitChanges).unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        assert_eq!(app.left.selected_change().unwrap().path, "a.txt");
+        crate::git::test_repo::remove(name);
+    }
+
+    #[test]
+    fn ctrl_g_in_another_repo_opens_a_fresh_changes_view() {
+        use crate::git::test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let names = ["pc_test_changes_reopen_one", "pc_test_changes_reopen_two"];
+        let [one, two] = names.map(|name| {
+            let work = with_origin(name, &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+            std::fs::write(work.join("a.txt"), "dirty\n").unwrap();
+            std::fs::write(work.join("b.txt"), "dirty\n").unwrap();
+            work
+        });
+        let mut app = app_with_panes(&one, &one);
+        changes_now(&mut app, &one);
+        app.left.move_down();
+        assert_eq!(app.left.selected_change().unwrap().path, "b.txt");
+        app.run_action(Action::Open).unwrap();
+        assert!(!app.left.in_changes());
+
+        app.left.change_dir(&two).unwrap();
+        let fresh = crate::git::query(&two).expect("a repo");
+        app.left
+            .git
+            .set_view(&two, (*fresh.status).clone(), &fresh.prefix);
+        app.run_action(Action::GitChanges).unwrap();
+        assert_eq!(change_rows(&app), ["Changes M a.txt", "Changes M b.txt"]);
+        assert_eq!(app.left.selected_change().unwrap().path, "a.txt");
+        names.into_iter().for_each(remove);
     }
 
     #[test]

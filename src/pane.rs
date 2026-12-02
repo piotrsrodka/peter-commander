@@ -325,6 +325,11 @@ impl ChangesView {
         self.built_from.is_none()
     }
 
+    /// The top of the repo the rows are from, once git has answered.
+    fn root(&self) -> Option<&Path> {
+        self.built_from.as_ref().map(|status| status.root.as_path())
+    }
+
     /// The working-tree change under the cursor — none on a commit, or in
     /// one: F2 and F8 never touch what a commit has.
     pub fn selected_row(&self) -> Option<&ChangeRow> {
@@ -490,6 +495,10 @@ pub struct Pane {
     reindex_wanted: bool,
     /// Ctrl+G's Changes view, while it's shown instead of the listing.
     pub changes: Option<ChangesView>,
+    /// The Changes view as Enter left it for one of its files, for the
+    /// next Ctrl+G to bring back as it was — cursor, commit entered and
+    /// all — when it's in the same repo (see `sync_changes`).
+    left_changes: Option<ChangesView>,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -536,6 +545,7 @@ impl Pane {
             git: Default::default(),
             reindex_wanted: false,
             changes: None,
+            left_changes: None,
         };
         pane.reload()?;
         Ok(pane)
@@ -557,6 +567,7 @@ impl Pane {
             git: Default::default(),
             reindex_wanted: false,
             changes: None,
+            left_changes: None,
         }
     }
 
@@ -609,6 +620,18 @@ impl Pane {
         let Some(changes) = &mut self.changes else {
             return false;
         };
+        // Which repo a view just opened is for is only known once there's
+        // a status: the one Enter left in the same repo comes back then,
+        // once, to be brought up to date like any other (a commit entered
+        // that's been pushed since is left). One for another repo is of
+        // no more use.
+        if let Some(view) = &self.git.view
+            && changes.is_waiting()
+            && let Some(left) = self.left_changes.take()
+            && left.root() == Some(view.status.root.as_path())
+        {
+            *changes = left;
+        }
         if let Some(view) = &mut changes.commit {
             view.poll();
         }
@@ -650,9 +673,18 @@ impl Pane {
         self.sync_changes();
     }
 
-    /// Back to the listing, as it was.
+    /// Back to the listing, as it was. Closed on purpose: the next Ctrl+G
+    /// starts afresh, even after a view Enter left.
     pub fn close_changes(&mut self) {
         self.changes = None;
+        self.left_changes = None;
+    }
+
+    /// Back to the listing for Enter to go to a file: the view is kept,
+    /// for the next Ctrl+G to come back to. One still waiting for git has
+    /// nothing to keep.
+    pub fn leave_changes(&mut self) {
+        self.left_changes = self.changes.take().filter(|c| !c.is_waiting());
     }
 
     /// The Changes view's row under the cursor.
