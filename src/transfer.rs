@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf, is_separator};
 use crossterm::event::KeyModifiers;
 
 use crate::app::DialogKind;
+use crate::editor::{CharClass, class as char_class};
 
 /// Whether a key with `modifiers` types `c` rather than being a shortcut —
 /// in every text field alike: the dialogs', the editor's and its find bar's.
@@ -97,6 +98,57 @@ impl TextField {
 
     pub fn move_end(&mut self) {
         self.cursor = self.text.chars().count();
+    }
+
+    /// Puts the cursor before character `index` (after the last one, if
+    /// past the end).
+    pub fn set_cursor(&mut self, index: usize) {
+        self.cursor = index.min(self.text.chars().count());
+    }
+
+    /// Ctrl+Right, as in the editor: past the rest of this word (or run of
+    /// symbols) and the spaces after it, to the start of the next one.
+    pub fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut col = self.cursor;
+        if col < chars.len() {
+            let start_class = char_class(chars[col]);
+            if start_class != CharClass::Space {
+                while col < chars.len() && char_class(chars[col]) == start_class {
+                    col += 1;
+                }
+            }
+        }
+        while col < chars.len() && char_class(chars[col]) == CharClass::Space {
+            col += 1;
+        }
+        self.cursor = col;
+    }
+
+    /// Ctrl+Left: back over spaces, then to the start of the word (or run
+    /// of symbols) before them.
+    pub fn move_word_left(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut col = self.cursor.min(chars.len());
+        while col > 0 && char_class(chars[col - 1]) == CharClass::Space {
+            col -= 1;
+        }
+        if col > 0 {
+            let word_class = char_class(chars[col - 1]);
+            while col > 0 && char_class(chars[col - 1]) == word_class {
+                col -= 1;
+            }
+        }
+        self.cursor = col;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
     }
 }
 

@@ -51,7 +51,7 @@ pub const CHUNK: usize = 256;
 /// Lines longer than this (in bytes) are left plain: a minified file's one
 /// line could keep the worker busy for seconds.
 #[cfg(feature = "syntax")]
-pub const LONG_LINE: usize = 16 * 1024;
+pub const LONG_LINE: usize = 16_000;
 
 /// What there is of the colours of the lines on screen.
 #[derive(Default)]
@@ -72,13 +72,7 @@ impl Visible {
         let spans = self.fresh(line);
         #[cfg(feature = "syntax")]
         let spans = spans.or_else(|| self.stale.as_ref()?.get(&line));
-        let spans = spans?;
-        let col = col as u32;
-        let idx = spans.partition_point(|&(_, end, _)| end <= col);
-        spans
-            .get(idx)
-            .filter(|&&(start, _, _)| start <= col)
-            .map(|&(_, _, category)| category)
+        category_at(spans?, col)
     }
 
     /// Line `line`'s colours, if its chunk's have come.
@@ -96,12 +90,47 @@ impl Visible {
     }
 }
 
+/// What the character at `col` of a line coloured `spans` is, if
+/// anything but plain.
+pub fn category_at(spans: &LineSpans, col: usize) -> Option<Category> {
+    let col = col as u32;
+    let idx = spans.partition_point(|&(_, end, _)| end <= col);
+    spans
+        .get(idx)
+        .filter(|&&(start, _, _)| start <= col)
+        .map(|&(_, _, category)| category)
+}
+
 /// Whether the syntax highlighting can be had at all (the `syntax`
 /// feature built in).
 pub const AVAILABLE: bool = cfg!(feature = "syntax");
 
+/// A diff's line, for `diff_colours`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRow<'a> {
+    /// A hunk's header (or a file's): what comes after it is parsed afresh
+    /// on both sides, as what's between the hunks isn't there.
+    Restart,
+    /// Not code, and no break in it (`\ No newline at end of file`).
+    Skip,
+    /// A line of the file: on the old side (removed), the new (added), or
+    /// both (context).
+    Code { text: &'a str, old: bool, new: bool },
+}
+
 #[cfg(feature = "syntax")]
-pub use engine::{Highlight, forget, is_pending, visible};
+pub use engine::{Highlight, diff_colours, forget, is_pending, visible};
+
+/// Without the feature: nothing coloured.
+#[cfg(not(feature = "syntax"))]
+pub fn diff_colours(
+    _name: &str,
+    _first_line: &str,
+    _rows: &[DiffRow],
+    _cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<LineSpans>> {
+    None
+}
 
 /// Without the feature: nothing coloured, ever.
 #[cfg(not(feature = "syntax"))]
@@ -938,6 +967,55 @@ mod engine {
             };
             job.want(first, last).visible(first / CHUNK, last / CHUNK)
         })
+    }
+
+    /// The colours of a diff's `rows` (of a file called `name`, whose
+    /// first line is `first_line` if the diff has it), one per row, empty
+    /// for all but code: each side of the file parsed on its own — the
+    /// new one through context and added lines, the old one through
+    /// context and removed lines — so a line is coloured as it reads in its
+    /// own file. `None` with no syntax for it, or once `cancel` is set.
+    pub fn diff_colours(
+        name: &str,
+        first_line: &str,
+        rows: &[super::DiffRow],
+        cancel: &AtomicBool,
+    ) -> Option<Vec<LineSpans>> {
+        use super::DiffRow;
+        let set = syntaxes();
+        let syntax = detect(set, name, first_line)?;
+        let (mut old, mut new) = (start(syntax), start(syntax));
+        let mut colours = Vec::with_capacity(rows.len());
+        for row in rows {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            colours.push(match *row {
+                DiffRow::Restart => {
+                    (old, new) = (start(syntax), start(syntax));
+                    Vec::new()
+                }
+                DiffRow::Skip => Vec::new(),
+                DiffRow::Code {
+                    text,
+                    old: on_old,
+                    new: on_new,
+                } => {
+                    let mut spans = Vec::new();
+                    if on_new {
+                        spans = step(set, &mut new, text, true);
+                    }
+                    if on_old {
+                        let old_spans = step(set, &mut old, text, !on_new);
+                        if !on_new {
+                            spans = old_spans;
+                        }
+                    }
+                    spans
+                }
+            });
+        }
+        Some(colours)
     }
 
     /// Whether colours for what's on screen are still coming: the main

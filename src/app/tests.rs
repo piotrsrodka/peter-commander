@@ -1,5 +1,5 @@
-
 use super::*;
+use crate::pane::PaneView;
 
 #[test]
 fn a_remembered_format_pack_no_longer_makes_falls_back_to_zip() {
@@ -541,11 +541,11 @@ fn external_editor_setting_keeps_f4_on_editor_env() {
 fn menu_opens_over_the_editor_but_altgr_letters_are_typed() {
     let (mut app, dir) = app_with_files("editor_menu", &[("a.txt", b"")]);
     app.run_action(Action::Edit).unwrap();
-    assert_eq!(app.menu_bar()[1].title, "Edit");
+    assert_eq!(app.menu_bar()[2].title, "Edit");
     app.editor_key(KeyCode::Char('e'), KeyModifiers::ALT)
         .unwrap();
     assert!(app.menu_open);
-    assert_eq!(app.menu_category, 1);
+    assert_eq!(app.menu_category, 2);
     app.close_menu();
     for modifiers in [
         KeyModifiers::NONE,
@@ -563,7 +563,7 @@ fn menu_opens_over_the_editor_but_altgr_letters_are_typed() {
     assert!(app.action_enabled(Action::Save));
     app.close_menu();
     app.editor = None;
-    assert_eq!(app.menu_bar()[1].title, "Options");
+    assert_eq!(app.menu_bar()[2].title, "Options");
     assert!(!app.action_enabled(Action::Save));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1445,7 +1445,7 @@ fn esc_closes_the_quick_view_once_nothing_else_is_left_to_clear() {
     app.open_preview_find();
     app.preview_find_key(KeyCode::Char('k'), KeyModifiers::NONE);
     app.preview_find_key(KeyCode::Enter, KeyModifiers::NONE);
-    app.command_line = "ls".to_string();
+    app.command_line = crate::transfer::TextField::new("ls".to_string());
     app.escape();
     assert!(
         app.preview_find
@@ -1455,9 +1455,9 @@ fn esc_closes_the_quick_view_once_nothing_else_is_left_to_clear() {
             .selection()
             .is_none()
     );
-    assert_eq!(app.command_line, "ls");
+    assert_eq!(app.command_line.text(), "ls");
     app.escape();
-    assert_eq!(app.command_line, "");
+    assert_eq!(app.command_line.text(), "");
     assert!(app.quick_view);
     app.escape();
     assert!(!app.quick_view && !app.preview_focus);
@@ -2426,7 +2426,7 @@ fn cd_inside_an_archive_counts_it_as_a_level() {
     let (mut app, dir) = app_with_zip("pc_test_archive_cd");
     enter(&mut app, "pack.zip");
     let cd = |app: &mut App, to: &str| {
-        app.command_line = format!("cd {to}");
+        app.command_line = crate::transfer::TextField::new(format!("cd {to}"));
         assert!(app.submit_command_line());
         assert!(app.external_request.is_none());
     };
@@ -2773,11 +2773,15 @@ fn ctrl_g_lists_the_changes_and_esc_goes_back_to_the_same_place() {
         Action::Pack,
         Action::MkDir,
         Action::QuickSearch,
-        Action::SortBySize,
+        Action::Pane(Side::Left, PaneItem::Sort(SortKey::Size)),
+        Action::Pane(Side::Left, PaneItem::Brief),
+        Action::Pane(Side::Left, PaneItem::Reread),
         Action::SelectFiles,
     ] {
         assert!(!app.action_enabled(action), "{action:?}");
     }
+    // The Right menu's pane lists its files as ever.
+    assert!(app.action_enabled(Action::Pane(Side::Right, PaneItem::Reread)));
     assert!(app.action_enabled(Action::View));
     assert!(app.action_enabled(Action::Edit), "new.txt is there");
     // F2 stages and F8 discards the row instead.
@@ -4275,4 +4279,668 @@ fn without_an_upstream_there_are_no_commits_and_a_clean_repo_has_no_changes() {
     assert!(!changes.is_waiting());
     assert!(!app.action_enabled(Action::Open));
     remove(name);
+}
+
+/// A real repo with a changed text file, a changed binary one, a deleted
+/// one and an unchanged one; the quick view open with its keyboard, on the
+/// listing (the Changes view closed). `None` without git.
+fn cycle_repo(name: &str) -> Option<(App, PathBuf)> {
+    let (mut app, base) = real_repo(
+        name,
+        &[
+            ("a.txt", "one\ntwo\n"),
+            ("b.bin", "\0\u{1}\u{2}"),
+            ("gone.txt", "x\n"),
+            ("same.txt", "same\n"),
+        ],
+    )?;
+    std::fs::write(base.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+    std::fs::write(base.join("b.bin"), b"\0\x03\x04\x05").unwrap();
+    std::fs::remove_file(base.join("gone.txt")).unwrap();
+    git_refresh(&mut app, &base);
+    app.left.close_changes();
+    app.left.reload().unwrap();
+    app.quick_view = true;
+    app.preview_focus = true;
+    app.preview_visible_width = 38;
+    app.preview_visible_lines = 10;
+    Some((app, base))
+}
+
+/// What the quick view shows: "Diff", "Text" or "Hex".
+fn shown_view(app: &App) -> &'static str {
+    if app.preview_shows_hex() {
+        "Hex"
+    } else if preview::diff_request(app.active_pane_ref()).is_some() {
+        "Diff"
+    } else {
+        "Text"
+    }
+}
+
+/// F3 with the quick view's keyboard, and what it shows then.
+fn press_f3(app: &mut App) -> &'static str {
+    assert!(app.press_preview_fn_key(Some(Action::View)));
+    shown_view(app)
+}
+
+/// F4 from the quick view edits the work-tree file whatever it shows;
+/// closing the editor brings the quick view back as it was.
+fn assert_f4_edits(app: &mut App, file: &Path) {
+    let before = shown_view(app);
+    app.run_action(Action::Edit).unwrap();
+    let editor = app.editor.as_ref().expect("the editor");
+    assert!(crate::fs_ops::is_same_path(&editor.path, file), "{before}");
+    app.run_action(Action::Close).unwrap();
+    assert!(app.editor.is_none() && app.quick_view);
+    app.preview_focus = true;
+    assert_eq!(shown_view(app), before, "the view kept");
+}
+
+#[test]
+fn f3_goes_round_diff_text_and_hex_for_a_changed_text_file() {
+    let Some((mut app, base)) = cycle_repo("pc_test_f3_cycle") else {
+        return;
+    };
+    app.line_numbers = true;
+    select(&mut app, "a.txt");
+    app.sync_preview_scroll();
+    // Opens as its diff; F3 names the next view.
+    assert_eq!(shown_view(&app), "Diff");
+    assert!(app.preview_cycles_diff());
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", true)));
+    assert_eq!(preview_tile(&app, "F5"), None);
+    assert!(matches!(
+        settled_preview(&app),
+        preview::PreviewContent::Diff(_)
+    ));
+    assert!(app.toggle_diff_view(), "Ctrl+D in the diff");
+    assert!(app.preview_line_gutter(38) > 0, "the diff's numbers");
+    assert!(!app.open_preview_find(), "no find in a diff");
+    assert_eq!(app.menu_shortcut(Action::HexView), Some("[ ]"));
+    assert!(app.action_enabled(Action::HexView));
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+
+    // Text: the file as it is now, numbered, found in, gone to.
+    app.preview_scroll = 3;
+    assert_eq!(press_f3(&mut app), "Text");
+    assert_eq!(app.preview_scroll, 0, "from its top");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Hex", true)));
+    match settled_preview(&app) {
+        preview::PreviewContent::Text(text) => {
+            assert_eq!(*text.lines, ["one", "TWO", "three"]);
+            assert_eq!(text.stats.lines, 3, "for the status bar");
+        }
+        _ => panic!("not the text"),
+    }
+    assert!(!app.toggle_diff_view(), "no Ctrl+D outside the diff");
+    assert!(app.preview_line_gutter(38) > 0);
+    assert!(app.open_preview_find());
+    app.preview_find = None;
+    assert!(app.request_goto_line());
+    assert!(matches!(
+        app.dialog,
+        Dialog::TextInput {
+            kind: TextInputKind::GotoLine,
+            ..
+        }
+    ));
+    app.dialog = Dialog::None;
+    assert_eq!(app.menu_shortcut(Action::HexView), Some("[ ]"));
+    assert_eq!(
+        app.active_pane_ref().preview_title(),
+        base.join("a.txt"),
+        "the title (copied with the mouse) is the file's"
+    );
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+
+    // Hex: its bytes, F5 Goto, Ctrl+G an offset.
+    assert_eq!(press_f3(&mut app), "Hex");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Diff", true)));
+    assert_eq!(preview_tile(&app, "F5"), Some(("Goto", true)));
+    let data = preview::hex_source(app.active_pane_ref()).unwrap();
+    assert_eq!(&data.bytes(0, 4).unwrap()[..], b"one\n");
+    assert_eq!(app.preview_line_gutter(38), 0);
+    assert_eq!(app.menu_shortcut(Action::HexView), Some("[x]"));
+    assert!(app.request_goto_line());
+    assert!(matches!(
+        app.dialog,
+        Dialog::TextInput {
+            kind: TextInputKind::Goto,
+            ..
+        }
+    ));
+    app.dialog = Dialog::None;
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+
+    // And round to the diff.
+    assert_eq!(press_f3(&mut app), "Diff");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", true)));
+
+    // Options > Hex View: hex, and off back to the diff it opens as.
+    app.run_action(Action::HexView).unwrap();
+    assert_eq!(shown_view(&app), "Hex");
+    app.run_action(Action::HexView).unwrap();
+    assert_eq!(shown_view(&app), "Diff");
+
+    // Another file starts as it comes: the changed one back as its diff.
+    press_f3(&mut app);
+    select(&mut app, "same.txt");
+    app.sync_preview_scroll();
+    assert_eq!(shown_view(&app), "Text");
+    select(&mut app, "a.txt");
+    app.sync_preview_scroll();
+    assert_eq!(shown_view(&app), "Diff");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn an_unchanged_file_still_switches_only_between_text_and_hex() {
+    let Some((mut app, base)) = cycle_repo("pc_test_f3_unchanged") else {
+        return;
+    };
+    select(&mut app, "same.txt");
+    app.sync_preview_scroll();
+    assert!(!app.preview_cycles_diff());
+    assert_eq!(shown_view(&app), "Text");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Hex", true)));
+    assert_eq!(press_f3(&mut app), "Hex");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", true)));
+    assert_eq!(press_f3(&mut app), "Text");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_changed_binary_file_shows_as_binary_and_says_it_is_modified() {
+    let Some((mut app, base)) = cycle_repo("pc_test_f3_binary") else {
+        return;
+    };
+    select(&mut app, "b.bin");
+    app.sync_preview_scroll();
+    assert!(!app.preview_cycles_diff(), "no diff in the cycle");
+    assert!(preview::diff_request(&app.left).is_none());
+    assert!(
+        preview::change_request(&app.left).is_some(),
+        "changed all the same"
+    );
+    assert!(app.preview_shows_hex(), "hex, as any binary file");
+    assert_eq!(
+        preview::changed_binary_note(&app.left),
+        Some("modified (binary)")
+    );
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", false)), "dimmed");
+    assert!(app.press_preview_fn_key(Some(Action::View)), "taken, idle");
+    assert!(app.preview_shows_hex());
+    assert!(!app.action_enabled(Action::HexView));
+    // An unchanged file says nothing of the kind.
+    select(&mut app, "same.txt");
+    assert_eq!(preview::changed_binary_note(&app.left), None);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn f3_goes_round_the_views_in_the_changes_view_too() {
+    use crate::git_diff::Group;
+    let Some((mut app, base)) = cycle_repo("pc_test_f3_cycle_changes") else {
+        return;
+    };
+    app.run_action(Action::GitChanges).unwrap();
+    git_refresh(&mut app, &base);
+    app.quick_view = true;
+    app.preview_focus = true;
+
+    // A changed text file: Diff, Text, Hex, Diff.
+    select_change(&mut app, Group::Changes, "a.txt");
+    app.sync_preview_scroll();
+    assert_eq!(shown_view(&app), "Diff");
+    assert!(matches!(
+        settled_preview(&app),
+        preview::PreviewContent::Diff(_)
+    ));
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", true)));
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+    assert_eq!(press_f3(&mut app), "Text");
+    assert!(matches!(
+        settled_preview(&app),
+        preview::PreviewContent::Text(text) if *text.lines == ["one", "TWO", "three"]
+    ));
+    assert_eq!(preview::syntax_name(&app.left).as_deref(), Some("a.txt"));
+    assert!(app.open_preview_find(), "find in the file's text");
+    app.preview_find = None;
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+    assert_eq!(press_f3(&mut app), "Hex");
+    let data = preview::hex_source(app.active_pane_ref()).unwrap();
+    assert_eq!(&data.bytes(0, 4).unwrap()[..], b"one\n");
+    assert_f4_edits(&mut app, &base.join("a.txt"));
+    assert_eq!(press_f3(&mut app), "Diff");
+
+    // Moving on: the next row starts as its diff again.
+    press_f3(&mut app);
+    select_change(&mut app, Group::Changes, "gone.txt");
+    app.sync_preview_scroll();
+    // A deleted file: only its diff, F3 dimmed.
+    assert_eq!(shown_view(&app), "Diff");
+    assert!(!app.preview_cycles_diff());
+    assert_eq!(preview_tile(&app, "F3"), Some(("Hex", false)));
+    assert!(app.press_preview_fn_key(Some(Action::View)), "taken, idle");
+    assert_eq!(shown_view(&app), "Diff");
+    assert!(!app.action_enabled(Action::HexView));
+
+    // A changed binary file: as binaries show, said to be modified.
+    select_change(&mut app, Group::Changes, "b.bin");
+    app.sync_preview_scroll();
+    assert!(app.preview_shows_hex());
+    assert_eq!(
+        preview::changed_binary_note(&app.left),
+        Some("modified (binary)")
+    );
+    assert_eq!(preview_tile(&app, "F3"), Some(("Text", false)));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_deletion_row_stays_its_diff_with_the_file_back_untracked() {
+    use crate::git_diff::Group;
+    // `same.txt` there: deleted in the index, and on disk again, untracked.
+    let (mut app, base) = app_in_repo("pc_test_f3_deleted_back");
+    app.run_action(Action::GitChanges).unwrap();
+    app.quick_view = true;
+    app.preview_focus = true;
+    select_change(&mut app, Group::Staged, "same.txt");
+    app.sync_preview_scroll();
+    assert!(!app.preview_cycles_diff());
+    assert!(preview::diff_request(&app.left).is_some(), "the deletion");
+    assert_eq!(preview_tile(&app, "F3"), Some(("Hex", false)));
+    // Its untracked row goes round as any new file.
+    select_change(&mut app, Group::Untracked, "same.txt");
+    app.sync_preview_scroll();
+    assert!(app.preview_cycles_diff());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// The Left and Right menus act on their own pane, whichever is active:
+/// its view (Brief is Full with no column), its sort (the one in use
+/// again turns it around) and Re-read.
+#[test]
+fn left_and_right_menus_act_on_their_own_pane() {
+    let (mut app, dir) = app_with_files("pane_menus", &[("a.txt", b"aaa"), ("b.rs", b"b")]);
+    app.active = Side::Left;
+    let right = |item| Action::Pane(Side::Right, item);
+    app.run_action(right(PaneItem::Brief)).unwrap();
+    assert!(app.right.view.brief && !app.left.view.brief);
+    assert_eq!(app.menu_shortcut(right(PaneItem::Brief)), Some("(*)"));
+    assert_eq!(app.menu_shortcut(right(PaneItem::Full)), Some("( )"));
+    assert_eq!(
+        app.menu_shortcut(Action::Pane(Side::Left, PaneItem::Full)),
+        Some("(*)")
+    );
+    // In Brief no column is ticked, and none is gray.
+    for item in [PaneItem::Size, PaneItem::Date, PaneItem::Time] {
+        assert!(app.action_enabled(right(item)), "{item:?} on in Brief");
+        assert_eq!(app.menu_shortcut(right(item)), Some("[ ]"));
+        assert!(app.action_enabled(Action::Pane(Side::Left, item)));
+    }
+    // Full brings back the columns there were.
+    app.run_action(right(PaneItem::Full)).unwrap();
+    assert!(!app.right.view.brief);
+    for item in [PaneItem::Size, PaneItem::Date, PaneItem::Time] {
+        assert_eq!(app.menu_shortcut(right(item)), Some("[x]"));
+    }
+    // Unticking them all is Brief.
+    for item in [PaneItem::Size, PaneItem::Date, PaneItem::Time] {
+        app.run_action(right(item)).unwrap();
+        assert_eq!(app.menu_shortcut(right(item)), Some("[ ]"));
+    }
+    assert!(app.right.view.brief);
+    assert_eq!(app.menu_shortcut(right(PaneItem::Brief)), Some("(*)"));
+    // A column ticked in Brief: Full with just that one.
+    app.run_action(right(PaneItem::Date)).unwrap();
+    assert_eq!(
+        app.right.view,
+        PaneView {
+            brief: false,
+            size: false,
+            date: true,
+            time: false,
+            tree: false,
+        }
+    );
+    // Brief and back keeps it so; Full from none ticked is all three.
+    app.run_action(right(PaneItem::Brief)).unwrap();
+    app.run_action(right(PaneItem::Full)).unwrap();
+    assert!(app.right.view.date && !app.right.view.size && !app.right.view.time);
+    app.run_action(right(PaneItem::Date)).unwrap();
+    assert!(app.right.view.brief);
+    app.run_action(right(PaneItem::Full)).unwrap();
+    assert_eq!(app.right.view, PaneView::default());
+    assert_eq!(app.left.view, PaneView::default());
+
+    // Sorting: only the right pane, the arrow on its item, and again the
+    // other way.
+    let by_type = right(PaneItem::Sort(SortKey::Extension));
+    assert_eq!(app.menu_label(by_type), "Extension (Type)");
+    app.run_action(by_type).unwrap();
+    assert_eq!(
+        (app.right.sort_key, app.right.sort_reversed),
+        (SortKey::Extension, false)
+    );
+    assert_eq!(app.left.sort_key, SortKey::Name);
+    assert_eq!(app.menu_label(by_type), "Extension (Type) \u{2191}");
+    assert_eq!(app.menu_shortcut(by_type), Some("(*)"));
+    assert_eq!(
+        app.menu_shortcut(right(PaneItem::Sort(SortKey::Name))),
+        Some("( )")
+    );
+    app.run_action(by_type).unwrap();
+    assert!(app.right.sort_reversed);
+    assert_eq!(app.menu_label(by_type), "Extension (Type) \u{2193}");
+    app.run_action(right(PaneItem::Sort(SortKey::Size)))
+        .unwrap();
+    assert_eq!(
+        (app.right.sort_key, app.right.sort_reversed),
+        (SortKey::Size, false)
+    );
+    assert_eq!(app.active, Side::Left);
+
+    // Re-read: the right pane lists what's new, the left one not yet.
+    std::fs::write(dir.join("c.txt"), "c").unwrap();
+    let listed = |pane: &Pane| pane.entries.iter().any(|e| e.name == "c.txt");
+    app.run_action(right(PaneItem::Reread)).unwrap();
+    assert!(listed(&app.right) && !listed(&app.left));
+    app.run_action(Action::Pane(Side::Left, PaneItem::Reread))
+        .unwrap();
+    assert!(listed(&app.left));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each pane's view is kept for the next start, in a file of its own
+/// (the settings file stays switches only).
+#[test]
+fn pane_views_are_remembered() {
+    let config = own_settings_dir("pane_views");
+    let mut app = App::new().unwrap();
+    assert_eq!(app.left.view, PaneView::default());
+    app.run_action(Action::Pane(Side::Left, PaneItem::Brief))
+        .unwrap();
+    app.run_action(Action::Pane(Side::Right, PaneItem::Date))
+        .unwrap();
+    assert!(!config.join("settings").exists());
+    let again = App::new().unwrap();
+    assert!(again.left.view.brief);
+    assert_eq!(
+        again.right.view,
+        PaneView {
+            date: false,
+            ..PaneView::default()
+        }
+    );
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+}
+
+/// A pane showing Git Changes has its Left/Right menu all gray: the menu
+/// still opens, draws (tall or short), scrolls and steps without
+/// getting stuck, and Enter only says why. The editor leaves the menus
+/// on, for when the panes show again.
+#[test]
+fn an_all_gray_pane_menu_opens_and_says_why() {
+    let (mut app, base) = app_in_repo("pc_test_changes_pane_menu");
+    app.run_action(Action::GitChanges).unwrap();
+    assert!(app.left.in_changes());
+    let draw = |app: &mut App, height| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    };
+    app.open_menu_at(0);
+    let items = app.menu_bar()[0].items;
+    assert!(items.iter().all(|&a| !app.action_enabled(a)));
+    for height in [24, 10, 6] {
+        draw(&mut app, height);
+        assert!(!app.menu_item_tiles.is_empty(), "height {height}");
+        app.menu_down();
+        app.menu_up();
+        app.menu_wheel(true);
+        draw(&mut app, height);
+    }
+    app.confirm_menu_selection().unwrap();
+    assert!(!app.menu_open);
+    assert_eq!(app.left.view, PaneView::default());
+    let note = app.error_dialog.take().unwrap();
+    assert!(
+        note.contains("Left > Full") && note.contains("Ctrl+G"),
+        "{note}"
+    );
+    // The right pane's are on.
+    assert!(app.action_enabled(Action::Pane(Side::Right, PaneItem::Brief)));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn pane_menus_stay_on_while_editing() {
+    let (mut app, dir) = app_with_files("pane_menus_editing", &[("a.txt", b"")]);
+    app.run_action(Action::Edit).unwrap();
+    assert!(app.editor_has_focus());
+    assert_eq!(app.menu_bar()[0].title, "Left");
+    assert!(app.action_enabled(Action::Pane(Side::Left, PaneItem::Brief)));
+    assert!(app.action_enabled(Action::Pane(Side::Right, PaneItem::Sort(SortKey::Size))));
+    app.run_action(Action::Pane(Side::Right, PaneItem::Brief))
+        .unwrap();
+    assert!(app.right.view.brief);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A left pane in the tree on `root/{a.txt, sub/{a.txt, b.txt, inner/f.txt}}`
+/// with `sub` and `sub/inner` open; the right pane on an empty `out`.
+fn tree_app(name: &str) -> (App, PathBuf, PathBuf) {
+    let base = fs_ops::test_dir(&format!("pc_test_tree_{name}"));
+    let root = base.join("root");
+    let out = base.join("out");
+    std::fs::create_dir_all(root.join("sub/inner")).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(root.join("a.txt"), "top\n").unwrap();
+    std::fs::write(root.join("sub/a.txt"), "nested a\n").unwrap();
+    std::fs::write(root.join("sub/b.txt"), "nested b\n").unwrap();
+    std::fs::write(root.join("sub/inner/f.txt"), "deep\n").unwrap();
+    let mut app = app_with_panes(&root, &out);
+    app.builtin_editor = true;
+    app.run_action(Action::Pane(Side::Left, PaneItem::Tree))
+        .unwrap();
+    assert!(app.left.tree_active());
+    for dir in ["sub", "sub/inner"] {
+        select(&mut app, dir);
+        app.tree_right();
+    }
+    (app, root, base)
+}
+
+#[test]
+fn copy_delete_preview_and_edit_act_on_a_nested_file_where_it_is() {
+    let (mut app, root, base) = tree_app("file_ops");
+    // Copied into the other pane under its own name.
+    select(&mut app, "sub/inner/f.txt");
+    app.request_copy();
+    match &app.dialog {
+        Dialog::Transfer(transfer) => assert_eq!(
+            transfer.items,
+            [("f.txt".to_string(), root.join("sub/inner/f.txt"))]
+        ),
+        _ => panic!("no copy dialog"),
+    }
+    app.confirm_dialog().unwrap();
+    wait_for_job(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(base.join("out/f.txt")).unwrap(),
+        "deep\n"
+    );
+    // The quick view and F4.
+    match preview::build_preview(&app.left) {
+        preview::PreviewContent::Text(lines) => assert_eq!(lines[0], "deep"),
+        _ => panic!("no text preview"),
+    }
+    assert_eq!(preview::syntax_name(&app.left).as_deref(), Some("f.txt"));
+    app.run_action(Action::Edit).unwrap();
+    assert_eq!(
+        app.editor.as_ref().unwrap().path,
+        root.join("sub/inner/f.txt")
+    );
+    app.close_editor();
+    // Deleted for good, the rest still there.
+    select(&mut app, "sub/b.txt");
+    app.run_action(Action::DeletePermanently).unwrap();
+    match &app.dialog {
+        Dialog::Confirm { items, .. } => {
+            assert_eq!(items, &[("b.txt".to_string(), root.join("sub/b.txt"))])
+        }
+        _ => panic!("no delete dialog"),
+    }
+    app.confirm_dialog().unwrap();
+    assert!(!root.join("sub/b.txt").exists());
+    assert!(root.join("sub/a.txt").exists() && root.join("a.txt").exists());
+    // The tree stays open after the reload.
+    assert!(app.left.entries.iter().any(|e| e.name == "sub/inner/f.txt"));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn rename_and_mkdir_in_the_tree_work_where_the_cursor_is() {
+    let (mut app, root, base) = tree_app("rename_mkdir");
+    select(&mut app, "sub/a.txt");
+    app.run_action(Action::Rename).unwrap();
+    match &mut app.dialog {
+        Dialog::Rename { field, src, .. } => {
+            assert_eq!(field.text(), "a.txt");
+            assert_eq!(src, &root.join("sub/a.txt"));
+            *field = TextField::new("c.txt".to_string());
+        }
+        _ => panic!("no rename dialog"),
+    }
+    app.confirm_dialog().unwrap();
+    assert!(root.join("sub/c.txt").exists() && root.join("a.txt").exists());
+    assert_eq!(app.left.entries[app.left.selected].name, "sub/c.txt");
+    // A directory renamed stays open.
+    select(&mut app, "sub/inner");
+    app.run_action(Action::Rename).unwrap();
+    if let Dialog::Rename { field, .. } = &mut app.dialog {
+        *field = TextField::new("deep".to_string());
+    }
+    app.confirm_dialog().unwrap();
+    assert!(app.left.entries.iter().any(|e| e.name == "sub/deep/f.txt"));
+    // MkDir beside the row under the cursor, which then goes onto it.
+    select(&mut app, "sub/c.txt");
+    app.request_mkdir();
+    type_text(&mut app, "made");
+    app.activate_dialog_button().unwrap();
+    assert!(root.join("sub/made").is_dir());
+    assert_eq!(app.left.entries[app.left.selected].name, "sub/made");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn marks_from_different_levels_copy_together_unless_two_share_a_name() {
+    let (mut app, root, base) = tree_app("marks_levels");
+    for name in ["sub/inner/f.txt", "sub/b.txt"] {
+        select(&mut app, name);
+        app.active_pane().toggle_mark_selected();
+    }
+    app.request_copy();
+    app.confirm_dialog().unwrap();
+    wait_for_job(&mut app);
+    assert!(base.join("out/f.txt").exists() && base.join("out/b.txt").exists());
+    // Rename Selected works in one directory only.
+    for name in ["sub/inner/f.txt", "sub/b.txt"] {
+        select(&mut app, name);
+        app.active_pane().toggle_mark_selected();
+    }
+    app.run_action(Action::RenameSelected).unwrap();
+    assert!(app.error_dialog.take().unwrap().contains("one directory"));
+    assert!(app.external_request.is_none());
+    // `a.txt` at the top and in `sub`: they'd land on one another.
+    app.active_pane().clear_marks();
+    for name in ["a.txt", "sub/a.txt"] {
+        select(&mut app, name);
+        app.active_pane().toggle_mark_selected();
+    }
+    app.request_copy();
+    assert!(app.error_dialog.take().unwrap().contains("a.txt"));
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(root.join("a.txt").exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_runs_a_nested_program_by_its_path_from_the_pane() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut app, root, base) = tree_app("run_nested");
+    let script = root.join("sub/run me.sh");
+    std::fs::write(&script, [0u8, 1, 2]).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.left.reload().unwrap();
+    select(&mut app, "sub/run me.sh");
+    app.open_selected().unwrap();
+    match app.external_request.take() {
+        Some(ExternalRequest::Shell { command, cwd }) => {
+            assert_eq!(command, "./'sub/run me.sh'");
+            assert_eq!(cwd, root);
+        }
+        _ => panic!("no shell request"),
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_nested_file_shows_its_own_git_marker_and_diff() {
+    let (mut app, base) = app_in_repo("pc_test_tree_git");
+    app.run_action(Action::Pane(Side::Left, PaneItem::Tree))
+        .unwrap();
+    select(&mut app, "src");
+    app.tree_right();
+    select(&mut app, "src/b.rs");
+    let entry = app.left.entries[app.left.selected].clone();
+    assert_eq!(
+        app.left.git_kind_of(&entry),
+        Some(crate::git::Kind::Modified)
+    );
+    let request = preview::diff_request(&app.left).unwrap();
+    assert_eq!(request.path, "src/b.rs");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn the_tree_is_remembered_and_grey_in_an_archive() {
+    let config = own_settings_dir("tree_view");
+    let (mut app, root, base) = tree_app("remembered");
+    let tree = Action::Pane(Side::Left, PaneItem::Tree);
+    assert_eq!(app.menu_shortcut(tree), Some("[x]"));
+    // Columns stay as they were with it on.
+    assert_eq!(
+        app.left.view,
+        PaneView {
+            tree: true,
+            ..PaneView::default()
+        }
+    );
+    let mut again = App::new().unwrap();
+    assert!(again.left.view.tree && !again.right.view.tree);
+    again.left = Pane::new(root.clone(), false).unwrap();
+    again.left.view = app.left.view;
+    again.left.reload().unwrap();
+    assert!(again.left.tree_active());
+    // In an archive: gray (and listed flat).
+    crate::archive::tests::zip_with(&root.join("x.zip"), &[("d/f", b"f")]);
+    app.left.reload().unwrap();
+    enter(&mut app, "x.zip");
+    assert!(app.left.in_archive());
+    assert!(!app.action_enabled(tree));
+    // Off and on again.
+    select(&mut app, "..");
+    app.run_action(Action::Open).unwrap();
+    assert!(app.action_enabled(tree));
+    app.run_action(tree).unwrap();
+    assert_eq!(app.menu_shortcut(tree), Some("[ ]"));
+    assert!(!App::new().unwrap().left.view.tree);
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
 }

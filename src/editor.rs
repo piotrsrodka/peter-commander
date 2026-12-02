@@ -21,7 +21,7 @@ pub const TAB_WIDTH: usize = 4;
 
 /// Files bigger than this go to the external editor instead: the whole text
 /// is held (and undone) in memory, and nobody edits a log that size by hand.
-pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 10_000_000;
 
 /// How many undo steps are kept before the oldest are dropped.
 const UNDO_LIMIT: usize = 1000;
@@ -524,7 +524,7 @@ struct LayoutCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CharClass {
+pub(crate) enum CharClass {
     Space,
     Word,
     Punct,
@@ -532,7 +532,7 @@ enum CharClass {
 
 /// Word motion stops where one of these runs ends, as in Windows: letters
 /// and digits (Polish ones included) with `_`, other symbols, and spaces.
-fn class(c: char) -> CharClass {
+pub(crate) fn class(c: char) -> CharClass {
     if c.is_whitespace() {
         CharClass::Space
     } else if c.is_alphanumeric() || c == '_' {

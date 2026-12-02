@@ -1,4 +1,3 @@
-
 use super::*;
 
 #[test]
@@ -123,7 +122,8 @@ fn menu_dropdown_shadow_survives_to_final_buffer() {
     // Recompute the same area/shadow_area the real code computes, to
     // find a cell that should be shadow-only (outside the dropdown's
     // own area, inside shadow_area).
-    let category = &crate::menu::MENU_BAR[0];
+    // F9 opens File, the second menu, after Left.
+    let category = &crate::menu::MENU_BAR[1];
     let row_text_width = category
         .items
         .iter()
@@ -136,7 +136,7 @@ fn menu_dropdown_shadow_survives_to_final_buffer() {
     let width = (row_text_width as u16) + 4;
     let height = category.items.len() as u16 + 2;
     let area = Rect {
-        x: 1,
+        x: 1 + crate::menu::MENU_BAR[0].title.len() as u16 + 2,
         y: 1,
         width,
         height,
@@ -155,8 +155,14 @@ fn wide_panes_give_size_date_and_time_a_left_margin() {
     // Just narrow enough for none, and wide enough for one.
     let all = SIZE_COLUMN_WIDTH + DATE_PART_WIDTH + TIME_PART_WIDTH + 3;
     let narrow = all + 3 + WIDE_PANE_NAME_WIDTH - 1;
-    assert_eq!(Columns::for_width(narrow as u16, u16::MAX).pad, 0);
-    assert_eq!(Columns::for_width(narrow as u16 + 1, u16::MAX).pad, 1);
+    assert_eq!(
+        Columns::for_width(narrow as u16, u16::MAX, PaneView::default()).pad,
+        0
+    );
+    assert_eq!(
+        Columns::for_width(narrow as u16 + 1, u16::MAX, PaneView::default()).pad,
+        1
+    );
 
     let date = "20-09-26 15:57";
     let full = |pad| Columns {
@@ -199,7 +205,7 @@ fn narrow_panes_drop_time_then_date_then_size() {
         (5, 0, false, false, false, 5),
     ];
     for (inner, pad, size, shows_date, time, name) in cases {
-        let columns = Columns::for_width(inner, u16::MAX);
+        let columns = Columns::for_width(inner, u16::MAX, PaneView::default());
         assert_eq!(
             columns,
             Columns {
@@ -229,7 +235,7 @@ fn narrow_panes_drop_time_then_date_then_size() {
 fn column_headers_go_with_their_columns() {
     let mut pane = Pane::new(dir_with_file("pc_ui_column_headers"), false).unwrap();
     let header = |pane: &Pane, inner| {
-        let columns = Columns::for_width(inner, u16::MAX);
+        let columns = Columns::for_width(inner, u16::MAX, PaneView::default());
         let line = column_header_line(pane, columns);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         (columns, text)
@@ -491,7 +497,7 @@ fn short_screen_app(name: &str) -> (App, PathBuf) {
 #[test]
 fn a_flash_message_on_a_short_screen_covers_the_command_line_for_its_while() {
     let (mut app, dir) = short_screen_app("flash_short");
-    app.command_line = "echo".to_string();
+    app.command_line = crate::transfer::TextField::new("echo".to_string());
     app.flash("Copied: /tmp/x".to_string());
     let rows = short_screen(&mut app, 10);
     assert!(rows[9].starts_with(" Copied: /tmp/x"), "{rows:#?}");
@@ -557,11 +563,15 @@ fn a_short_screen_gives_up_the_key_bar_then_the_menu_bar_then_the_status_row() {
 fn the_menu_opens_over_the_panes_with_its_bar_hidden() {
     let (mut app, dir) = short_screen_app("short_menu");
     let pane_top = short_screen(&mut app, 10)[0].clone();
-    app.open_menu_at(1);
+    app.open_menu_at(2);
     for classic_style in [true, false] {
         app.classic_style = classic_style;
         let rows = short_screen(&mut app, 10);
-        assert_eq!(rows[0].trim_end(), "  File  Options  Command", "{rows:#?}");
+        assert_eq!(
+            rows[0].trim_end(),
+            "  Left  File  Options  Command  Right",
+            "{rows:#?}"
+        );
     }
     let rows = short_screen(&mut app, 10);
     assert!(
@@ -570,7 +580,7 @@ fn the_menu_opens_over_the_panes_with_its_bar_hidden() {
     );
     assert!(rows[2].contains("Settings"), "{rows:#?}");
     assert!(app.menu_bar_tiles.iter().all(|(rect, _)| rect.y == 0));
-    assert_eq!(app.menu_bar_tiles.len(), 3);
+    assert_eq!(app.menu_bar_tiles.len(), 5);
     assert_eq!(app.menu_item_tiles[0].0.y, 2);
     assert!(
         is_command_line(&rows[9]),
@@ -639,7 +649,7 @@ fn any_screen_height_draws() {
         }
     }
     app.quick_view = false;
-    app.command_line = "ls".to_string();
+    app.command_line = crate::transfer::TextField::new("ls".to_string());
     for height in 0..=13 {
         short_screen(&mut app, height);
         menu_fits(&mut app, height);
@@ -701,7 +711,7 @@ fn below_six_rows_the_command_line_shows_only_while_typed_on() {
 
     // Typing brings it back over the panes' bottom row, and so does a
     // quick search.
-    app.command_line = "ls".to_string();
+    app.command_line = crate::transfer::TextField::new("ls".to_string());
     let rows = short_screen(&mut app, 5);
     assert!(is_command_line(&rows[4]), "{rows:#?}");
     assert!(!rows[4].contains('\u{2514}'), "{rows:#?}");
@@ -722,7 +732,7 @@ fn a_menu_taller_than_the_screen_scrolls_to_the_selection() {
     app.left = Pane::new(dir.clone(), false).unwrap();
     app.left.select_name("b.dat");
     assert!(!app.action_enabled(Action::Open));
-    let file_items = app.menu_bar()[0].items.len();
+    let file_items = app.menu_bar()[1].items.len();
 
     // A full screen shows the whole File menu, as it always has.
     app.open_menu();
@@ -792,7 +802,7 @@ fn no_scroll_marks(rows: &[String]) -> bool {
 #[test]
 fn a_full_screen_menu_keeps_its_separators_and_grayed_out_items() {
     let (mut app, dir) = short_screen_app("menu_full");
-    for category in [0, 2] {
+    for category in [0, 1, 3, 4] {
         app.open_menu_at(category);
         let rows = short_screen(&mut app, 24);
         let items = app.menu_bar()[category].items;
@@ -811,7 +821,7 @@ fn a_full_screen_menu_keeps_its_separators_and_grayed_out_items() {
 #[test]
 fn a_menu_a_little_too_tall_drops_its_separators() {
     let (mut app, dir) = short_screen_app("menu_no_lines");
-    let items = app.menu_bar()[0].items;
+    let items = app.menu_bar()[1].items;
     let real = items.iter().filter(|a| **a != Action::Separator).count();
     assert!(real < items.len());
     // From row 1 down: all with the frame needs `items.len() + 3` rows.
@@ -843,7 +853,7 @@ fn a_menu_a_little_too_tall_drops_its_separators() {
 #[test]
 fn a_shorter_menu_drops_its_grayed_out_items_too() {
     let (mut app, dir) = short_screen_app("menu_no_gray");
-    let items = app.menu_bar()[0].items;
+    let items = app.menu_bar()[1].items;
     let real = items.iter().filter(|a| **a != Action::Separator).count();
     let enabled: Vec<usize> = (0..items.len())
         .filter(|&idx| app.action_enabled(items[idx]))
@@ -906,19 +916,21 @@ fn the_shortened_menu_keeps_a_grayed_out_selection() {
     assert_eq!(view, [3]);
     let view = menu_view(items, |a| a != Action::Separator, 6, 100);
     assert_eq!(view, (0..items.len()).collect::<Vec<_>>());
-    let view = menu_view(items, |a| a != Action::Separator, 6, items.len() - 1);
+    // 7: the separator after Time.
+    assert_eq!(items[7], Action::Separator);
+    let view = menu_view(items, |a| a != Action::Separator, 7, items.len() - 1);
     assert_eq!(view.len(), items.len() - 2, "the selected line stays");
-    assert!(view.contains(&6));
+    assert!(view.contains(&7));
 }
 
 #[test]
 fn both_panes_drop_a_column_together() {
     // 31 and 32 cells inside: Date fits only the wider one alone.
-    let narrow = Columns::for_width(31, 31);
-    let wide = Columns::for_width(32, 31);
+    let narrow = Columns::for_width(31, 31, PaneView::default());
+    let wide = Columns::for_width(32, 31, PaneView::default());
     assert_eq!((narrow.date, wide.date), (false, false));
     assert_eq!(wide.name, narrow.name + 1);
-    assert!(Columns::for_width(32, u16::MAX).date);
+    assert!(Columns::for_width(32, u16::MAX, PaneView::default()).date);
 }
 
 #[test]
@@ -1315,7 +1327,7 @@ fn full_screen_editor_takes_the_whole_screen_in_both_styles() {
         }
 
         app.menu_open = true;
-        app.menu_category = 1;
+        app.menu_category = 2;
         let terminal = draw_app(&mut app);
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("Wrap Lines      [ ]"), "{text}");
@@ -1341,7 +1353,7 @@ fn focus_mode_hides_the_menu_bar_until_it_is_called_up() {
 
     // F9 brings the menu bar up over the title, with the Edit menu.
     app.menu_open = true;
-    app.menu_category = 1;
+    app.menu_category = 2;
     let terminal = draw_app(&mut app);
     let text = buffer_text(terminal.backend().buffer());
     assert!(text.lines().next().unwrap().contains("Edit"), "{text}");
@@ -1367,9 +1379,9 @@ fn dropdown_text(app: &mut App) -> String {
 fn menus_follow_the_editor_opening_and_closing() {
     let (mut app, dir) = editing_app("editor_menu_switch", "x\n");
     app.editor = None;
-    // Outside the editor, last on Command (the third menu).
-    app.open_menu_at(2);
-    assert!(dropdown_text(&mut app).contains("Sort by Name"));
+    // Outside the editor, last on Command (the fourth menu).
+    app.open_menu_at(3);
+    assert!(dropdown_text(&mut app).contains("Git Changes"));
     app.close_menu();
     app.run_action(Action::Edit).unwrap();
     assert!(app.editor.is_some());
@@ -1378,18 +1390,18 @@ fn menus_follow_the_editor_opening_and_closing() {
         crossterm::event::KeyModifiers::NONE,
     )
     .unwrap();
-    assert_eq!(app.menu_category, 0);
+    assert_eq!(app.menu_category, 1, "F9 opens File");
     let text = dropdown_text(&mut app);
     assert!(text.contains("Save") && text.contains("Close"), "{text}");
     assert!(!text.contains("Quit "), "Quit is under Command: {text}");
     assert!(
-        !text.contains("Sort by Name") && !text.contains("Invert Selection"),
+        !text.contains("Git Changes") && !text.contains("Invert Selection"),
         "{text}"
     );
 
-    // And back: last on the editor's Command (the fourth), then closed.
+    // And back: last on the editor's Command (the fifth), then closed.
     app.close_menu();
-    app.open_menu_at(3);
+    app.open_menu_at(4);
     let text = dropdown_text(&mut app);
     assert!(
         text.contains("Show Logs") && text.contains("Quit "),
@@ -1936,13 +1948,8 @@ fn shaded_line_numbers_have_a_shade_of_their_own_down_to_the_bottom() {
 }
 
 #[test]
-fn a_shaded_diff_gutter_keeps_the_readable_bands_off_it() {
-    let style = diff_line_style(
-        crate::git_diff::LineClass::Note,
-        false,
-        false,
-        Style::default(),
-    );
+fn a_shaded_diff_gutter_keeps_the_line_colours_off_it() {
+    let style = diff_line_style(crate::git_diff::LineClass::Note, false, Style::default());
     assert_eq!(style.fg, Some(Color::Gray), "notes readable");
     let look = GutterLook {
         classic_style: false,
@@ -2079,7 +2086,7 @@ fn the_new_settings_and_go_to_line_fit_on_the_screen() {
 }
 
 #[test]
-fn a_readable_diff_has_bands_of_colour_and_no_marks() {
+fn a_readable_diff_has_coloured_text_and_no_marks() {
     use crate::git_diff::LineClass;
     let (mut app, dir) = editing_app("readable_diff", "");
     app.editor = None;
@@ -2110,18 +2117,16 @@ fn a_readable_diff_has_bands_of_colour_and_no_marks() {
         rows[..4],
         ["\u{2500}\u{2500} line 1 \u{2500}\u{2500}", "one", "", "two"]
     );
-    // Added lines, the empty one too, green right across.
+    // Added lines in green text, as git shows them; no band behind.
     let terminal = draw_app(&mut app);
     let buf = terminal.backend().buffer();
-    for row in 1..4 {
-        let y = RIGHT_INSIDE.y + row;
-        for x in [RIGHT_INSIDE.x, RIGHT_INSIDE.right() - 1] {
-            assert_eq!(buf[(x, y)].bg, Color::Green, "{x},{y}");
-        }
+    let y = RIGHT_INSIDE.y + 1;
+    assert_eq!(buf[(RIGHT_INSIDE.x, y)].fg, Color::Green);
+    for x in [RIGHT_INSIDE.x, RIGHT_INSIDE.right() - 1] {
+        assert_eq!(buf[(x, y)].bg, Color::Reset, "{x},{y}");
     }
     // Line numbers: the new file's only (an untracked file has no old
-    // lines), blank by the separator and a wrapped line's further rows,
-    // the band on the text only.
+    // lines), blank by the separator and a wrapped line's further rows.
     app.line_numbers = true;
     app.wrap_lines = true;
     let rows = rows_in(&mut app, RIGHT_INSIDE);
@@ -2142,11 +2147,10 @@ fn a_readable_diff_has_bands_of_colour_and_no_marks() {
     let terminal = draw_app(&mut app);
     let buf = terminal.backend().buffer();
     let y = RIGHT_INSIDE.y + 1;
-    assert_ne!(buf[(RIGHT_INSIDE.x, y)].bg, Color::Green);
-    assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].bg, Color::Green);
-    assert_eq!(buf[(RIGHT_INSIDE.right() - 1, y)].bg, Color::Green);
-    // Shaded: the shade down the gutter to the bottom, the bands still
-    // off it, the text where it was.
+    assert_ne!(buf[(RIGHT_INSIDE.x, y)].fg, Color::Green);
+    assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].fg, Color::Green);
+    // Shaded: the shade down the gutter to the bottom, the text where it
+    // was.
     app.shaded_gutter = true;
     let rows = rows_in(&mut app, RIGHT_INSIDE);
     assert_eq!(rows[1], "  1 one");
@@ -2158,7 +2162,7 @@ fn a_readable_diff_has_bands_of_colour_and_no_marks() {
             assert_eq!(buf[(x, y)].bg, GUTTER_BG, "{x},{y}");
         }
     }
-    assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].bg, Color::Green);
+    assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].bg, Color::Reset);
     let below = RIGHT_INSIDE.bottom() - 1;
     assert_eq!(buf[(RIGHT_INSIDE.x + 4, below)].bg, Color::Reset);
     app.shaded_gutter = false;
@@ -2174,12 +2178,13 @@ fn a_readable_diff_has_bands_of_colour_and_no_marks() {
     app.line_numbers = false;
     assert_eq!(rows_in(&mut app, RIGHT_INSIDE)[2], "+one", "off: none");
     assert_eq!(app.preview_gutter, 0);
-    // Git's own view: coloured text, no band.
-    let style = |class, readable| diff_line_style(class, readable, false, Style::default());
-    assert_eq!(style(LineClass::Added, false).bg, None);
-    assert_eq!(style(LineClass::Added, false).fg, Some(Color::Green));
-    assert_eq!(style(LineClass::Removed, true).bg, Some(Color::Red));
-    assert_eq!(style(LineClass::Separator, true).fg, Some(Color::Cyan));
+    // Both views: coloured text, no band.
+    let style = |class| diff_line_style(class, false, Style::default());
+    assert_eq!(style(LineClass::Added).bg, None);
+    assert_eq!(style(LineClass::Added).fg, Some(Color::Green));
+    assert_eq!(style(LineClass::Removed).bg, None);
+    assert_eq!(style(LineClass::Removed).fg, Some(Color::Red));
+    assert_eq!(style(LineClass::Separator).fg, Some(Color::Cyan));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2270,8 +2275,8 @@ fn wrap_lines_in_options_switches_the_open_preview_keeping_its_place() {
         app.scroll_preview_down();
     }
     assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("line 5 "));
-    app.open_menu_at(1);
-    assert_eq!(app.menu_bar()[1].items[2], Action::WrapLines);
+    app.open_menu_at(2);
+    assert_eq!(app.menu_bar()[2].items[2], Action::WrapLines);
     assert!(app.action_enabled(Action::WrapLines));
     app.menu_down();
     assert_eq!(app.menu_item, 2, "past the separator");
@@ -2584,10 +2589,10 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     };
     // Down from Settings: past the separator and the grayed items.
     let down_from_settings = |app: &mut App| {
-        app.open_menu_at(1);
+        app.open_menu_at(2);
         assert_eq!(app.menu_item, 0, "Settings first");
         app.menu_down();
-        let action = app.menu_bar()[1].items[app.menu_item];
+        let action = app.menu_bar()[2].items[app.menu_item];
         app.close_menu();
         action
     };
@@ -2605,7 +2610,7 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     );
     assert_eq!(down_from_settings(&mut app), Action::WrapLines);
     // Drawn open, every item has its click area, the separator too.
-    app.open_menu_at(1);
+    app.open_menu_at(2);
     draw_app(&mut app);
     assert_eq!(app.menu_item_tiles.len(), all.len());
     app.close_menu();
@@ -2618,7 +2623,7 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     assert!(!app.quick_view);
     assert_eq!(options(&app), all);
     assert_eq!(enabled(&app), [Action::Settings]);
-    app.open_menu_at(1);
+    app.open_menu_at(2);
     draw_app(&mut app);
     assert_eq!(app.menu_item_tiles.len(), all.len());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -3238,7 +3243,11 @@ fn git_markers_end_the_name_column_and_ignored_entries_dim() {
     assert_eq!(new.chars().nth(marker_x), Some('?'));
     assert_eq!(plain.chars().nth(marker_x), Some(' '));
     let inner = buf.area.width - 2;
-    assert_eq!(marker_x, Columns::for_width(inner, u16::MAX).name, "{a}");
+    assert_eq!(
+        marker_x,
+        Columns::for_width(inner, u16::MAX, PaneView::default()).name,
+        "{a}"
+    );
     assert_eq!(buf[(marker_x as u16, a_y)].fg, Color::Yellow);
     assert_eq!(buf[(marker_x as u16, new_y)].fg, Color::DarkGray);
     let (_, target_y) = row_with(&buf, "target");
@@ -3334,7 +3343,7 @@ fn a_clean_repo_says_so_and_no_repo_changes_nothing() {
         .unwrap();
     let text = buffer_text(terminal.backend().buffer());
     let entry = &pane.entries[1];
-    let columns = Columns::for_width(68, u16::MAX);
+    let columns = Columns::for_width(68, u16::MAX, PaneView::default());
     let row = columns.cells(
         &fit_name(&entry.name, columns.name),
         &format_size(entry.size),
@@ -3635,6 +3644,233 @@ fn a_rust_preview_gets_its_syntax_colours() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The quick view of the diff of `main.rs`, a new file (untracked)
+/// holding `RUST_TEXT`, in the Changes view: readable, syntax colours on.
+fn previewing_rust_diff(name: &str) -> (App, PathBuf) {
+    let (mut app, dir) = editing_app(name, "");
+    app.editor = None;
+    app.syntax_highlight = true;
+    app.wrap_lines = false;
+    std::fs::write(dir.join("main.rs"), RUST_TEXT).unwrap();
+    let mut status = crate::git::parse_status(b"# branch.oid abc\0? main.rs\0");
+    status.root = dir.clone();
+    app.left.git.set_view(&dir, status, "");
+    app.run_action(Action::GitChanges).unwrap();
+    app.quick_view = true;
+    app.left.readable_diff = true;
+    let changes = app.left.changes.as_mut().unwrap();
+    changes.selected = changes
+        .rows
+        .iter()
+        .position(|row| row.path == "main.rs")
+        .unwrap();
+    (app, dir)
+}
+
+/// The quick view of the diff of `main.rs` in a real repo: `RUST_TEXT`
+/// committed, its second line changed since, so the diff has lines left
+/// as they were around the change. In the Changes view: readable, syntax
+/// colours on. `None` without git.
+fn previewing_rust_change(name: &str) -> Option<(App, PathBuf)> {
+    use crate::git::test_repo::{commit_all, git, has_git};
+    if !has_git() {
+        return None;
+    }
+    let (mut app, dir) = editing_app(name, "");
+    app.editor = None;
+    app.syntax_highlight = true;
+    app.wrap_lines = false;
+    git(&dir, &["init", "-q"]);
+    // Byte for byte as written, on Windows too.
+    git(&dir, &["config", "core.autocrlf", "false"]);
+    std::fs::write(dir.join("main.rs"), RUST_TEXT).unwrap();
+    commit_all(&dir, "first");
+    std::fs::write(
+        dir.join("main.rs"),
+        RUST_TEXT.replace("\"kot\"", "\"pies\""),
+    )
+    .unwrap();
+    let fresh = crate::git::query(&dir).expect("a repo");
+    app.left
+        .git
+        .set_view(&dir, (*fresh.status).clone(), &fresh.prefix);
+    app.run_action(Action::GitChanges).unwrap();
+    app.quick_view = true;
+    app.left.readable_diff = true;
+    let changes = app.left.changes.as_mut().unwrap();
+    changes.selected = changes
+        .rows
+        .iter()
+        .position(|row| row.path == "main.rs")
+        .unwrap();
+    Some((app, dir))
+}
+
+/// Added lines are all green, in both views: no syntax colours, nothing
+/// behind them.
+#[cfg(feature = "syntax")]
+#[test]
+fn added_lines_stay_green_without_syntax_colours() {
+    let (mut app, dir) = previewing_rust_diff("diff_syntax_added");
+    let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+    let buf = settled_colours(&mut app);
+    let rows = rows_in(&mut app, RIGHT_INSIDE);
+    assert_eq!(rows[1], "fn main() {", "{rows:?}");
+    assert_eq!(buf[(x, y)].fg, Color::Cyan, "the separator as it was");
+    for (col, row) in [(0, 1), (3, 1), (4, 2), (12, 2), (19, 2)] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!(
+            (cell.fg, cell.bg),
+            (Color::Green, Color::Reset),
+            "{col},{row}"
+        );
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    assert_eq!(buf[(RIGHT_INSIDE.right() - 1, y + 1)].bg, Color::Reset);
+    // Git's view: the marks green too, the code after them as well.
+    assert!(app.toggle_diff_view());
+    let buf = settled_colours(&mut app);
+    let rows = rows_in(&mut app, RIGHT_INSIDE);
+    assert_eq!(rows[2], "+fn main() {", "{rows:?}");
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD), "header");
+    assert_eq!(buf[(x, y + 1)].fg, Color::Cyan, "hunk");
+    for (col, row) in [(0, 2), (1, 2), (4, 2), (0, 3), (5, 3), (20, 3)] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!(
+            (cell.fg, cell.bg),
+            (Color::Green, Color::Reset),
+            "{col},{row}"
+        );
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    assert!(!crate::preview::diff_colours_pending());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The lines left as they were get the code's colours; the changed ones
+/// stay all red and green.
+#[cfg(feature = "syntax")]
+#[test]
+fn a_diffs_unchanged_lines_get_syntax_colours() {
+    let Some((mut app, dir)) = previewing_rust_change("diff_syntax_context") else {
+        return;
+    };
+    let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+    let buf = settled_colours(&mut app);
+    let rows = rows_in(&mut app, RIGHT_INSIDE);
+    assert_eq!(
+        rows[1..5],
+        [
+            "fn main() {",
+            "    let s = \"kot\"; // kot",
+            "    let s = \"pies\"; // kot",
+            "}"
+        ],
+        "{rows:?}"
+    );
+    let cell = &buf[(x, y + 1)];
+    assert_eq!((cell.fg, cell.bg), (Color::Yellow, Color::Reset), "fn");
+    assert!(
+        buf[(x + 3, y + 1)].modifier.contains(Modifier::BOLD),
+        "main"
+    );
+    for (col, row, fg) in [
+        (4, 2, Color::Red),
+        (12, 2, Color::Red),
+        (4, 3, Color::Green),
+    ] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!((cell.fg, cell.bg), (fg, Color::Reset), "{col},{row}");
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    // Git's view: the same, after the marks.
+    assert!(app.toggle_diff_view());
+    let buf = settled_colours(&mut app);
+    let rows = rows_in(&mut app, RIGHT_INSIDE);
+    assert_eq!(rows[5], " fn main() {", "{rows:?}");
+    assert_eq!(buf[(x + 1, y + 5)].fg, Color::Yellow, "fn");
+    assert_eq!(rows[6], "-    let s = \"kot\"; // kot", "{rows:?}");
+    for (col, row, fg) in [
+        (0, 6, Color::Red),
+        (5, 6, Color::Red),
+        (0, 7, Color::Green),
+        (5, 7, Color::Green),
+    ] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!((cell.fg, cell.bg), (fg, Color::Reset), "{col},{row}");
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    assert!(!crate::preview::diff_colours_pending());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A diff's colours being worked out never keep the main loop busy for
+/// good: done, they're no longer pending with nothing drawn to ask for
+/// them; and closing the quick view drops them.
+#[test]
+fn a_diffs_colours_settle_without_being_drawn() {
+    let wait = |app: &App| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.reading_in_background() {
+            assert!(std::time::Instant::now() < deadline, "still pending");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let (mut app, dir) = previewing_rust_diff("diff_syntax_settles");
+    // Drawn till the diff itself is there, which starts the colours.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while crate::preview::is_loading() || rows_in(&mut app, RIGHT_INSIDE)[1] != "fn main() {" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    wait(&app);
+    // Closed while they're coming: dropped.
+    crate::preview::forget_diff_colours();
+    draw_app(&mut app);
+    app.quick_view = false;
+    app.sync_preview_scroll();
+    assert!(!crate::preview::diff_colours_pending());
+    wait(&app);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_diff_is_plain_with_syntax_colours_off() {
+    let Some((mut app, dir)) = previewing_rust_change("diff_syntax_off") else {
+        return;
+    };
+    app.syntax_highlight = false;
+    let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+    let buf = settled_colours(&mut app);
+    assert_eq!(rows_in(&mut app, RIGHT_INSIDE)[1], "fn main() {");
+    // Unchanged lines in the text's colour, changed ones red and green.
+    for (col, row, fg) in [
+        (0, 1, Color::Reset),
+        (3, 1, Color::Reset),
+        (4, 2, Color::Red),
+        (12, 2, Color::Red),
+        (4, 3, Color::Green),
+        (0, 4, Color::Reset),
+    ] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!((cell.fg, cell.bg), (fg, Color::Reset), "{col},{row}");
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    assert!(app.toggle_diff_view());
+    let buf = settled_colours(&mut app);
+    for (col, row, fg) in [
+        (1, 5, Color::Reset),
+        (0, 6, Color::Red),
+        (5, 7, Color::Green),
+    ] {
+        let cell = &buf[(x + col, y + row)];
+        assert_eq!((cell.fg, cell.bg), (fg, Color::Reset), "{col},{row}");
+        assert!(cell.modifier.is_empty(), "{col},{row}");
+    }
+    assert!(!crate::preview::diff_colours_pending());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A file just opened shows coloured from its very first frame — F3,
 /// F4 from the quick view, and back to the quick view on closing the
 /// editor — never plain for a moment while the worker gets going.
@@ -3851,4 +4087,245 @@ fn the_syntax_setting_is_offered_only_with_the_feature() {
         SettingItem::ALL.contains(&SettingItem::SyntaxHighlight),
         crate::syntax::AVAILABLE
     );
+}
+
+/// A changed binary file shows as hex, "modified (binary)" on the status
+/// bar; a changed text file's title names its view — the diff's, then the
+/// file's own once F3 has gone on to its text.
+#[test]
+fn a_changed_file_says_what_the_quick_view_shows_of_it() {
+    let dir = std::env::temp_dir().join("pc_ui_changed_views");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("b.bin"), b"\0\x01\x02\x03").unwrap();
+    let mut app = App::new().unwrap();
+    app.left = Pane::new(dir.clone(), false).unwrap();
+    app.right = Pane::new(dir.clone(), false).unwrap();
+    app.active = Side::Left;
+    let mut status = crate::git::parse_status(
+        b"# branch.oid abc\0# branch.head main\0\
+1 .M N... 1 1 1 a a a.txt\0\
+1 .M N... 1 1 1 a a b.bin\0",
+    );
+    status.root = dir.clone();
+    app.left.git.set_view(&dir, status, "");
+    let select = |app: &mut App, name: &str| {
+        app.left.selected = app
+            .left
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap();
+        app.sync_preview_scroll();
+    };
+    app.quick_view = true;
+    app.preview_focus = true;
+
+    select(&mut app, "b.bin");
+    let text = buffer_text(draw_app(&mut app).backend().buffer());
+    assert!(text.contains("modified (binary)"), "{text}");
+    assert!(text.contains("Hex"), "{text}");
+
+    select(&mut app, "a.txt");
+    let text = buffer_text(draw_app(&mut app).backend().buffer());
+    assert!(text.contains("Diff with HEAD"), "{text}");
+    assert!(!text.contains("modified (binary)"), "{text}");
+    assert!(app.press_preview_fn_key(Some(Action::View)));
+    let text = buffer_text(draw_app(&mut app).backend().buffer());
+    assert!(!text.contains("Diff with HEAD"), "{text}");
+    assert!(text.contains("Preview"), "{text}");
+    assert!(text.contains("2 lines"), "the file's own status: {text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The left pane's row `row` of `rows`, as words, column lines left out.
+fn left_pane_words(rows: &[String], row: usize) -> Vec<String> {
+    rows[row]
+        .chars()
+        .skip(1)
+        .take(38)
+        .collect::<String>()
+        .split(|c: char| c.is_whitespace() || c == '\u{2502}')
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Left/Right > Brief lists the names alone, in one column; Full shows
+/// the Size, Date and Time columns that are switched on, the name taking
+/// the room of those that aren't. The status row keeps the cursor's
+/// size and date either way.
+#[test]
+fn brief_shows_names_only_and_full_only_the_columns_switched_on() {
+    let (mut app, dir) = short_screen_app("pane_views");
+    app.left.select_name("a.txt");
+    let header = |app: &mut App| left_pane_words(&short_screen(app, 24), 2);
+    assert_eq!(
+        header(&mut app),
+        ["Name", "\u{2191}", "Size", "Date", "Time"]
+    );
+
+    app.left.view.brief = true;
+    let rows = short_screen(&mut app, 24);
+    assert_eq!(left_pane_words(&rows, 2), ["Name", "\u{2191}"]);
+    // No column lines in the listing, and a.txt's row is its name.
+    assert!(
+        rows[4]
+            .chars()
+            .take(40)
+            .filter(|&c| c == '\u{2502}')
+            .count()
+            == 2
+    );
+    assert_eq!(left_pane_words(&rows, 4), ["a.txt"]);
+    // The status row still says how big it is.
+    assert!(
+        rows.iter().skip(5).any(|row| {
+            left_pane_words(std::slice::from_ref(row), 0).starts_with(&["a.txt".into(), "1".into()])
+        }),
+        "{rows:#?}"
+    );
+    // The other pane as it was.
+    assert!(
+        rows[2]
+            .chars()
+            .skip(40)
+            .collect::<String>()
+            .contains("Size")
+    );
+
+    app.left.view.brief = false;
+    app.left.view.size = false;
+    assert_eq!(header(&mut app), ["Name", "\u{2191}", "Date", "Time"]);
+    app.left.view.size = true;
+    app.left.view.date = false;
+    assert_eq!(header(&mut app), ["Name", "\u{2191}", "Size", "Time"]);
+    app.left.view.date = true;
+    app.left.view.time = false;
+    assert_eq!(header(&mut app), ["Name", "\u{2191}", "Size", "Date"]);
+    // All three off: the name alone, as Brief.
+    app.left.view.size = false;
+    app.left.view.date = false;
+    assert_eq!(header(&mut app), ["Name", "\u{2191}"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Hidden columns and the narrow-pane dropping go together: a pane too
+/// narrow for Time and Date still drops them, and with Size switched off
+/// the room it leaves goes to the columns that are on.
+#[test]
+fn hidden_columns_leave_their_room_to_the_others() {
+    let no_size = PaneView {
+        size: false,
+        ..PaneView::default()
+    };
+    // 31 cells: all four don't fit, so Time and Date go; without Size,
+    // Date and Time fit.
+    let all = Columns::for_width(31, u16::MAX, PaneView::default());
+    assert!(all.size && !all.date && !all.time);
+    let columns = Columns::for_width(31, u16::MAX, no_size);
+    assert!(!columns.size && columns.date && columns.time);
+    let brief = Columns::for_width(
+        31,
+        u16::MAX,
+        PaneView {
+            brief: true,
+            ..PaneView::default()
+        },
+    );
+    assert_eq!(
+        (brief.name, brief.size, brief.date, brief.time),
+        (31, false, false, false)
+    );
+}
+
+/// Sorted by type, the Name header says so ("Type ↑", "Type ↓").
+#[test]
+fn the_name_header_shows_a_sort_by_type() {
+    let (mut app, dir) = short_screen_app("header_type");
+    app.left.apply_sort(SortKey::Extension, false).unwrap();
+    let rows = short_screen(&mut app, 24);
+    assert_eq!(
+        left_pane_words(&rows, 2),
+        ["Type", "\u{2191}", "Size", "Date", "Time"]
+    );
+    app.left.apply_sort(SortKey::Extension, true).unwrap();
+    let rows = short_screen(&mut app, 24);
+    assert_eq!(left_pane_words(&rows, 2)[..2], ["Type", "\u{2193}"]);
+    // A click on it turns that sort around.
+    let (_, key) = app.pane_hits(Side::Left).headers[0];
+    assert_eq!(key, SortKey::Extension);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The command line's row on a `width`-column screen: its text, and the
+/// column of the reversed cell (the cursor), if any.
+fn command_line_cursor(app: &mut App, width: u16) -> (String, Option<u16>) {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    let buf = terminal.backend().buffer();
+    let y = 22;
+    let text = (0..width)
+        .map(|x| buf[(x, y)].symbol().to_string())
+        .collect();
+    let cursor = (0..width).find(|&x| buf[(x, y)].modifier.contains(Modifier::REVERSED));
+    (text, cursor)
+}
+
+#[test]
+fn the_command_line_shows_its_cursor_and_scrolls_to_keep_it() {
+    let (mut app, dir) = short_screen_app("command_line_cursor");
+    let name = dir.file_name().unwrap().to_string_lossy().to_string();
+    let prompt = format!(" {name}> ");
+    let text_x = prompt.chars().count() as u16;
+
+    // Nothing typed: no cursor, as before.
+    let (row, cursor) = command_line_cursor(&mut app, 48);
+    assert!(row.starts_with(&prompt), "{row:?}");
+    assert_eq!(cursor, None);
+
+    app.command_line = crate::transfer::TextField::new("echo hi".to_string());
+    let (row, cursor) = command_line_cursor(&mut app, 48);
+    assert!(row.starts_with(&format!("{prompt}echo hi")), "{row:?}");
+    assert_eq!(cursor, Some(text_x + 7), "after the last character");
+    app.command_line.move_home();
+    app.command_line.move_right();
+    assert_eq!(command_line_cursor(&mut app, 48).1, Some(text_x + 1));
+
+    // Longer than the room left: scrolled, the cursor still in view.
+    let room = 48 - text_x as usize;
+    let long: String = (0..room * 2)
+        .map(|n| char::from(b'a' + (n % 26) as u8))
+        .collect();
+    app.command_line = crate::transfer::TextField::new(long.clone());
+    let (row, cursor) = command_line_cursor(&mut app, 48);
+    let cursor = cursor.expect("cursor shown");
+    assert!(cursor < 48 && cursor >= text_x, "{row:?}");
+    assert!(cursor >= 46, "the end's cell, at the row's end: {row:?}");
+    assert!(row[prompt.len()..].starts_with('…'), "{row:?}");
+    let shown_end: String = long
+        .chars()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert!(row.trim_end().ends_with(&shown_end), "{row:?}");
+    let (_, start) = app.command_line_hit.unwrap();
+    assert!(start > 0);
+
+    // Back at the start: no scroll, an ellipsis at the end instead.
+    app.command_line.move_home();
+    let (row, cursor) = command_line_cursor(&mut app, 48);
+    assert_eq!(cursor, Some(text_x));
+    assert!(row.starts_with(&format!("{prompt}abc")), "{row:?}");
+    assert!(row.trim_end().ends_with('…'), "{row:?}");
+
+    // The keyboard elsewhere: no cursor drawn.
+    app.menu_open = true;
+    assert_eq!(command_line_cursor(&mut app, 48).1, None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

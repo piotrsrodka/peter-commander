@@ -1284,7 +1284,7 @@ fn edit_menu_exists_only_while_editing() {
         assert!(items.contains(&a), "{a:?} missing from Edit");
     }
     assert_eq!(f.app.menu_shortcut(Action::Find), Some("Ctrl+F"));
-    let file = &f.app.menu_bar()[0];
+    let file = &f.app.menu_bar()[1];
     assert_eq!(file.title, "File");
     assert!(file.items.contains(&Action::Save));
     assert_eq!(f.app.menu_shortcut(Action::Save), Some("Ctrl+S"));
@@ -1321,7 +1321,7 @@ fn menu_select_all_and_save_work() {
     choose(&mut f, e, Action::SelectAll);
     assert_eq!(f.ed().selected_text().as_deref(), Some("abc\ndef"));
     f.typ("q");
-    choose(&mut f, 0, Action::Save);
+    choose(&mut f, 1, Action::Save);
     assert_eq!(f.disk(), b"q");
     assert!(!f.ed().is_modified());
 }

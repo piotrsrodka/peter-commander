@@ -50,7 +50,14 @@ fn is_hidden_entry(name: &str, _metadata: &fs::Metadata) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// The entry's name — and in the tree (`PaneView::tree`), for a row
+    /// below the top level, its path from the pane's directory,
+    /// `/`-separated (`src/ui/tests.rs`): what tells one row from another,
+    /// for marks and the cursor. `leaf` is the name alone; `Pane::entry_path`
+    /// where it is on disk.
     pub name: String,
+    /// How deep in the tree the row is: 0 for the pane's own directory's.
+    pub depth: usize,
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -64,11 +71,24 @@ impl Entry {
     fn parent() -> Entry {
         Entry {
             name: "..".to_string(),
+            depth: 0,
             is_dir: true,
             size: 0,
             modified: None,
             is_executable: false,
         }
+    }
+
+    /// The entry's own name, without the directories above it in the tree.
+    pub fn leaf(&self) -> &str {
+        self.name
+            .rsplit_once('/')
+            .map_or(&self.name, |(_, leaf)| leaf)
+    }
+
+    /// The tree row's directory, from the pane's (`""` at the top level).
+    pub fn parent_rel(&self) -> &str {
+        self.name.rsplit_once('/').map_or("", |(parent, _)| parent)
     }
 }
 
@@ -116,6 +136,93 @@ impl SortKey {
             SortKey::Modified => "Date",
         }
     }
+}
+
+/// How a pane lists its entries, set from its Left/Right menu and kept
+/// for the next start (see `state::save_views`): Brief is the names
+/// alone, in one column; Full adds the Size, Date and Time columns that
+/// are switched on (a pane too narrow for them still drops some). Brief
+/// is no more than Full with no column: `size`, `date` and `time` are
+/// then the columns Full brings back (none: all three). Tree lists the
+/// directories' contents below them, either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneView {
+    pub brief: bool,
+    pub size: bool,
+    pub date: bool,
+    pub time: bool,
+    pub tree: bool,
+}
+
+impl Default for PaneView {
+    fn default() -> Self {
+        PaneView {
+            brief: false,
+            size: true,
+            date: true,
+            time: true,
+            tree: false,
+        }
+    }
+}
+
+impl PaneView {
+    /// Full with no column is Brief (an old `views` file can say so).
+    pub fn normalized(mut self) -> Self {
+        if !self.brief && !self.size && !self.date && !self.time {
+            self.brief = true;
+        }
+        self
+    }
+
+    /// Whether the column is shown: on, and not in Brief.
+    pub fn shows(&self, column: Column) -> bool {
+        !self.brief
+            && match column {
+                Column::Size => self.size,
+                Column::Date => self.date,
+                Column::Time => self.time,
+            }
+    }
+
+    /// Full: the columns it had before Brief, or all three.
+    pub fn set_full(&mut self) {
+        if !self.size && !self.date && !self.time {
+            (self.size, self.date, self.time) = (true, true, true);
+        }
+        self.brief = false;
+    }
+
+    /// Brief: no columns, the ones there were kept for Full.
+    pub fn set_brief(&mut self) {
+        self.brief = true;
+    }
+
+    /// A column's tick: in Brief it's Full with just that column; unticking
+    /// the last one is Brief.
+    pub fn toggle(&mut self, column: Column) {
+        if self.brief {
+            self.brief = false;
+            (self.size, self.date, self.time) = (false, false, false);
+        }
+        let flag = match column {
+            Column::Size => &mut self.size,
+            Column::Date => &mut self.date,
+            Column::Time => &mut self.time,
+        };
+        *flag = !*flag;
+        if !self.size && !self.date && !self.time {
+            self.brief = true;
+        }
+    }
+}
+
+/// Full's columns, each on or off in the Left/Right menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Size,
+    Date,
+    Time,
 }
 
 /// Shell-style wildcard match: `*` is any run of characters (including
@@ -496,6 +603,15 @@ pub struct Pane {
     /// Flips `sort_key`'s natural direction (see
     /// `SortKey::descending_by_default`).
     pub sort_reversed: bool,
+    /// Full or Brief, and Full's columns (the Left/Right menu).
+    pub view: PaneView,
+    /// The tree's directories shown open, by their full path: kept across
+    /// Enter and `..` (a directory left upwards shows open in its parent),
+    /// and dropped once one under the pane's directory is closed or gone.
+    expanded: HashSet<PathBuf>,
+    /// How each open directory of the tree looked when it was listed, as
+    /// `listed_as` for the pane's own.
+    nested_listed_as: Vec<(PathBuf, Option<DirStamp>)>,
     /// How the directory looked when it was last listed, to tell when it
     /// has changed since (see `changed_on_disk`).
     listed_as: Option<DirStamp>,
@@ -518,6 +634,10 @@ pub struct Pane {
     /// F3 shows a diff in the readable view rather than git's own (the
     /// setting, or Ctrl+D for the session); kept the same in both panes.
     pub readable_diff: bool,
+    /// F3 with the quick view's keyboard has gone from a changed file's
+    /// diff to the file itself (Text or Hex): see `preview::diff_request`.
+    /// Back to the diff on another file; kept the same in both panes.
+    pub show_file: bool,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -559,6 +679,9 @@ impl Pane {
             marked: HashSet::new(),
             sort_key: SortKey::Name,
             sort_reversed: false,
+            view: PaneView::default(),
+            expanded: HashSet::new(),
+            nested_listed_as: Vec::new(),
             listed_as: None,
             unlisted: false,
             git: Default::default(),
@@ -566,6 +689,7 @@ impl Pane {
             changes: None,
             left_changes: None,
             readable_diff: true,
+            show_file: false,
         };
         pane.reload()?;
         Ok(pane)
@@ -582,6 +706,9 @@ impl Pane {
             marked: HashSet::new(),
             sort_key: SortKey::Name,
             sort_reversed: false,
+            view: PaneView::default(),
+            expanded: HashSet::new(),
+            nested_listed_as: Vec::new(),
             listed_as: None,
             unlisted: true,
             git: Default::default(),
@@ -589,6 +716,7 @@ impl Pane {
             changes: None,
             left_changes: None,
             readable_diff: true,
+            show_file: false,
         }
     }
 
@@ -784,7 +912,9 @@ impl Pane {
     }
 
     /// `reload` without a way out of an archive: an error leaves the
-    /// entries as they were.
+    /// entries as they were. In the tree, the open directories' contents
+    /// follow each of them, read again too; one that can't be read any
+    /// more (gone, say) is closed — never an error.
     fn list(&mut self) -> Result<()> {
         if self.unlisted {
             return Ok(());
@@ -794,12 +924,12 @@ impl Pane {
         self.listed_as = DirStamp::of(self.location.stamp_path()).ok();
         let mut entries = Vec::new();
 
-        let (mut dirs, mut files) = match &self.location {
+        let (dirs, files) = match &self.location {
             Location::Dir(path) => {
                 if path.parent().is_some() {
                     entries.push(Entry::parent());
                 }
-                self.read_dir()?
+                self.read_dir(path, "", 0)?
             }
             // Always a way out, at the archive's top too: back to the
             // directory it's in.
@@ -808,13 +938,21 @@ impl Pane {
                 self.read_archive()?
             }
         };
-        let key = self.sort_key;
-        let descending = key.descending_by_default() != self.sort_reversed;
-        dirs.sort_by(|a, b| compare_entries(a, b, key, descending));
-        files.sort_by(|a, b| compare_entries(a, b, key, descending));
-
-        entries.extend(dirs);
-        entries.extend(files);
+        let level = self.sorted(dirs, files);
+        self.nested_listed_as.clear();
+        if self.tree_active() {
+            let root = self.real_dir().to_path_buf();
+            let mut open = HashSet::new();
+            let mut stamps = Vec::new();
+            self.append_tree(&root, level, &mut entries, &mut open, &mut stamps);
+            // Open directories elsewhere are kept for coming back to; under
+            // this one, only those still there and shown.
+            self.expanded
+                .retain(|dir| !dir.starts_with(&root) || open.contains(dir));
+            self.nested_listed_as = stamps;
+        } else {
+            entries.extend(level);
+        }
 
         self.entries = entries;
         self.git.mark_dirty();
@@ -828,10 +966,56 @@ impl Pane {
         Ok(())
     }
 
-    fn read_dir(&self) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    /// Directories first, then files, each sorted as the pane is.
+    fn sorted(&self, mut dirs: Vec<Entry>, mut files: Vec<Entry>) -> Vec<Entry> {
+        let key = self.sort_key;
+        let descending = self.sort_descending();
+        dirs.sort_by(|a, b| compare_entries(a, b, key, descending));
+        files.sort_by(|a, b| compare_entries(a, b, key, descending));
+        dirs.extend(files);
+        dirs
+    }
+
+    /// `level`'s rows into `out`, each open directory's own (read now)
+    /// after it, and so on down; `open` gets the directories shown open,
+    /// `stamps` how they looked.
+    fn append_tree(
+        &self,
+        root: &Path,
+        level: Vec<Entry>,
+        out: &mut Vec<Entry>,
+        open: &mut HashSet<PathBuf>,
+        stamps: &mut Vec<(PathBuf, Option<DirStamp>)>,
+    ) {
+        for entry in level {
+            let path = join_rel(root, &entry.name);
+            let children = (entry.is_dir && self.expanded.contains(&path))
+                .then(|| {
+                    let stamp = DirStamp::of(&path).ok();
+                    let children = self.read_level(&path, &entry.name, entry.depth + 1).ok()?;
+                    Some((stamp, children))
+                })
+                .flatten();
+            out.push(entry);
+            if let Some((stamp, children)) = children {
+                open.insert(path.clone());
+                stamps.push((path, stamp));
+                self.append_tree(root, children, out, open, stamps);
+            }
+        }
+    }
+
+    /// The directory at `path` as the tree's rows `depth` deep, named from
+    /// the pane's directory (`rel` is the directory's own), sorted.
+    fn read_level(&self, path: &Path, rel: &str, depth: usize) -> Result<Vec<Entry>> {
+        let (dirs, files) = self.read_dir(path, rel, depth)?;
+        Ok(self.sorted(dirs, files))
+    }
+
+    fn read_dir(&self, dir: &Path, rel: &str, depth: usize) -> Result<(Vec<Entry>, Vec<Entry>)> {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
-        for entry in fs::read_dir(self.real_dir())? {
+        for entry in fs::read_dir(dir)? {
             // Skip entries we can't stat (e.g. broken symlinks, permission
             // issues on a single item) instead of failing the whole listing.
             let Ok(entry) = entry else { continue };
@@ -852,7 +1036,12 @@ impl Pane {
             let metadata = fs::metadata(entry.path()).unwrap_or(link_metadata);
             let is_dir = metadata.is_dir();
             let item = Entry {
-                name,
+                name: if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                },
+                depth,
                 is_dir,
                 size: metadata.len(),
                 modified: metadata.modified().ok(),
@@ -898,6 +1087,7 @@ impl Pane {
             }
             let entry = Entry {
                 name,
+                depth: 0,
                 is_dir: item.is_dir,
                 size: item.size,
                 modified: item.modified,
@@ -913,7 +1103,8 @@ impl Pane {
         Ok((dirs, files))
     }
 
-    /// Command > Sort by ...: picking the key already in use flips its
+    /// Left/Right > Name, Extension, Time, Size (or a click on a column
+    /// header): picking the key already in use flips its
     /// direction instead, as in Midnight Commander. The cursor stays on the
     /// same entry rather than the same row.
     pub fn set_sort(&mut self, key: SortKey) -> Result<()> {
@@ -946,7 +1137,7 @@ impl Pane {
             .collect();
         let mut changed = 0;
         for entry in self.entries.iter().filter(|e| !e.is_dir) {
-            let name = entry.name.to_lowercase();
+            let name = entry.leaf().to_lowercase();
             if !patterns
                 .iter()
                 .any(|pattern| wildcard_match(pattern, &name))
@@ -984,7 +1175,15 @@ impl Pane {
         if self.unlisted {
             return Ok(false);
         }
-        Ok(Some(DirStamp::of(self.location.stamp_path())?) != self.listed_as)
+        if Some(DirStamp::of(self.location.stamp_path())?) != self.listed_as {
+            return Ok(true);
+        }
+        // An open directory of the tree changed, or is gone: only the
+        // pane's own being gone is an error.
+        Ok(self
+            .nested_listed_as
+            .iter()
+            .any(|(dir, stamp)| DirStamp::of(dir).ok() != *stamp))
     }
 
     /// The directory shown is gone (deleted or moved away, here or by
@@ -1063,8 +1262,8 @@ impl Pane {
                 }
             })
             .find(|&idx| {
-                let name = &self.entries[idx].name;
-                name != ".." && name.to_lowercase().contains(&query)
+                let entry = &self.entries[idx];
+                entry.name != ".." && entry.leaf().to_lowercase().contains(&query)
             })
     }
 
@@ -1110,9 +1309,11 @@ impl Pane {
         }
     }
 
-    /// The marked entries as `(name, full path)` pairs, in listing order.
-    /// Empty when nothing is tagged — callers fall back to the entry under
-    /// the cursor in that case.
+    /// The marked entries as `(name, full path)` pairs, in listing order —
+    /// the name alone, also for a row deep in the tree, as that's the name
+    /// it's copied under. Empty when nothing is tagged — callers fall back
+    /// to the entry under the cursor in that case. One inside a marked
+    /// directory goes with it, so it isn't listed again.
     ///
     /// Inside an archive there are none: what's in one isn't on disk, so
     /// nothing that works on files there can be pointed at it by mistake.
@@ -1124,10 +1325,15 @@ impl Pane {
         if self.in_changes() {
             return Vec::new();
         }
+        let within_marked = |e: &Entry| {
+            e.name
+                .match_indices('/')
+                .any(|(idx, _)| self.marked.contains(&e.name[..idx]))
+        };
         self.entries
             .iter()
-            .filter(|e| self.marked.contains(&e.name))
-            .map(|e| (e.name.clone(), dir.join(&e.name)))
+            .filter(|e| self.marked.contains(&e.name) && !within_marked(e))
+            .map(|e| (e.leaf().to_string(), join_rel(dir, &e.name)))
             .collect()
     }
 
@@ -1213,8 +1419,228 @@ impl Pane {
         if entry.name == ".." {
             None
         } else {
-            Some(dir.join(&entry.name))
+            Some(join_rel(dir, &entry.name))
         }
+    }
+
+    /// Where `entry` (a row of the listing, not `..`) is: the pane's
+    /// directory joined with its name — for a row below the top of the
+    /// tree, its path from there. Inside an archive, the shown path (see
+    /// `Location::shown`). Everything that needs a row's path goes by this.
+    pub fn entry_path(&self, entry: &Entry) -> PathBuf {
+        join_rel(&self.shown_path(), &entry.name)
+    }
+
+    /// The directory the row under the cursor is in: the pane's own, or
+    /// in the tree the open directory it's listed under. Where MkDir and
+    /// New File make what they make.
+    pub fn cursor_dir(&self) -> PathBuf {
+        let root = self.real_dir().to_path_buf();
+        match self.selected_entry() {
+            Some(entry) if self.tree_active() && entry.depth > 0 => {
+                join_rel(&root, entry.parent_rel())
+            }
+            _ => root,
+        }
+    }
+
+    /// Moves the cursor onto the row that is `path`, if it's listed;
+    /// `true` if it is.
+    pub fn select_path(&mut self, path: &Path) -> bool {
+        let Location::Dir(root) = &self.location else {
+            return false;
+        };
+        let Ok(rel) = path.strip_prefix(root) else {
+            return false;
+        };
+        let rel = rel_string(rel);
+        match self.entries.iter().position(|e| e.name == rel) {
+            Some(idx) if !rel.is_empty() => {
+                self.selected = idx;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // The tree (Left/Right > Tree).
+
+    /// Whether the listing is a tree: the view says so, and not inside an
+    /// archive, which is always listed flat.
+    pub fn tree_active(&self) -> bool {
+        self.view.tree && !self.in_archive()
+    }
+
+    /// Whether the directory row `entry` is shown open.
+    pub fn is_expanded(&self, entry: &Entry) -> bool {
+        entry.is_dir
+            && entry.name != ".."
+            && self.tree_active()
+            && self
+                .expanded
+                .contains(&join_rel(self.real_dir(), &entry.name))
+    }
+
+    /// Tree on or off, the listing read again. Off, the cursor goes to the
+    /// top-level row it was under (marks below the top go with the rows).
+    pub fn set_tree(&mut self, on: bool) -> Result<()> {
+        let top = self
+            .listing_entry()
+            .map(|e| e.name.split('/').next().unwrap_or_default().to_string());
+        let selected = self.listing_entry().map(|e| e.name.clone());
+        self.view.tree = on;
+        self.reload()?;
+        if let Some(name) = selected.filter(|_| on).or(top) {
+            self.select_name(&name);
+        }
+        Ok(())
+    }
+
+    /// Opens the directory on row `idx` in the tree: its contents read now
+    /// and listed below it. `Err` says why it couldn't be read.
+    pub fn expand_at(&mut self, idx: usize) -> std::result::Result<(), String> {
+        let Some(entry) = self.entries.get(idx) else {
+            return Ok(());
+        };
+        if !self.tree_active() || !entry.is_dir || entry.name == ".." || self.is_expanded(entry) {
+            return Ok(());
+        }
+        let path = join_rel(self.real_dir(), &entry.name);
+        let stamp = DirStamp::of(&path).ok();
+        let children = self
+            .read_level(&path, &entry.name, entry.depth + 1)
+            .map_err(|err| format!("Cannot open directory: {err:#}"))?;
+        self.expanded.insert(path.clone());
+        self.nested_listed_as.push((path, stamp));
+        if self.selected > idx {
+            self.selected += children.len();
+        }
+        self.entries.splice(idx + 1..idx + 1, children);
+        // The new rows' git marks are in the status there is already.
+        Ok(())
+    }
+
+    /// Closes the open directory on row `idx`: the rows below it go (their
+    /// marks too, and the directories open under it are closed as well); a
+    /// cursor among them goes onto the directory.
+    pub fn collapse_at(&mut self, idx: usize) {
+        let Some(entry) = self.entries.get(idx) else {
+            return;
+        };
+        if !self.is_expanded(entry) {
+            return;
+        }
+        let depth = entry.depth;
+        let path = join_rel(self.real_dir(), &entry.name);
+        let end = (idx + 1..self.entries.len())
+            .find(|&i| self.entries[i].depth <= depth)
+            .unwrap_or(self.entries.len());
+        for gone in self.entries.drain(idx + 1..end) {
+            self.marked.remove(&gone.name);
+        }
+        if self.selected > idx && self.selected < end {
+            self.selected = idx;
+        } else if self.selected >= end {
+            self.selected -= end - idx - 1;
+        }
+        self.expanded.retain(|dir| !dir.starts_with(&path));
+        self.nested_listed_as
+            .retain(|(dir, _)| !dir.starts_with(&path));
+    }
+
+    /// A click on the triangle of row `idx`: open, or closed.
+    pub fn toggle_expanded_at(&mut self, idx: usize) -> std::result::Result<(), String> {
+        match self.entries.get(idx) {
+            Some(entry) if self.is_expanded(entry) => {
+                self.collapse_at(idx);
+                Ok(())
+            }
+            _ => self.expand_at(idx),
+        }
+    }
+
+    /// → in the tree: a closed directory opens, an open one takes the
+    /// cursor to its first row. Nothing on a file.
+    pub fn tree_right(&mut self) -> std::result::Result<(), String> {
+        let idx = self.selected;
+        let Some(entry) = self.selected_entry() else {
+            return Ok(());
+        };
+        if !self.tree_active() || !entry.is_dir || entry.name == ".." {
+            return Ok(());
+        }
+        if !self.is_expanded(entry) {
+            return self.expand_at(idx);
+        }
+        let depth = entry.depth;
+        if self
+            .entries
+            .get(idx + 1)
+            .is_some_and(|next| next.depth > depth)
+        {
+            self.selected = idx + 1;
+        }
+        Ok(())
+    }
+
+    /// ← in the tree: an open directory closes; anything else takes the
+    /// cursor to the directory it's listed under (none at the top).
+    pub fn tree_left(&mut self) {
+        let idx = self.selected;
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        if !self.tree_active() {
+            return;
+        }
+        if self.is_expanded(entry) {
+            self.collapse_at(idx);
+            return;
+        }
+        let depth = entry.depth;
+        if depth == 0 {
+            return;
+        }
+        if let Some(parent) = (0..idx).rev().find(|&i| self.entries[i].depth < depth) {
+            self.selected = parent;
+        }
+    }
+
+    /// A rename or move of `src` to `dest`: directories open under `src`
+    /// stay open under `dest`.
+    pub fn moved_path(&mut self, src: &Path, dest: &Path) {
+        let moved: Vec<PathBuf> = self
+            .expanded
+            .iter()
+            .filter(|dir| dir.starts_with(src))
+            .cloned()
+            .collect();
+        for dir in moved {
+            self.expanded.remove(&dir);
+            if let Ok(rest) = dir.strip_prefix(src) {
+                self.expanded.insert(dest.join(rest));
+            }
+        }
+    }
+
+    /// The git marks of the directory a row is listed in (`parent`, from
+    /// the pane's: `""` for its own) — looked up for one below the top of
+    /// the tree, so best asked once per directory.
+    pub fn dir_marks(&self, parent: &str) -> Option<std::borrow::Cow<'_, crate::git::DirMarks>> {
+        use std::borrow::Cow;
+        let marks = self.git.marks(self.real_dir())?;
+        if parent.is_empty() {
+            return Some(Cow::Borrowed(marks));
+        }
+        let view = self.git.view.as_ref()?;
+        Some(Cow::Owned(
+            view.status.marks_for(&format!("{}{parent}/", view.prefix)),
+        ))
+    }
+
+    /// What git says of `entry`, a row at any level of the tree.
+    pub fn git_kind_of(&self, entry: &Entry) -> Option<crate::git::Kind> {
+        self.dir_marks(entry.parent_rel())?.kind_of(entry.leaf())
     }
 
     /// The archive file under the cursor, outside archives: what Enter opens
@@ -1246,7 +1672,7 @@ impl Pane {
         match (self.selected_change_file(), self.selected_entry()) {
             (Some((file, _)), _) => file,
             (None, _) if let Some((file, _)) = self.selected_commit_file() => file,
-            (None, Some(entry)) if entry.name != ".." => self.shown_path().join(&entry.name),
+            (None, Some(entry)) if entry.name != ".." => self.entry_path(entry),
             _ => self.shown_path(),
         }
     }
@@ -1265,7 +1691,7 @@ impl Pane {
         if entry.name == ".." {
             Some(dir.parent().unwrap_or(&dir).to_path_buf())
         } else {
-            Some(dir.join(&entry.name))
+            Some(self.entry_path(entry))
         }
     }
 
@@ -1391,12 +1817,19 @@ impl Pane {
         }
 
         let name = entry.name.clone();
+        // Up in the tree: the directory left shows open in its parent.
+        if name == ".."
+            && self.tree_active()
+            && let Location::Dir(dir) = &self.location
+        {
+            self.expanded.insert(dir.clone());
+        }
         let (location, left_name) = match &self.location {
             Location::Dir(dir) if name == ".." => (
                 Location::Dir(dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf)),
                 dir.file_name().map(|n| n.to_string_lossy().to_string()),
             ),
-            Location::Dir(dir) => (Location::Dir(dir.join(&name)), None),
+            Location::Dir(dir) => (Location::Dir(join_rel(dir, &name)), None),
             // Out of the archive's top: back on the archive file.
             Location::Archive { archive, inner } if name == ".." && inner.is_empty() => (
                 Location::Dir(self.real_dir().to_path_buf()),
@@ -1470,6 +1903,22 @@ impl Pane {
             .unwrap_or(candidate);
         self.set_cwd(new_path)
     }
+}
+
+/// `base` joined with a row's name, which in the tree is a `/`-separated
+/// path from the pane's directory (see `Entry::name`).
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    path.extend(rel.split('/').filter(|part| !part.is_empty()));
+    path
+}
+
+/// A path below the pane's directory as a row's name: `/`-separated.
+fn rel_string(rel: &Path) -> String {
+    rel.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// `base` joined with `rest`, `.` and `..` taken out by name (an archive
@@ -1913,5 +2362,274 @@ mod tests {
         let row = pane.selected_change().unwrap();
         assert_eq!((row.group, row.path.as_str()), (Group::Staged, "b"));
         assert!(pane.changes.as_ref().unwrap().follow.is_none());
+    }
+
+    /// `src/{app/, ui/tests.rs, .hidden, app.rs, big.rs}`, `docs/`,
+    /// `Cargo.toml`: a pane on it in the tree.
+    fn tree_pane(name: &str) -> (Pane, PathBuf) {
+        let dir = crate::fs_ops::test_dir(&format!("pc_tree_{name}"));
+        fs::create_dir_all(dir.join("src/app")).unwrap();
+        fs::create_dir_all(dir.join("src/ui")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("src/ui/tests.rs"), "t").unwrap();
+        fs::write(dir.join("src/.hidden"), "h").unwrap();
+        fs::write(dir.join("src/app.rs"), "a").unwrap();
+        fs::write(dir.join("src/big.rs"), "bbbbbbbb").unwrap();
+        fs::write(dir.join("Cargo.toml"), "c").unwrap();
+        let mut pane = Pane::new(dir.clone(), true).unwrap();
+        pane.set_tree(true).unwrap();
+        (pane, dir)
+    }
+
+    fn at(pane: &mut Pane, name: &str) {
+        pane.select_name(name);
+        assert_eq!(pane.entries[pane.selected].name, name);
+    }
+
+    #[test]
+    fn right_opens_a_directory_then_steps_in_and_left_closes_or_goes_up() {
+        let (mut pane, dir) = tree_pane("arrows");
+        assert_eq!(names(&pane), ["..", "docs", "src", "Cargo.toml"]);
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        // Below it, sorted, hidden files left out as at the top; the rest
+        // shifted down; the cursor stays.
+        assert_eq!(
+            names(&pane),
+            [
+                "..",
+                "docs",
+                "src",
+                "src/app",
+                "src/ui",
+                "src/app.rs",
+                "src/big.rs",
+                "Cargo.toml"
+            ]
+        );
+        assert_eq!(pane.entries[3].depth, 1);
+        assert_eq!(pane.entries[3].leaf(), "app");
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        // Open already: → steps onto its first row.
+        pane.tree_right().unwrap();
+        assert_eq!(pane.entries[pane.selected].name, "src/app");
+        // A file or closed directory: ← goes to the directory above.
+        at(&mut pane, "src/big.rs");
+        pane.tree_right().unwrap();
+        assert_eq!(pane.entries[pane.selected].name, "src/big.rs");
+        pane.tree_left();
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        // ← on an open one closes it; at the top level ← then does nothing.
+        pane.tree_left();
+        assert_eq!(names(&pane), ["..", "docs", "src", "Cargo.toml"]);
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        pane.tree_left();
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        at(&mut pane, "Cargo.toml");
+        pane.tree_left();
+        assert_eq!(pane.entries[pane.selected].name, "Cargo.toml");
+        // Off the tree, ←/→ do nothing.
+        pane.set_tree(false).unwrap();
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        assert_eq!(names(&pane), ["..", "docs", "src", "Cargo.toml"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_a_directory_with_the_cursor_inside_puts_it_on_the_directory() {
+        let (mut pane, dir) = tree_pane("collapse_cursor");
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui/tests.rs");
+        pane.toggle_mark_selected();
+        assert!(pane.marked.contains("src/ui/tests.rs"));
+        assert_eq!(pane.entries[pane.selected].name, "src/app.rs");
+        at(&mut pane, "src/ui/tests.rs");
+        let src = pane.entries.iter().position(|e| e.name == "src").unwrap();
+        pane.collapse_at(src);
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        // Marks don't stay on rows out of sight, nor do the directories
+        // opened under it.
+        assert!(pane.marked.is_empty());
+        pane.tree_right().unwrap();
+        assert!(!names(&pane).contains(&"src/ui/tests.rs"));
+        // A cursor below the closed rows stays on its row.
+        at(&mut pane, "Cargo.toml");
+        pane.collapse_at(src);
+        assert_eq!(pane.entries[pane.selected].name, "Cargo.toml");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nested_rows_follow_the_sort_and_the_hidden_setting() {
+        let (mut pane, dir) = tree_pane("sort_hidden");
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        pane.set_sort(SortKey::Size).unwrap();
+        let level: Vec<&str> = pane
+            .entries
+            .iter()
+            .filter(|e| e.depth == 1)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(level, ["src/app", "src/ui", "src/big.rs", "src/app.rs"]);
+        // The cursor kept on its row.
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        pane.hide_hidden = false;
+        pane.reload_keeping_selection().unwrap();
+        assert!(names(&pane).contains(&"src/.hidden"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reload_keeps_open_directories_the_cursor_and_drops_vanished_ones() {
+        let (mut pane, dir) = tree_pane("reload");
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui");
+        pane.tree_right().unwrap();
+        at(&mut pane, "docs");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui/tests.rs");
+        assert!(!pane.changed_on_disk().unwrap());
+        // A file new in an open directory below: a change to look again at.
+        fs::write(dir.join("src/ui/new.rs"), "n").unwrap();
+        fs::write(dir.join("docs/readme"), "r").unwrap();
+        assert!(pane.changed_on_disk().unwrap());
+        pane.reload_keeping_selection().unwrap();
+        assert!(names(&pane).contains(&"src/ui/new.rs"));
+        assert!(names(&pane).contains(&"docs/readme"));
+        assert_eq!(pane.entries[pane.selected].name, "src/ui/tests.rs");
+        // An open directory gone: no error, it's just not there.
+        fs::remove_dir_all(dir.join("src/ui")).unwrap();
+        assert!(pane.changed_on_disk().unwrap());
+        pane.reload_keeping_selection().unwrap();
+        assert!(!names(&pane).iter().any(|n| n.starts_with("src/ui")));
+        // Made again, it comes back closed.
+        fs::create_dir_all(dir.join("src/ui")).unwrap();
+        fs::write(dir.join("src/ui/x.rs"), "x").unwrap();
+        pane.reload().unwrap();
+        assert!(names(&pane).contains(&"src/ui"));
+        assert!(!names(&pane).contains(&"src/ui/x.rs"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn enter_and_dotdot_keep_the_tree_open_and_the_left_directory_opens_in_its_parent() {
+        let (mut pane, dir) = tree_pane("enter_up");
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui");
+        pane.tree_right().unwrap();
+        // Enter on a nested directory: it's the pane's now, `ui` still open.
+        at(&mut pane, "src");
+        pane.selected += 1;
+        assert_eq!(pane.entries[pane.selected].name, "src/app");
+        at(&mut pane, "src/ui");
+        assert_eq!(pane.enter_selected().unwrap(), None);
+        assert_eq!(pane.real_dir(), dir.join("src/ui"));
+        assert_eq!(names(&pane), ["..", "tests.rs"]);
+        // Up: `ui` opens in `src`, the cursor on it.
+        pane.selected = 0;
+        pane.enter_selected().unwrap();
+        assert_eq!(pane.real_dir(), dir.join("src"));
+        assert_eq!(pane.entries[pane.selected].name, "ui");
+        assert!(names(&pane).contains(&"ui/tests.rs"));
+        // Up again: `src` opens too, with `ui` still open inside.
+        pane.selected = 0;
+        pane.enter_selected().unwrap();
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        assert!(names(&pane).contains(&"src/ui/tests.rs"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn marks_across_levels_give_real_paths_and_a_marked_directory_takes_its_rows() {
+        let (mut pane, dir) = tree_pane("marks");
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        at(&mut pane, "src/ui");
+        pane.tree_right().unwrap();
+        for name in ["src/ui/tests.rs", "Cargo.toml", "src/big.rs"] {
+            let idx = pane.entries.iter().position(|e| e.name == name).unwrap();
+            pane.toggle_mark_at(idx);
+        }
+        assert_eq!(
+            pane.marked_items(),
+            [
+                ("tests.rs".to_string(), dir.join("src/ui/tests.rs")),
+                ("big.rs".to_string(), dir.join("src/big.rs")),
+                ("Cargo.toml".to_string(), dir.join("Cargo.toml")),
+            ]
+        );
+        // `src` marked too: what's inside goes with it, once.
+        let src = pane.entries.iter().position(|e| e.name == "src").unwrap();
+        pane.toggle_mark_at(src);
+        assert_eq!(
+            pane.marked_items(),
+            [
+                ("src".to_string(), dir.join("src")),
+                ("Cargo.toml".to_string(), dir.join("Cargo.toml")),
+            ]
+        );
+        // Select Files and the quick search go by the name alone.
+        pane.clear_marks();
+        assert_eq!(pane.mark_matching("t*", true), 1);
+        assert!(pane.marked.contains("src/ui/tests.rs"));
+        let found = pane.find_match("src", 0, true).unwrap();
+        assert_eq!(pane.entries[found].name, "src");
+        assert_eq!(pane.find_match("ui/", 0, true), None);
+        // Tree off: the rows below and their marks go, the cursor on the
+        // top-level row it was under.
+        at(&mut pane, "src/big.rs");
+        pane.set_tree(false).unwrap();
+        assert_eq!(pane.entries[pane.selected].name, "src");
+        assert!(pane.marked.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_of_nested_rows_and_the_directory_the_cursor_is_in() {
+        let (mut pane, dir) = tree_pane("paths");
+        assert_eq!(pane.cursor_dir(), dir);
+        at(&mut pane, "src");
+        pane.tree_right().unwrap();
+        assert_eq!(pane.cursor_dir(), dir);
+        at(&mut pane, "src/big.rs");
+        assert_eq!(pane.selected_path(), Some(dir.join("src/big.rs")));
+        assert_eq!(pane.preview_target(), Some(dir.join("src/big.rs")));
+        assert_eq!(pane.preview_title(), dir.join("src/big.rs"));
+        assert_eq!(pane.cursor_dir(), dir.join("src"));
+        // Onto a row by its path; one not shown isn't found.
+        assert!(pane.select_path(&dir.join("Cargo.toml")));
+        assert!(pane.select_path(&dir.join("src/app")));
+        assert_eq!(pane.entries[pane.selected].name, "src/app");
+        assert!(!pane.select_path(&dir.join("src/ui/tests.rs")));
+        // `select_name` is the top level's: a nested row of the same
+        // name doesn't take it.
+        fs::write(dir.join("app.rs"), "top").unwrap();
+        pane.reload().unwrap();
+        pane.select_name("app.rs");
+        assert_eq!(pane.entries[pane.selected].depth, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_archive_is_listed_flat_with_the_tree_on() {
+        let (mut pane, dir) = tree_pane("archive_flat");
+        assert!(pane.tree_active());
+        let zip = dir.join("x.zip");
+        crate::archive::tests::zip_with(&zip, &[("d/", b""), ("d/f.txt", b"f")]);
+        let archive = crate::archive::open(&zip).unwrap();
+        pane.enter_archive(archive).unwrap();
+        assert!(!pane.tree_active());
+        assert!(pane.view.tree);
+        at(&mut pane, "d");
+        pane.tree_right().unwrap();
+        assert_eq!(names(&pane), ["..", "d"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

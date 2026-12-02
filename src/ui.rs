@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
@@ -22,7 +24,7 @@ use crate::job::Job;
 use crate::logging;
 use crate::menu::{Action, FN_KEYS};
 use crate::pack::PackDialog;
-use crate::pane::{Pane, SortKey};
+use crate::pane::{self, Pane, PaneView, SortKey};
 use crate::preview::{self, PreviewContent};
 use crate::transfer::{TextField, Transfer};
 use ratatui_image::Image;
@@ -407,15 +409,17 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    if layout.command_line_shown {
-        draw_command_line(frame, layout.command_line, app);
+    app.command_line_hit = if layout.command_line_shown {
+        draw_command_line(frame, layout.command_line, app)
     } else if !app.command_line.is_empty() || app.quick_search.is_some() {
         // Typing still goes to the command line; while it has something
         // on it, it shows over the panes' bottom row, like the menu bar
         // over their top one.
         frame.render_widget(Clear, layout.command_line);
-        draw_command_line(frame, layout.command_line, app);
-    }
+        draw_command_line(frame, layout.command_line, app)
+    } else {
+        None
+    };
     match layout.key_bar {
         Some(area) => draw_fn_key_bar(frame, area, app),
         None => app.fn_key_tiles.clear(),
@@ -646,6 +650,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Alt+F1    Left = Right   Point left pane at right pane's dir",
             "Alt+F2    Right = Left   Point right pane at left pane's dir",
             "Alt+F/O/C Menu           Open the File/Options/Command menu",
+            "Alt+L/R   Left/Right     That pane's view, sort, Re-read",
             "Ctrl+G    Git Changes    The repo's changes (see the Git page)",
             "",
             "Tab       Switch the active pane",
@@ -686,12 +691,16 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
         &[
             "Type anywhere to fill the command line; Enter runs it in the",
             "active pane's directory, or opens the selection if it's empty.",
+            "Typed on: Left/Right (Ctrl: by word), Home/End, Del edit it.",
             "Esc clears it, or closes F3's view. A paste never runs it:",
             "only its first line goes in, to check and run with Enter.",
             "",
-            "Command > Sort by Name/Type/Size/Date sorts the active pane;",
-            "picking the same sort again reverses it. Each pane keeps its",
-            "own sort (shown top right, e.g. [Size\u{2193}]), saved on quit.",
+            "Left/Right menus, for that pane: Full or Brief (no columns),",
+            "Tree, the Size/Date/Time columns, the sort (Name, Extension,",
+            "Time, Size; the same again reverses it) and Re-read. Space",
+            "there applies an item and keeps the menu open. Each pane",
+            "keeps its own for the next start. A column header sorts",
+            "too; sorted by type, Name's says Type and reverses it.",
             "",
             "File > Rename Selected (two or more marked) edits the names in",
             "$EDITOR, one per line, and asks before renaming.",
@@ -714,8 +723,8 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+G goes to a line (in hex: an offset, as F5); Settings:",
             "Line numbers shows them down the left of the text.",
             "Code is coloured by its syntax, known from the file's name or",
-            "first line (Settings: Syntax highlighting); lines over 16 KB",
-            "stay plain.",
+            "first line (Settings: Syntax highlighting), in a diff too;",
+            "lines over 16 KB stay plain.",
             "The bottom line counts a text's lines and words (n+: of",
             "the first 1 MB only), a diff's added and removed lines.",
             "",
@@ -724,7 +733,10 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "With the keys on the preview:",
             "F3        Hex/Text      Switch a text file to hex and back",
             "F5        Goto          Go to 0x1A40, 1A40h, 6720 or 50%",
-            "Options > Hex View does what F3 does. Another file starts",
+            "A changed file opens as its diff: F3 goes Diff, Text, Hex",
+            "and back (the key names the next). A changed binary file",
+            "shows as binaries do, \"modified (binary)\" on the bottom line.",
+            "Options > Hex View turns hex on and off. Another file starts",
             "as it comes again. The bottom line shows where you are.",
             "",
             "A file on disk scrolls through to its end, however big; in an",
@@ -804,10 +816,33 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Esc       Back          The listing as it was (Ctrl+G as well)",
             "",
             "F3 on a changed file in the listing shows its diff with HEAD.",
-            "Ctrl+D in a diff: readable (no +/-, coloured bands, a line",
+            "Ctrl+D in a diff: readable (no +/-, coloured text, a line",
             "\u{2500}\u{2500} line 12 for each hunk) or git's own; Settings picks",
             "the one to start with. Ctrl+G there: a line of the new file.",
             "The view follows git by itself, with Git status off as well.",
+        ],
+    ),
+    (
+        "Tree",
+        &[
+            "Left/Right > Tree lists a pane as a tree, with Full or Brief:",
+            "the columns stay as they're set.",
+            "",
+            "\u{2192}         Open        A closed directory opens below it;",
+            "                      on an open one: to its first entry",
+            "\u{2190}         Close       An open directory closes; anywhere",
+            "                      else: up to the directory it's in",
+            "Enter     Go in       The directory becomes the pane's, as",
+            "                      always; .. goes up and keeps it open",
+            "Mouse     \u{25b8}/\u{25be}         A click on the triangle opens/closes",
+            "",
+            "With text on the command line, \u{2190}/\u{2192} are its own.",
+            "F3, F4, F5, F6, F8, Rename and marks work on nested files where",
+            "they are; marks can come from several levels (Rename Selected",
+            "wants them in one directory). MkDir and New File make theirs",
+            "in the directory of the row under the cursor. Quick search",
+            "goes by the names shown. Open directories stay open after a",
+            "reload; an archive is always listed flat (Tree is gray there).",
         ],
     ),
 ];
@@ -2730,8 +2765,9 @@ const WIDE_PANE_NAME_WIDTH: usize = 20;
 /// Which listing columns a pane shows and how wide its name column is,
 /// worked out once from the pane's content width (borders excluded) so the
 /// rows, the column headers, the column lines and the status line all
-/// agree. The name always shows; Size, Date and Time are dropped whole,
-/// Time first, when the pane is too narrow for them.
+/// agree. The name always shows; Size, Date and Time show where the pane's
+/// view has them (`PaneView`: none in Brief), dropped whole, Time first,
+/// when the pane is too narrow for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Columns {
     /// The margin, in cells, before each shown Size, Date and Time value
@@ -2749,16 +2785,18 @@ struct Columns {
 impl Columns {
     /// `shared_width` (`u16::MAX` for none) limits which columns show, as
     /// the narrower pane's width does for both; the name still takes all
-    /// of `inner_width` the shown columns leave.
-    fn for_width(inner_width: u16, shared_width: u16) -> Self {
+    /// of `inner_width` the shown columns leave. Only the columns `view`
+    /// has can show.
+    fn for_width(inner_width: u16, shared_width: u16, view: PaneView) -> Self {
         let inner = inner_width as usize;
         let fits = inner_width.min(shared_width) as usize;
-        let layout = |pad, size, date, time| Columns {
+        let full = !view.brief;
+        let layout = |pad, size: bool, date: bool, time: bool| Columns {
             pad,
             name: 0,
-            size,
-            date,
-            time,
+            size: size && full && view.size,
+            date: date && full && view.date,
+            time: time && full && view.time,
         };
         // Widest first: every column with margins, then without, then
         // fewer columns, until the name keeps its minimum.
@@ -2865,7 +2903,8 @@ fn command_prompt(cwd: &Path, width: u16) -> String {
     format!("{shown}> ")
 }
 
-fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
+/// Returns where the typed text went (see `App::command_line_hit`).
+fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) -> Option<(Rect, usize)> {
     let cwd = match app.active {
         Side::Left => app.left.real_dir(),
         Side::Right => app.right.real_dir(),
@@ -2904,6 +2943,7 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
         Color::Green
     };
     let mut spans = Vec::new();
+    let mut hit = None;
     // The 1-column indent looks right against the terminal's own
     // background, but looks off-balance once the row has its own solid
     // blue/black backgrounds (classic mode) — skip it there.
@@ -2930,14 +2970,47 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
         ));
     } else {
+        let prompt = command_prompt(cwd, area.width);
+        let text_x = u16::from(!app.classic_style) + Span::raw(prompt.as_str()).width() as u16;
         spans.push(Span::styled(
-            command_prompt(cwd, area.width),
+            prompt,
             Style::default().fg(cwd_fg).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(
-            &app.command_line,
-            Style::default().fg(typed_text_fg),
-        ));
+        // What's typed, scrolled sideways to keep the cursor in view: a
+        // reversed cell, as in the dialogs' fields, while the keyboard is
+        // here and something is typed (nothing typed, the line looks as it
+        // always did).
+        let style = Style::default().fg(typed_text_fg);
+        let field = &app.command_line;
+        let chars: Vec<char> = field.text().chars().collect();
+        let cursor = field.cursor();
+        let room = area.width.saturating_sub(text_x) as usize;
+        let (start, end) = visible_chars(&chars, cursor, room.max(1));
+        let slice = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+        let mut first_x = text_x;
+        if start > 0 {
+            spans.push(Span::styled("…", style));
+            first_x += 1;
+        }
+        if field.is_empty() || !app.command_line_has_keyboard() {
+            spans.push(Span::styled(slice(start, end), style));
+        } else {
+            spans.push(Span::styled(slice(start, cursor), style));
+            let under = chars.get(cursor).map_or(" ".to_string(), char::to_string);
+            spans.push(Span::styled(under, style.add_modifier(Modifier::REVERSED)));
+            if end > cursor + 1 {
+                spans.push(Span::styled(slice(cursor + 1, end), style));
+            }
+        }
+        if end < chars.len() {
+            spans.push(Span::styled("…", style));
+        }
+        if !field.is_empty() && first_x < area.width {
+            hit = Some((
+                Rect::new(area.x + first_x, area.y, area.width - first_x, 1),
+                start,
+            ));
+        }
     }
     let line = Line::from(spans);
     let paragraph = if app.classic_style {
@@ -2946,6 +3019,7 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(line)
     };
     frame.render_widget(paragraph, area);
+    hit
 }
 
 fn format_modified(modified: Option<std::time::SystemTime>) -> String {
@@ -2982,11 +3056,6 @@ mod classic {
     pub const DIFF_REMOVED_FG: Color = Color::Rgb(0xFF, 0x87, 0x87);
     pub const DIFF_HUNK_FG: Color = INACTIVE_BORDER_FG;
     pub const DIFF_NOTE_FG: Color = FN_KEY_NUM_FG;
-    /// The readable diff's added and removed lines: DOS's own green and red
-    /// behind white text.
-    pub const DIFF_ADDED_BG: Color = Color::Rgb(0, 170, 0);
-    pub const DIFF_REMOVED_BG: Color = Color::Rgb(170, 0, 0);
-    pub const DIFF_BG_TEXT_FG: Color = Color::Rgb(255, 255, 255);
     /// Line numbers beside the text: the F-key numbers' light grey, a
     /// step back from the turquoise text yet clearly readable on the blue;
     /// the thin line after them in the inactive border's darker cyan.
@@ -3146,7 +3215,23 @@ fn draw_pane(
         .view
         .as_ref()
         .filter(|_| show_git && !pane.in_archive());
-    let marks = git.and(pane.git.marks(pane.real_dir()));
+    // Each directory's marks, looked up once a frame: the pane's own,
+    // and in the tree each open one's.
+    let mut dir_marks: HashMap<&str, Option<Cow<git::DirMarks>>> = HashMap::new();
+    if git.is_some() {
+        for entry in &pane.entries {
+            let parent = entry.parent_rel();
+            if !dir_marks.contains_key(parent) {
+                dir_marks.insert(parent, pane.dir_marks(parent));
+            }
+        }
+    }
+    let marks_of = |entry: &pane::Entry| {
+        dir_marks
+            .get(entry.parent_rel())
+            .and_then(|marks| marks.as_deref())
+    };
+    let tree = pane.tree_active();
     let border_style = pane_border_style(is_active, classic_style);
 
     // The title is just the pane's own directory — it used to fold in the
@@ -3167,7 +3252,18 @@ fn draw_pane(
     };
 
     // -2 for the pane's own left/right border.
-    let columns = Columns::for_width(area.width.saturating_sub(2), columns_width);
+    let columns = Columns::for_width(area.width.saturating_sub(2), columns_width, pane.view);
+    // The status row's columns: the cursor entry's size and date even in
+    // Brief, as Norton Commander's mini status has them.
+    let status_columns = if pane.view.brief {
+        Columns::for_width(
+            area.width.saturating_sub(2),
+            columns_width,
+            PaneView::default(),
+        )
+    } else {
+        columns
+    };
     let name_width = columns.name;
     // In a work tree the name column ends in a space and the git marker,
     // kept while the pane moves between directories so the layout doesn't
@@ -3184,7 +3280,8 @@ fn draw_pane(
         .enumerate()
         .map(|(idx, entry)| {
             let is_marked = pane.marked.contains(&entry.name);
-            let ignored = marks.is_some_and(|m| m.is_ignored(&entry.name));
+            let marks = marks_of(entry);
+            let ignored = marks.is_some_and(|m| m.is_ignored(entry.leaf()));
             let fg = if is_marked {
                 MARKED_FG
             } else if ignored {
@@ -3259,14 +3356,18 @@ fn draw_pane(
             } else {
                 format_size(entry.size)
             };
-            let name = fit_name(&entry.name, name_text_width);
+            let name = if tree {
+                fit_name(&tree_label(pane, entry), name_text_width)
+            } else {
+                fit_name(&entry.name, name_text_width)
+            };
             // Padded even when empty (".." has no date), so every row — and
             // the cursor bar on it — spans the full width.
             if git.is_none() {
                 let label = columns.cells(&name, &size_label, &date);
                 return ListItem::new(Line::from(Span::styled(label, style)));
             }
-            let kind = marks.and_then(|m| m.kind_of(&entry.name));
+            let kind = marks.and_then(|m| m.kind_of(entry.leaf()));
             // The cursor bar and a marked entry look as they always do,
             // marker included; elsewhere it gets its own muted color.
             let marker_style = match kind {
@@ -3354,8 +3455,8 @@ fn draw_pane(
                     format_size(entry.size)
                 };
                 let date = format_modified(entry.modified);
-                let name = fit_name(&entry.name, name_width);
-                columns.cells(&name, &size, &date)
+                let name = fit_name(&entry.name, status_columns.name);
+                status_columns.cells(&name, &size, &date)
             }
             _ => {
                 let (files, dirs) = pane.totals();
@@ -3429,7 +3530,10 @@ fn draw_pane(
                     width: width as u16,
                     ..header
                 };
+                // Sorted by type, Name's header shows it (see
+                // `column_header_line`), and a click there turns it around.
                 let key = match idx {
+                    0 if pane.sort_key == SortKey::Extension => SortKey::Extension,
                     0 => SortKey::Name,
                     1 => SortKey::Size,
                     _ => SortKey::Modified,
@@ -3472,6 +3576,26 @@ fn draw_pane(
         headers,
         title: title_rect(area, &title),
     }
+}
+
+/// The tree's triangles before a directory, closed and open — the same the
+/// Changes view puts before an unpushed commit.
+const TRIANGLE_CLOSED: char = '\u{25b8}';
+const TRIANGLE_OPEN: char = '\u{25be}';
+
+/// A row's name in the tree: two cells in per level, then a directory's
+/// triangle (two spaces for a file or `..`, so the names line up) and the
+/// name alone.
+fn tree_label(pane: &Pane, entry: &pane::Entry) -> String {
+    let indent = "  ".repeat(entry.depth);
+    let mark = if !entry.is_dir || entry.name == ".." {
+        ' '
+    } else if pane.is_expanded(entry) {
+        TRIANGLE_OPEN
+    } else {
+        TRIANGLE_CLOSED
+    };
+    format!("{indent}{mark} {}", entry.leaf())
 }
 
 /// A pane's border: bright while it's the active one.
@@ -3832,7 +3956,7 @@ fn draw_changes_pane(
                     ],
                     width.saturating_sub(3),
                 );
-                lines.push(row_line('\u{25b8}', file_fg, pieces, is_cursor));
+                lines.push(row_line(TRIANGLE_CLOSED, file_fg, pieces, is_cursor));
                 targets.push(Some(changes.rows.len() + n));
             }
         }
@@ -4091,6 +4215,9 @@ fn draw_preview_pane(
         status_bar,
     } = look;
     let title = source.preview_title().to_string_lossy().into_owned();
+    // A changed file shown as a binary one, not as its diff, says so on
+    // the status bar.
+    let changed_note = preview::changed_binary_note(source);
     // A diff says which.
     let label = match preview::diff_request(source) {
         Some(request) if !request.path.ends_with('/') => match request.kind {
@@ -4151,6 +4278,7 @@ fn draw_preview_pane(
 
     if let Some(data) = hex_data {
         crate::syntax::forget();
+        preview::forget_diff_colours();
         draw_hex(
             frame,
             area,
@@ -4158,6 +4286,7 @@ fn draw_preview_pane(
             HexPlace {
                 body: inner,
                 footer: footer.then_some(border_style),
+                note: changed_note,
             },
             &data,
             hex_top,
@@ -4166,17 +4295,17 @@ fn draw_preview_pane(
         return;
     }
 
-    if images.is_detected()
-        && !source.in_archive()
-        && let Some(entry) = source.selected_entry()
-        && !entry.is_dir
-        && preview::is_image(&entry.name)
-        && let Some(path) = source.preview_target()
-    {
+    if let Some(path) = preview::picture_target(source, images.is_detected()) {
         crate::syntax::forget();
+        preview::forget_diff_colours();
+        let note = changed_note.map(str::to_string);
+        let block = match &note {
+            Some(note) if !footer => block.title_bottom(Line::from(note.clone()).right_aligned()),
+            _ => block,
+        };
         frame.render_widget(block, area);
         if footer {
-            draw_preview_footer(frame, area, inner, None, border_style, classic_style);
+            draw_preview_footer(frame, area, inner, note, border_style, classic_style);
         }
         if !covered {
             draw_preview_image(frame, inner, images, &path);
@@ -4196,7 +4325,7 @@ fn draw_preview_pane(
     // The view's rows, as above, less the find bar's: if open, it takes
     // their last (searching this file).
     let body = inner;
-    let find = find.filter(|find| source.preview_target().as_ref() == Some(&find.target));
+    let find = find.filter(|find| preview::text_target(source).as_ref() == Some(&find.target));
     let bar_area = find
         .filter(|find| find.text.find.is_some() && inner.height > 1)
         .map(|_| {
@@ -4210,13 +4339,13 @@ fn draw_preview_pane(
     let editor_look = EditorLook::of(classic_style);
     let mut is_text = false;
     let mut colours = None;
+    let mut diff_coloured = false;
     let content = preview::build_preview(source);
     // What the status bar (or the bottom border) says of it, as much as
     // fits between the corners.
-    let status = fit_status(
-        &preview_status(&content),
-        area.width.saturating_sub(2) as usize,
-    );
+    let mut parts = preview_status(&content);
+    parts.extend(changed_note.map(str::to_string));
+    let status = fit_status(&parts, area.width.saturating_sub(2) as usize);
     let lines: Vec<Line> = match content {
         PreviewContent::Empty => Vec::new(),
         PreviewContent::Directory(entries) => entries
@@ -4252,14 +4381,12 @@ fn draw_preview_pane(
         ))],
         content @ (PreviewContent::Text(_) | PreviewContent::Diff(_)) => {
             is_text = true;
-            let (text_lines, classes, readable) = match &content {
-                PreviewContent::Text(lines) => (lines.as_slice(), None, false),
-                PreviewContent::Diff(diff) => (
-                    diff.lines.as_slice(),
-                    Some(diff.classes.as_slice()),
-                    diff.readable,
-                ),
-                _ => (&[][..], None, false),
+            let (text_lines, classes) = match &content {
+                PreviewContent::Text(lines) => (lines.as_slice(), None),
+                PreviewContent::Diff(diff) => {
+                    (diff.lines.as_slice(), Some(diff.classes.as_slice()))
+                }
+                _ => (&[][..], None),
             };
             // Line numbers (the setting) take the left of the text's width;
             // a diff's, a column for the old file's and one for the new's.
@@ -4296,6 +4423,16 @@ fn draw_preview_pane(
                     first + height,
                 ));
             }
+            // A diff's, of the code in its lines, worked out once for the
+            // whole diff.
+            let diff_colours = match &content {
+                PreviewContent::Diff(diff) if syntax => {
+                    diff_coloured = true;
+                    preview::diff_syntax_name(source)
+                        .and_then(|name| preview::diff_colours(diff, &name))
+                }
+                _ => None,
+            };
             let plain_style = |line: usize, col: usize| {
                 colours
                     .as_ref()
@@ -4304,7 +4441,21 @@ fn draw_preview_pane(
             };
             let find_style = |line: usize, col: usize| {
                 if let Some(classes) = classes {
-                    return diff_line_style(classes[line], readable, classic_style, text_style);
+                    let class = classes[line];
+                    let style = diff_line_style(class, classic_style, text_style);
+                    // Only the lines left as they were take the code's
+                    // colours: added and removed ones stay all green or red.
+                    if class != crate::git_diff::LineClass::Context {
+                        return style;
+                    }
+                    let category = diff_colours
+                        .as_ref()
+                        .and_then(|colours| colours.get(line))
+                        .and_then(|spans| crate::syntax::category_at(spans, col));
+                    return match category {
+                        Some(category) => over_diff(style, syntax_style(category, classic_style)),
+                        None => style,
+                    };
                 }
                 let pos = Pos::new(line, col);
                 if selection.is_some_and(|(start, end)| start <= pos && pos < end) {
@@ -4356,21 +4507,7 @@ fn draw_preview_pane(
                         |col| find_style(line_idx, col),
                         None,
                     );
-                    // A readable diff's added and removed lines are a band
-                    // of colour across, empty ones too.
-                    if let Some(classes) = classes
-                        && readable
-                        && matches!(
-                            classes[line_idx],
-                            crate::git_diff::LineClass::Added | crate::git_diff::LineClass::Removed
-                        )
-                    {
-                        let style = find_style(line_idx, 0);
-                        let fill = cols.saturating_sub(row.width());
-                        row.spans.push(Span::styled(" ".repeat(fill), style));
-                    }
-                    // Outside the readable view's bands, so the numbers
-                    // read the same on every line.
+                    // The numbers read the same on every line.
                     if let Some((numbers, widths)) = diff_numbers {
                         let (old, new) = match numbers.get(line_idx) {
                             Some(&numbers) if idx == 0 => numbers,
@@ -4405,6 +4542,9 @@ fn draw_preview_pane(
 
     if colours.is_none() {
         crate::syntax::forget();
+    }
+    if !diff_coloured {
+        preview::forget_diff_colours();
     }
 
     let (block, status) = match status {
@@ -4501,6 +4641,9 @@ fn fit_status(parts: &[String], width: usize) -> Option<String> {
 struct HexPlace {
     body: Rect,
     footer: Option<Style>,
+    /// What else the status says first: a changed file's "modified
+    /// (binary)".
+    note: Option<&'static str>,
 }
 
 /// The quick view's hex dump of `data` in the framed `area`: rows from the
@@ -4563,7 +4706,15 @@ fn draw_hex(
         None => format!("first {}", human_bytes(data.len)),
     };
     let position = format!("0x{first:X} / {of}  {percent}%");
-    let fits = position.chars().count() + 2 <= area.width as usize;
+    let fits = |text: &str| text.chars().count() + 2 <= area.width as usize;
+    // A changed file's note first, if there's room for both.
+    let position = match place.note {
+        Some(note) if fits(&format!("{note} \u{b7} {position}")) => {
+            format!("{note} \u{b7} {position}")
+        }
+        _ => position,
+    };
+    let fits = fits(&position);
     let block = if fits && place.footer.is_none() {
         block.title_bottom(Line::from(position.clone()).right_aligned())
     } else {
@@ -4578,13 +4729,11 @@ fn draw_hex(
 }
 
 /// A diff line's colour: muted, from the palette in use — added green,
-/// removed red, hunk headers cyan, file headers bold, notes dimmed. In the
-/// readable view (no `+`/`-` to tell them apart) added and removed lines
-/// get a green and a red background instead, dark text on it, and the
-/// separators the hunk headers' colour.
+/// removed red, hunk headers cyan, file headers bold, notes dimmed. The
+/// readable view's lines look the same, without the `+`/`-`; its
+/// separators take the hunk headers' colour.
 fn diff_line_style(
     class: crate::git_diff::LineClass,
-    readable: bool,
     classic_style: bool,
     text_style: Style,
 ) -> Style {
@@ -4592,19 +4741,9 @@ fn diff_line_style(
     let fg = |default: Color, classic: Color| {
         Style::default().fg(if classic_style { classic } else { default })
     };
-    let bg = |default: Color, classic: Color| {
-        let (bg, fg) = if classic_style {
-            (classic, classic::DIFF_BG_TEXT_FG)
-        } else {
-            (default, Color::Black)
-        };
-        Style::default().bg(bg).fg(fg)
-    };
     match class {
         LineClass::FileHeader => text_style.add_modifier(Modifier::BOLD),
         LineClass::Hunk | LineClass::Separator => fg(Color::Cyan, classic::DIFF_HUNK_FG),
-        LineClass::Added if readable => bg(Color::Green, classic::DIFF_ADDED_BG),
-        LineClass::Removed if readable => bg(Color::Red, classic::DIFF_REMOVED_BG),
         LineClass::Added => fg(Color::Green, classic::DIFF_ADDED_FG),
         LineClass::Removed => fg(Color::Red, classic::DIFF_REMOVED_FG),
         LineClass::Context => text_style,
@@ -4612,6 +4751,19 @@ fn diff_line_style(
         // are there to be read: grey, not the faint `DarkGray`.
         LineClass::Note => fg(Color::Gray, classic::DIFF_NOTE_FG),
     }
+}
+
+/// A syntax colour (`syntax`) on a diff's line styled `line`: its colour
+/// for the text, keeping the line's background and its text colour where
+/// the syntax has none of its own (`Reset`, the plain text's) or one that
+/// would vanish on that background.
+fn over_diff(line: Style, syntax: Style) -> Style {
+    let fg = match syntax.fg {
+        Some(Color::Reset) | None => line.fg,
+        Some(fg) if line.bg == Some(fg) => line.fg,
+        fg => fg,
+    };
+    Style { fg, ..line }.add_modifier(syntax.add_modifier)
 }
 
 /// How the line numbers' column looks: in which palette, and parted from

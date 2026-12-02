@@ -673,7 +673,7 @@ type Decoding = (usize, bool, mpsc::Receiver<Result<image::RgbImage>>);
 
 #[cfg(target_os = "linux")]
 fn decode_in_background(pane: &pane::Pane, idx: usize, forward: bool) -> Decoding {
-    let path = pane.real_dir().join(&pane.entries[idx].name);
+    let path = pane.entry_path(&pane.entries[idx]);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(tty_image::decode(&path));
@@ -1023,7 +1023,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// for editing, as F4 does (see `open_clicked`); a right click tags the
 /// row, as Insert does, but leaves the cursor where it was — in the
 /// Changes view it does nothing. A column header sorts by
-/// its column, and again the other way; the path in the top border goes to
+/// its column, and again the other way (Name, while sorted by type, turns
+/// that sort around); the path in the top border goes to
 /// the clipboard.
 fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
     let Some(side) = side_at(app, pos.x, pos.y) else {
@@ -1047,13 +1048,10 @@ fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
     let header = hits.headers.iter().find(|(rect, _)| rect.contains(pos));
     if let Some(&(_, key)) = header.filter(|_| !right) {
         app.last_click = None;
-        let action = match key {
-            pane::SortKey::Name => Action::SortByName,
-            pane::SortKey::Extension => Action::SortByExtension,
-            pane::SortKey::Size => Action::SortBySize,
-            pane::SortKey::Modified => Action::SortByDate,
-        };
-        return app.run_action(action);
+        // Sorted by type, Name's header is the type's (see `PaneHits`):
+        // it turns that sort around, and sorting by name again is the
+        // Left/Right menu's.
+        return app.run_action(Action::Pane(side, menu::PaneItem::Sort(key)));
     }
     if !right && hits.title.contains(pos) {
         app.last_click = None;
@@ -1064,6 +1062,7 @@ fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
         app.last_click = None;
         return Ok(());
     };
+    let column = pos.x - hits.rows.x;
     let pane = app.pane_mut(side);
     if right {
         if !pane.in_changes() {
@@ -1073,6 +1072,21 @@ fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
         return Ok(());
     }
     pane.select_row(row);
+    // The tree's triangle (two cells, after two per level) opens or closes
+    // its directory, and starts no double click.
+    if !pane.in_changes()
+        && let Some(entry) = pane.entries.get(row)
+        && pane.tree_active()
+        && entry.is_dir
+        && entry.name != ".."
+        && usize::from(column / 2) == entry.depth
+    {
+        app.last_click = None;
+        if let Err(message) = app.pane_mut(side).toggle_expanded_at(row) {
+            app.set_error(message);
+        }
+        return Ok(());
+    }
     let now = Instant::now();
     let double = app.last_click.is_some_and(|(at, at_side, at_row)| {
         at_side == side && at_row == row && now.duration_since(at) <= DOUBLE_CLICK
@@ -1317,6 +1331,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16) -> Result<()> {
         Some(action) if app.press_preview_fn_key(action) => {}
         Some(Some(action)) => app.run_action(action)?,
         Some(None) => app.open_menu(),
+        None if app.click_command_line(pos) => {}
         None => click_pane(app, pos, false)?,
     }
     Ok(())
@@ -1505,6 +1520,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             KeyCode::Up => app.menu_up(),
             KeyCode::Down => app.menu_down(),
             KeyCode::Enter => app.confirm_menu_selection()?,
+            KeyCode::Char(' ') => app.menu_space()?,
             KeyCode::F(9) => app.close_menu(),
             // The mnemonic letter switches category even while the menu
             // is already open (with or without Alt still held), so Alt+F
@@ -1628,6 +1644,12 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         }
     }
 
+    // Something typed on the command line: Left/Right, Home/End and Delete
+    // edit it (with the quick view's keyboard they stay the preview's).
+    if !(app.quick_view && app.preview_focus) && app.command_line_key(code, modifiers) {
+        return Ok(());
+    }
+
     match code {
         KeyCode::Tab => {
             if app.quick_view {
@@ -1643,6 +1665,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         KeyCode::Right if app.quick_view && app.preview_focus => app.scroll_preview_sideways(true),
         KeyCode::Up => app.active_pane().move_up(),
         KeyCode::Down => app.active_pane().move_down(),
+        // The tree's: with text typed, the command line took them above.
+        KeyCode::Left if modifiers.is_empty() => app.tree_left(),
+        KeyCode::Right if modifiers.is_empty() => app.tree_right(),
         // Classic Norton Commander: Insert tags the entry under the cursor
         // for F5/F6/F8 to act on as a batch, and steps down so repeated
         // presses sweep through a run of files.

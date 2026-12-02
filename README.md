@@ -40,7 +40,21 @@ cargo install peter-commander
 - File operations: rename, copy, move, mkdir, new file, delete
 - Delete to the desktop trash (optional, on by default); Shift+F8 deletes permanently
 - Copy/move with a progress bar, cancellable, can be sent to the background
-- Sort by name, type (extension), size, or date (Command menu), remembered per pane
+- Left and Right menus, as in Norton Commander, for that pane: Full or Brief (names only, in one
+  column), Tree, the Size, Date and Time columns each on or off, sort by name, extension (type), time
+  or size (the same again reverses it), Re-read; each pane keeps its own, remembered for the next
+  start. Brief is Full with no column: ticking a column in Brief switches to Full with just that one,
+  unticking the last one is Brief, and Full brings back the columns there were. Space on an item
+  applies it and keeps the menu open
+- Tree view (Left/Right > Tree, with Full or Brief): directories open below themselves, indented,
+  with `▸`/`▾` before them. → opens a directory (on an open one: to its first entry), ← closes it
+  (elsewhere: up to the directory it's in), a click on the triangle toggles it; Enter still goes into
+  a directory, and `..` goes up keeping it open. With text typed on the command line, ←/→ are the
+  command line's. Copy, move, delete, view, edit, rename and marks work on nested files where they
+  are, marks from several levels at once; MkDir and New File create in the directory of the row
+  under the cursor. Open directories stay open across reloads; archives are always listed flat
+- A click on a column header sorts by it, and again the other way; sorted by type, the Name header
+  says `Type ↑` and a click there reverses that sort
 - Quick search: jump to a file by typing part of its name (Command menu)
 - Rename selected files together in your `$EDITOR`, with a warning before anything is overwritten
 - Browse zip, tar, tar.gz and tar.xz archives like directories (read-only): F3 views a file in one, F5 copies files out, File > Decompress unpacks a whole archive beside it, into a directory named after it (or, for an archive of a single directory or file, just that)
@@ -52,13 +66,15 @@ cargo install peter-commander
   F4 edits the file shown; Esc closes it; its status bar, as the panes' (or with Plain panes its
   bottom border), says what's shown
   (`312 lines · 1,845 words · 12.4 KB · UTF-8`, a diff's `+12 −3`)
-- Syntax highlighting in the F3 preview (68 languages bundled with syntect: Rust, C/C++, C#,
+- Syntax highlighting in the F3 preview, diffs' code too (68 languages bundled with syntect: Rust, C/C++, C#,
   Python, JavaScript, JSON, shell, Markdown…), coloured in the background so big files open at once;
   works with both colour schemes (Settings: Syntax highlighting, on by default)
 - Hex view in the quick view, Norton Commander style: a binary file shows as offset, bytes in
   UPPERCASE hex and their code page 437 characters (16 bytes a row, 8 in a narrow pane, 8 without
   characters on an 80-column terminal); with the preview's keyboard (Tab) F3 switches a text file
-  between text and hex (also Options > Hex View; a binary one stays hex) and F5 Goto jumps to `0x1A40`, `1A40h`, `6720`
+  between text and hex (also Options > Hex View; a binary one stays hex), a changed text file
+  (in a git repo, the listing or Git Changes) round Diff, Text and Hex, the key naming the next
+  (a changed binary file shows as binaries do, `modified (binary)` on the status bar), and F5 Goto jumps to `0x1A40`, `1A40h`, `6720`
   or `50%`. A file on disk is read a window at a time, so gigabyte files scroll to their end; in
   an archive or a `.xz`/`.gz` the hex view covers the first 1 MB. No search in hex yet
 - Built-in text editor (F4) in the other pane, or full screen with F4 again:
@@ -97,7 +113,8 @@ cargo install peter-commander
   back to HEAD, and an untracked or newly added file goes to the trash
   (Shift+F8, or with the trash setting off: deleted for good). F8 leaves
   conflicts and `git add -N` files alone, saying why. F3 on a
-  changed file in the normal listing shows its diff with HEAD. Works with the
+  changed file in the normal listing shows its diff with HEAD; with the
+  preview's keyboard F3 goes on to the file's text and hex, and back. Works with the
   Git status setting off too
 - Fits a tiny terminal: as it gets shorter, the F-key bar, menu bar, status
   row, column names and command line give their rows to the files one by one

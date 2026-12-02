@@ -1,3 +1,46 @@
+use crate::app::Side;
+use crate::pane::SortKey;
+
+/// An item of the Left and Right menus, which act on that pane whichever
+/// one is active (see `Action::Pane`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneItem {
+    /// The listing with its Size, Date and Time columns (those switched on).
+    Full,
+    /// Names only, in one column: Full with no column.
+    Brief,
+    /// The directories' contents listed below them, opened with →, along
+    /// with Full or Brief.
+    Tree,
+    /// Full's columns, each on or off (ticking one in Brief is Full with
+    /// just that one; unticking the last is Brief).
+    Size,
+    Date,
+    Time,
+    /// Sorted by this; again the other way when it's already the sort.
+    Sort(SortKey),
+    /// The listing read from disk again.
+    Reread,
+}
+
+impl PaneItem {
+    pub fn label(self) -> &'static str {
+        match self {
+            PaneItem::Full => "Full",
+            PaneItem::Brief => "Brief",
+            PaneItem::Tree => "Tree",
+            PaneItem::Size => "Size",
+            PaneItem::Date => "Date",
+            PaneItem::Time => "Time",
+            PaneItem::Sort(SortKey::Name) => "Name",
+            PaneItem::Sort(SortKey::Extension) => "Extension (Type)",
+            PaneItem::Sort(SortKey::Modified) => "Time",
+            PaneItem::Sort(SortKey::Size) => "Size",
+            PaneItem::Reread => "Re-read",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open,
@@ -23,10 +66,8 @@ pub enum Action {
     ShowTerminal,
     ShowLogs,
     QuickSearch,
-    SortByName,
-    SortByExtension,
-    SortBySize,
-    SortByDate,
+    /// An item of the Left or Right menu, for that pane.
+    Pane(Side, PaneItem),
     ShowProgress,
     /// Command > Git Changes (Ctrl+G): the repo's changes listed in the
     /// active pane, and back.
@@ -80,10 +121,7 @@ impl Action {
             Action::ShowTerminal => "Show Terminal",
             Action::ShowLogs => "Show Logs",
             Action::QuickSearch => "Quick Search",
-            Action::SortByName => "Sort by Name",
-            Action::SortByExtension => "Sort by Type",
-            Action::SortBySize => "Sort by Size",
-            Action::SortByDate => "Sort by Date",
+            Action::Pane(_, item) => item.label(),
             Action::ShowProgress => "Show Progress",
             Action::GitChanges => "Git Changes",
             Action::RenameSelected => "Rename Selected",
@@ -138,11 +176,12 @@ pub struct MenuCategory {
     pub items: &'static [Action],
 }
 
-/// Options, the same in every menu bar (with the panes, the quick view,
-/// the editor, and `pce`): Settings first, then the rest always in this
+/// Options, the same in the file manager's menu bars (with the panes, the
+/// quick view, the editor): Settings first, then the rest always in this
 /// order, grayed out where they do nothing (see `App::action_enabled`)
 /// instead of coming and going, so each item stays where the hand expects
-/// it.
+/// it. `pce` has its own (`PCE_OPTIONS`): with no panes or quick view ever,
+/// their items would only ever be gray there.
 const OPTIONS: MenuCategory = MenuCategory {
     title: "Options",
     items: &[
@@ -189,11 +228,6 @@ const COMMAND: MenuCategory = MenuCategory {
         Action::QuickSearch,
         Action::GitChanges,
         Action::Separator,
-        Action::SortByName,
-        Action::SortByExtension,
-        Action::SortBySize,
-        Action::SortByDate,
-        Action::Separator,
         Action::ShowTerminal,
         Action::ShowLogs,
         Action::ShowProgress,
@@ -203,15 +237,53 @@ const COMMAND: MenuCategory = MenuCategory {
     ],
 };
 
-pub const MENU_BAR: &[MenuCategory] = &[FILE, OPTIONS, COMMAND];
+/// Left and Right, as in Norton Commander: how that pane lists its
+/// entries (Full or Brief, Full's columns, Tree), its sort and Re-read —
+/// for that pane, whichever one is active.
+const fn pane_items(side: Side) -> [Action; 14] {
+    [
+        Action::Pane(side, PaneItem::Full),
+        Action::Pane(side, PaneItem::Brief),
+        Action::Pane(side, PaneItem::Tree),
+        Action::Separator,
+        Action::Pane(side, PaneItem::Size),
+        Action::Pane(side, PaneItem::Date),
+        Action::Pane(side, PaneItem::Time),
+        Action::Separator,
+        Action::Pane(side, PaneItem::Sort(SortKey::Name)),
+        Action::Pane(side, PaneItem::Sort(SortKey::Extension)),
+        Action::Pane(side, PaneItem::Sort(SortKey::Modified)),
+        Action::Pane(side, PaneItem::Sort(SortKey::Size)),
+        Action::Separator,
+        Action::Pane(side, PaneItem::Reread),
+    ]
+}
+
+const LEFT_ITEMS: [Action; 14] = pane_items(Side::Left);
+const RIGHT_ITEMS: [Action; 14] = pane_items(Side::Right);
+
+const LEFT: MenuCategory = MenuCategory {
+    title: "Left",
+    items: &LEFT_ITEMS,
+};
+
+const RIGHT: MenuCategory = MenuCategory {
+    title: "Right",
+    items: &RIGHT_ITEMS,
+};
+
+pub const MENU_BAR: &[MenuCategory] = &[LEFT, FILE, OPTIONS, COMMAND, RIGHT];
 
 /// The menu bar while the built-in editor is open: only what makes sense
-/// there — the panes' items would act on the listing hidden behind it, so
-/// they aren't offered at all. Settings stays (its dialog works over the
-/// editor, and the editor's own setting is there), and so do Show Logs (where
-/// "Saved" lands), About and Quit, in Command as everywhere else. Every
-/// title still starts with its own letter, for the Alt+letter shortcuts.
+/// there — the File and Command items for the panes would act on the
+/// listing behind it, so they aren't offered at all. Left and Right stay
+/// (how each pane lists its entries, for when it shows again), Settings
+/// too (its dialog works over the editor, and the editor's own setting is
+/// there), and so do Show Logs (where "Saved" lands), About and Quit, in
+/// Command as everywhere else. Every title still starts with its own
+/// letter, for the Alt+letter shortcuts.
 pub const EDITOR_MENU_BAR: &[MenuCategory] = &[
+    LEFT,
     EDITOR_FILE,
     EDIT,
     OPTIONS,
@@ -224,6 +296,7 @@ pub const EDITOR_MENU_BAR: &[MenuCategory] = &[
             Action::Quit,
         ],
     },
+    RIGHT,
 ];
 
 /// File in the editor's menu bars (with the panes, and `pce`).
@@ -242,12 +315,19 @@ const EDIT: MenuCategory = MenuCategory {
     ],
 };
 
+/// Options in `pce`: only what the editor on its own can use.
+const PCE_OPTIONS: MenuCategory = MenuCategory {
+    title: "Options",
+    items: &[Action::Settings, Action::Separator, Action::WrapLines],
+};
+
 /// `pce`'s menu bar: the editor's, without what belongs to the file
-/// manager around it (its logs).
+/// manager around it (its logs, Left and Right, and the panes' and quick
+/// view's options).
 pub const PCE_MENU_BAR: &[MenuCategory] = &[
     EDITOR_FILE,
     EDIT,
-    OPTIONS,
+    PCE_OPTIONS,
     MenuCategory {
         title: "Command",
         items: &[Action::About, Action::Quit],
@@ -328,6 +408,7 @@ mod tests {
     fn editor_menus_offer_only_the_editors_own_items() {
         let items: Vec<Action> = EDITOR_MENU_BAR
             .iter()
+            .filter(|category| !matches!(category.title, "Left" | "Right"))
             .flat_map(|category| category.items.iter().copied())
             .filter(|&action| action != Action::Separator)
             .collect();
@@ -352,8 +433,9 @@ mod tests {
             ]
         );
         assert_eq!(Action::Close.shortcut(), Some("Esc"));
-        // Options is the same everywhere: Settings, a separator, the rest.
-        for bar in [MENU_BAR, EDITOR_MENU_BAR, PCE_MENU_BAR] {
+        // Options is the same with the panes and in the editor: Settings, a
+        // separator, the rest; `pce` keeps only what it can use.
+        for bar in [MENU_BAR, EDITOR_MENU_BAR] {
             let options = bar.iter().find(|c| c.title == "Options").unwrap();
             assert_eq!(
                 options.items,
@@ -366,8 +448,74 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(menu_bar(true)[1].title, "Edit");
+        let pce = PCE_MENU_BAR.iter().find(|c| c.title == "Options").unwrap();
+        assert_eq!(
+            pce.items,
+            [Action::Settings, Action::Separator, Action::WrapLines]
+        );
+        assert_eq!(menu_bar(true)[2].title, "Edit");
         assert_eq!(Action::Quit.shortcut(), Some("F10"));
+    }
+
+    fn titles(bar: &[MenuCategory]) -> Vec<&'static str> {
+        bar.iter().map(|category| category.title).collect()
+    }
+
+    #[test]
+    fn left_and_right_flank_the_menu_bar() {
+        assert_eq!(
+            titles(menu_bar(false)),
+            ["Left", "File", "Options", "Command", "Right"]
+        );
+        assert_eq!(
+            titles(menu_bar(true)),
+            ["Left", "File", "Edit", "Options", "Command", "Right"]
+        );
+        assert_eq!(titles(PCE_MENU_BAR), ["File", "Edit", "Options", "Command"]);
+        // The same items, each for its own pane.
+        for (bar, side) in [(MENU_BAR, Side::Left), (MENU_BAR, Side::Right)] {
+            let title = if side == Side::Left { "Left" } else { "Right" };
+            let menu = bar.iter().find(|c| c.title == title).unwrap();
+            assert_eq!(menu.items, pane_items(side));
+            assert!(menu.items.iter().all(|action| match action {
+                Action::Pane(of, _) => *of == side,
+                other => *other == Action::Separator,
+            }));
+        }
+        // Sorting lives there only.
+        for category in MENU_BAR
+            .iter()
+            .filter(|c| c.title != "Left" && c.title != "Right")
+        {
+            assert!(
+                !category
+                    .items
+                    .iter()
+                    .any(|action| matches!(action, Action::Pane(..))),
+                "{}",
+                category.title
+            );
+        }
+        let labels: Vec<&str> = LEFT_ITEMS.iter().map(Action::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Full",
+                "Brief",
+                "Tree",
+                "",
+                "Size",
+                "Date",
+                "Time",
+                "",
+                "Name",
+                "Extension (Type)",
+                "Time",
+                "Size",
+                "",
+                "Re-read"
+            ]
+        );
     }
 
     #[test]

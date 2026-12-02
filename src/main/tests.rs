@@ -1,4 +1,3 @@
-
 use super::*;
 
 #[cfg(target_os = "linux")]
@@ -6,6 +5,7 @@ use super::*;
 fn next_image_skips_dirs_and_other_files() {
     let entry = |name: &str, is_dir: bool| pane::Entry {
         name: name.to_string(),
+        depth: 0,
         is_dir,
         size: 0,
         modified: None,
@@ -238,8 +238,8 @@ fn file_pack_opens_pack_and_its_keys_pick_the_format() {
     assert!(matches!(&app.dialog, Dialog::Transfer(t) if t.kind == app::DialogKind::Copy));
     press(&mut app, KeyCode::Esc);
     assert!(matches!(app.dialog, Dialog::None));
-    app.open_menu_at(0);
-    let items = app.menu_bar()[0].items;
+    app.open_menu_at(1);
+    let items = app.menu_bar()[1].items;
     app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
     press(&mut app, KeyCode::Enter);
     let name = |app: &App| match &app.dialog {
@@ -269,20 +269,20 @@ fn file_pack_opens_pack_and_its_keys_pick_the_format() {
 fn a_paste_onto_the_command_line_never_runs_it() {
     let (mut app, dir) = app_on_a_file("paste_command", "", false);
     handle_paste(&mut app, "ls\n");
-    assert_eq!(app.command_line, "ls");
+    assert_eq!(app.command_line.text(), "ls");
     assert!(app.error_dialog.is_none(), "one line: nothing to say");
     assert!(app.external_request.is_none());
 
     app.command_line.clear();
     handle_paste(&mut app, "ls\r\nrm x\n");
-    assert_eq!(app.command_line, "ls");
+    assert_eq!(app.command_line.text(), "ls");
     assert!(app.external_request.is_none());
     assert!(app.error_dialog_is_notice);
     assert!(app.error_dialog.take().unwrap().contains("1 of 2 lines"));
 
     app.command_line.clear();
     handle_paste(&mut app, "echo\ta\u{1b}b");
-    assert_eq!(app.command_line, "echo ab");
+    assert_eq!(app.command_line.text(), "echo ab");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -466,10 +466,10 @@ fn clicks_on_a_screen_without_the_bars() {
     app.open_menu();
     draw(&mut app);
     // "Options" on the bar drawn over the top row.
-    let (options, _) = app.menu_bar_tiles[1];
+    let (options, _) = app.menu_bar_tiles[2];
     mouse(&mut app, down, options.x + 1, 0);
     assert!(app.menu_open);
-    assert_eq!(app.menu_category, 1);
+    assert_eq!(app.menu_category, 2);
     draw(&mut app);
     let (settings, _) = app.menu_item_tiles[0];
     mouse(&mut app, down, settings.x + 1, settings.y);
@@ -490,22 +490,41 @@ fn clicks_on_a_scrolled_menu_go_to_the_items_shown() {
         terminal.draw(|frame| ui::draw(frame, app)).unwrap();
     };
     let down = MouseEventKind::Down(MouseButton::Left);
-    // Command, from About up: Up wraps to Quit at the bottom.
-    app.open_menu_at(2);
+    // The right pane on the same directory, the left one active.
+    app.right = pane::Pane::new(dir.clone(), false).unwrap();
+    std::fs::write(dir.join("b.txt"), "").unwrap();
+    // Right, last on the bar, opened by a click on its title; from Full
+    // up, Up wraps to Re-read at the bottom.
+    let right = app.menu_bar().len() - 1;
+    app.open_menu();
+    draw(&mut app);
+    let (title, category) = *app.menu_bar_tiles.last().unwrap();
+    assert_eq!(category, right);
+    mouse(&mut app, down, title.x + 1, title.y);
+    assert!(app.menu_open && app.menu_category == right);
+    assert_eq!(app.menu_item, 0);
     app.menu_up();
     draw(&mut app);
-    let items = app.menu_bar()[2].items;
+    let items = app.menu_bar()[right].items;
     assert_eq!(app.menu_item_tiles.len(), 7);
     let (bottom, idx) = *app.menu_item_tiles.last().unwrap();
-    assert_eq!((bottom.y, items[idx]), (8, Action::Quit));
+    assert_eq!(
+        (bottom.y, items[idx]),
+        (8, Action::Pane(app::Side::Right, menu::PaneItem::Reread))
+    );
     // The top row shows what's scrolled there, not the menu's first item.
     let (top, idx) = app.menu_item_tiles[0];
     assert_eq!(top.y, 2);
     assert_eq!(idx, app.menu_view[app.menu_view.len() - 7]);
     assert_ne!(items[idx], items[0]);
+    // Re-read lists the right pane anew, and only that one.
+    let listed = |pane: &pane::Pane| pane.entries.iter().any(|e| e.name == "b.txt");
+    assert!(!listed(&app.right) && !listed(&app.left));
     mouse(&mut app, down, bottom.x + 1, bottom.y);
     assert!(!app.menu_open);
-    assert!(matches!(app.dialog, Dialog::ConfirmQuit));
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(listed(&app.right) && !listed(&app.left));
+    assert_eq!(app.active, app::Side::Left);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -531,7 +550,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
         |app: &App| -> Vec<usize> { app.menu_item_tiles.iter().map(|&(_, idx)| idx).collect() };
 
     // A menu that fits doesn't move.
-    app.open_menu_at(2);
+    app.open_menu_at(0);
     draw_at(&mut app, 24);
     let all = tile_ids(&app);
     wheel(&mut app, MouseEventKind::ScrollDown);
@@ -539,9 +558,9 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     assert_eq!(tile_ids(&app), all);
     assert_eq!(app.menu_item, all[0]);
 
-    // Command, 7 rows on 10: down a notch, the selection off the top
+    // Left, 7 rows on 10: down a notch, the selection off the top
     // goes to the new top row.
-    app.open_menu_at(2);
+    app.open_menu_at(0);
     draw(&mut app);
     let view = app.menu_view.clone();
     assert!(view.len() > 7);
@@ -550,15 +569,17 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     draw(&mut app);
     assert_eq!(tile_ids(&app), view[1..8]);
     assert_eq!(app.menu_item, view[1]);
-    // A click on a row other than the selection runs what it shows.
-    let items = app.menu_bar()[2].items;
-    let (row, idx) = app.menu_item_tiles[3];
-    assert_eq!(idx, view[4]);
+    // A click on a row other than the selection runs what it shows:
+    // the left pane's Time column off.
+    let items = app.menu_bar()[0].items;
+    let (row, idx) = app.menu_item_tiles[4];
+    assert_eq!(idx, view[5]);
     assert_ne!(idx, app.menu_item);
-    assert!(matches!(
+    assert_eq!(
         items[idx],
-        Action::SortByName | Action::SortByExtension | Action::SortBySize
-    ));
+        Action::Pane(app::Side::Left, menu::PaneItem::Time)
+    );
+    assert!(app.left.view.time);
     mouse(
         &mut app,
         MouseEventKind::Down(MouseButton::Left),
@@ -567,7 +588,8 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     );
     assert!(!app.menu_open);
     assert_eq!(app.menu_item, idx);
-    app.open_menu_at(2);
+    assert!(!app.left.view.time && app.right.view.time);
+    app.open_menu_at(0);
     draw(&mut app);
     wheel(&mut app, MouseEventKind::ScrollDown);
     draw(&mut app);
@@ -590,13 +612,16 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     draw(&mut app);
     assert!(tile_ids(&app).contains(&app.menu_item));
 
-    // Down again to Quit at the bottom, and a click on it.
+    // Down again to Re-read at the bottom, and a click on it.
     wheel(&mut app, MouseEventKind::ScrollDown);
     wheel(&mut app, MouseEventKind::ScrollDown);
     draw(&mut app);
-    let items = app.menu_bar()[2].items;
+    let items = app.menu_bar()[0].items;
     let (bottom, idx) = *app.menu_item_tiles.last().unwrap();
-    assert_eq!((bottom.y, items[idx]), (8, Action::Quit));
+    assert_eq!(
+        (bottom.y, items[idx]),
+        (8, Action::Pane(app::Side::Left, menu::PaneItem::Reread))
+    );
     mouse(
         &mut app,
         MouseEventKind::Down(MouseButton::Left),
@@ -604,7 +629,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
         bottom.y,
     );
     assert!(!app.menu_open);
-    assert!(matches!(app.dialog, Dialog::ConfirmQuit));
+    assert!(matches!(app.dialog, Dialog::None));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -650,7 +675,7 @@ fn ctrl_s_in_the_panels_does_nothing() {
     ctrl(&mut app, 's');
     assert!(matches!(app.dialog, Dialog::None));
     assert!(!app.menu_open && app.editor.is_none());
-    assert_eq!(app.command_line, "", "not typed either");
+    assert_eq!(app.command_line.text(), "", "not typed either");
     assert_eq!(app.menu_shortcut(Action::Settings), None);
     assert_eq!(Action::Settings.shortcut(), None);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -659,7 +684,7 @@ fn ctrl_s_in_the_panels_does_nothing() {
     ctrl(&mut app, 's');
     assert!(matches!(app.dialog, Dialog::None));
     assert!(app.quick_view && app.editor.is_none());
-    assert_eq!(app.command_line, "");
+    assert_eq!(app.command_line.text(), "");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -812,7 +837,7 @@ fn ctrl_f_on_the_preview_finds_in_it_and_on_the_listing_searches_names() {
     assert!(app.preview_find_bar_open());
     assert!(app.quick_search.is_none());
     typed(&mut app, "kot");
-    assert_eq!(app.command_line, "", "typing goes to the bar");
+    assert_eq!(app.command_line.text(), "", "typing goes to the bar");
     let status = |app: &App| {
         app.preview_find
             .as_ref()
@@ -837,12 +862,12 @@ fn ctrl_f_on_the_preview_finds_in_it_and_on_the_listing_searches_names() {
     assert_eq!(preview_selection(&app).unwrap().0, editor::Pos::new(0, 0));
     assert!(app.quick_view, "F3 is Next here, not closing the view");
     // Esc in steps: the match first, then as before (the command line).
-    app.command_line = "ls".to_string();
+    app.command_line = crate::transfer::TextField::new("ls".to_string());
     press(&mut app, KeyCode::Esc);
     assert_eq!(preview_selection(&app), None);
-    assert_eq!(app.command_line, "ls");
+    assert_eq!(app.command_line.text(), "ls");
     press(&mut app, KeyCode::Esc);
-    assert_eq!(app.command_line, "");
+    assert_eq!(app.command_line.text(), "");
     // On the listing Ctrl+F is the quick search, and F3 closes the view.
     press(&mut app, KeyCode::Tab);
     ctrl(&mut app, 'f');
@@ -935,8 +960,8 @@ fn another_previewed_file_drops_the_find_but_shift_f3_still_knows_the_query() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A diff in the quick view has no hex: F3 inside does nothing (its
-/// tile dimmed), F4 edits the work-tree file.
+/// A changed file's diff in the quick view: F3 inside goes on to the
+/// file's text (its tile says so), F4 edits the work-tree file.
 #[test]
 fn f3_and_f4_on_a_diff_in_the_quick_view() {
     let (mut app, dir) = app_on_a_file("preview_diff_keys", "x\n", false);
@@ -957,10 +982,15 @@ fn f3_and_f4_on_a_diff_in_the_quick_view() {
     press(&mut app, KeyCode::Tab);
     assert!(app.preview_focus && !app.preview_can_hex());
     let f3 = menu::FN_KEYS.iter().find(|k| k.key == "F3").unwrap();
-    assert_eq!(app.preview_fn_key(f3), Some(("Hex", false)));
+    assert_eq!(app.preview_fn_key(f3), Some(("Text", true)));
     press(&mut app, KeyCode::F(3));
-    assert!(app.quick_view && app.preview_focus, "F3 does nothing here");
+    assert!(app.quick_view && app.preview_focus);
+    assert!(
+        preview::diff_request(&app.left).is_none(),
+        "the file's text"
+    );
     assert!(!app.preview_shows_hex());
+    assert_eq!(app.preview_fn_key(f3), Some(("Hex", true)));
     press(&mut app, KeyCode::F(4));
     let editor = app.editor.as_ref().expect("F4 edits the file");
     assert!(fs_ops::is_same_path(&editor.path, &dir.join("new.txt")));
@@ -1091,7 +1121,7 @@ fn panes_snapshot(app: &App) -> String {
             pane.sort_reversed,
             pane.hide_hidden,
         ))
-    ) + &format!("{:?}{}", app.active, app.command_line)
+    ) + &format!("{:?}{}", app.active, app.command_line.text())
 }
 
 /// `editing_beside_a_list`, with all a leaked key could show itself on:
@@ -1170,7 +1200,7 @@ fn with_the_list_focused_no_key_reaches_the_editor() {
     let before = app.editor.as_ref().unwrap().snapshot();
     handle_paste(&mut app, "ls -l");
     assert_eq!(app.editor.as_ref().unwrap().snapshot(), before);
-    assert_eq!(app.command_line, "ls -l");
+    assert_eq!(app.command_line.text(), "ls -l");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1228,9 +1258,9 @@ fn the_list_beside_the_editor_works_as_with_no_editor() {
     press(&mut app, KeyCode::Insert);
     assert!(app.left.marked.contains("b.txt"));
     typed(&mut app, "ls");
-    assert_eq!(app.command_line, "ls");
+    assert_eq!(app.command_line.text(), "ls");
     press(&mut app, KeyCode::Esc);
-    assert_eq!(app.command_line, "");
+    assert_eq!(app.command_line.text(), "");
     assert!(app.editor.is_some(), "the command line goes first");
     // Then Esc closes the editor, as from the editor: asking first.
     press(&mut app, KeyCode::Esc);
@@ -1748,8 +1778,18 @@ fn pce_edits_a_commit_message_and_ends_when_closed() {
         .flat_map(|c| c.items.iter().copied())
         .collect();
     assert!(!items.contains(&Action::ShowLogs) && items.contains(&Action::SaveAs));
-    // Options as everywhere, with no panes or quick view to act on.
+    // Options: only what the editor on its own can use, no panes' or quick
+    // view's items.
     app.split = 300;
+    let options = app
+        .menu_bar()
+        .iter()
+        .find(|c| c.title == "Options")
+        .unwrap();
+    assert_eq!(
+        options.items,
+        [Action::Settings, Action::Separator, Action::WrapLines]
+    );
     assert!(app.action_enabled(Action::Settings) && app.action_enabled(Action::WrapLines));
     assert!(!app.action_enabled(Action::HexView) && !app.action_enabled(Action::EqualPanes));
     typed(&mut app, "Fix the thing");
@@ -2071,8 +2111,8 @@ fn a_click_on_a_field_gives_it_the_keyboard_and_ok_goes_ahead() {
 #[test]
 fn pack_formats_take_clicks() {
     let (mut app, dir) = app_on_a_file("click_pack", "text", false);
-    app.open_menu_at(0);
-    let items = app.menu_bar()[0].items;
+    app.open_menu_at(1);
+    let items = app.menu_bar()[1].items;
     app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
     press(&mut app, KeyCode::Enter);
     let pack = |app: &App| match &app.dialog {
@@ -2239,9 +2279,9 @@ fn a_click_puts_the_cursor_on_a_row_and_a_double_click_opens_it() {
     assert_eq!(app.left.selected, f20);
 
     // What's typed on the command line stays there, not run.
-    app.command_line = "echo".to_string();
     let sub = entry_index(&app.left, "sub");
     press(&mut app, KeyCode::Home);
+    app.command_line = crate::transfer::TextField::new("echo".to_string());
     assert!(click_row(&mut app, left, sub, MouseButton::Left).contains("sub"));
     assert_eq!(app.left.real_dir(), dir.as_path());
     // Too late for a double click: just a click again.
@@ -2251,7 +2291,7 @@ fn a_click_puts_the_cursor_on_a_row_and_a_double_click_opens_it() {
     assert_eq!(app.left.real_dir(), dir.as_path());
     click_row(&mut app, left, sub, MouseButton::Left);
     assert_eq!(app.left.real_dir(), dir.join("sub").as_path());
-    assert_eq!(app.command_line, "echo");
+    assert_eq!(app.command_line.text(), "echo");
     // A third click is a first one again.
     std::fs::write(dir.join("sub/b.txt"), "").unwrap();
     app.left.reload().unwrap();
@@ -2303,7 +2343,7 @@ fn enter_edits_a_text_file_unless_the_command_line_has_something() {
     assert!(app.external_request.is_none());
 
     app.left.select_name("a.txt");
-    app.command_line = "true".to_string();
+    app.command_line = crate::transfer::TextField::new("true".to_string());
     press(&mut app, KeyCode::Enter);
     assert!(app.editor.is_none(), "the command line runs instead");
     assert!(app.command_line.is_empty());
@@ -2931,5 +2971,403 @@ fn an_unequal_split_draws_every_side_by_side_view() {
             assert!(app.editor.is_none());
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A click on a column header sorts by it, and again the other way;
+/// while sorted by type, the Name header (showing "Type") turns that
+/// sort around instead of going back to sorting by name.
+#[test]
+fn the_name_header_reverses_a_sort_by_type() {
+    let (mut app, dir) = app_on_a_file("header_by_type", "x", false);
+    app.column_headers = true;
+    app.right = pane::Pane::new(dir.clone(), false).unwrap();
+    let draw = |app: &mut App| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    };
+    let click_header = |app: &mut App, side, column: usize| {
+        draw(app);
+        let (rect, _) = app.pane_hits(side).headers[column];
+        mouse(
+            app,
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 1,
+            rect.y,
+        );
+    };
+    let sort = |app: &App, side| {
+        let pane = app.pane_ref(side);
+        (pane.sort_key, pane.sort_reversed)
+    };
+    // Size, then Size the other way, on the pane clicked.
+    click_header(&mut app, app::Side::Right, 1);
+    assert_eq!(sort(&app, app::Side::Right), (pane::SortKey::Size, false));
+    assert_eq!(app.active, app::Side::Right);
+    click_header(&mut app, app::Side::Right, 1);
+    assert_eq!(sort(&app, app::Side::Right), (pane::SortKey::Size, true));
+    assert_eq!(sort(&app, app::Side::Left), (pane::SortKey::Name, false));
+    // By type, from the Left menu: Name's header turns it around, twice.
+    app.run_action(Action::Pane(
+        app::Side::Left,
+        menu::PaneItem::Sort(pane::SortKey::Extension),
+    ))
+    .unwrap();
+    click_header(&mut app, app::Side::Left, 0);
+    assert_eq!(
+        sort(&app, app::Side::Left),
+        (pane::SortKey::Extension, true)
+    );
+    click_header(&mut app, app::Side::Left, 0);
+    assert_eq!(
+        sort(&app, app::Side::Left),
+        (pane::SortKey::Extension, false)
+    );
+    // Sorted by name, Name's header turns that around as before.
+    app.run_action(Action::Pane(
+        app::Side::Left,
+        menu::PaneItem::Sort(pane::SortKey::Name),
+    ))
+    .unwrap();
+    click_header(&mut app, app::Side::Left, 0);
+    assert_eq!(sort(&app, app::Side::Left), (pane::SortKey::Name, true));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn press_mod(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    handle_key(app, code, modifiers).unwrap();
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+#[test]
+fn the_command_line_edits_at_its_cursor() {
+    let (mut app, dir) = app_on_a_long_list("command_line_cursor");
+    let selected = app.left.selected;
+    type_text(&mut app, "ls /tmp");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.command_line.cursor(), 3);
+    type_text(&mut app, "-l ");
+    assert_eq!(app.command_line.text(), "ls -l /tmp");
+    // Backspace before the cursor, Delete at it.
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.command_line.text(), "ls -l/tmp");
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.command_line.text(), "ls -ltmp");
+    assert_eq!(app.command_line.cursor(), 5);
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.command_line.cursor(), 0);
+    press(&mut app, KeyCode::Delete);
+    assert_eq!(app.command_line.text(), "s -ltmp");
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.command_line.cursor(), 7);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.command_line.cursor(), 7, "stays at the end");
+    // The pane's cursor never moved.
+    assert_eq!(app.left.selected, selected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ctrl_arrows_jump_by_word_on_the_command_line() {
+    let (mut app, dir) = app_on_a_file("command_line_words", "", false);
+    type_text(&mut app, "git log --oneline");
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+    assert_eq!(app.command_line.cursor(), 10, "start of oneline");
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+    assert_eq!(app.command_line.cursor(), 8, "start of --");
+    press_mod(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+    assert_eq!(app.command_line.cursor(), 4, "start of log");
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::CONTROL);
+    assert_eq!(app.command_line.cursor(), 8);
+    press(&mut app, KeyCode::Home);
+    press_mod(&mut app, KeyCode::Right, KeyModifiers::CONTROL);
+    assert_eq!(app.command_line.cursor(), 4);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn with_nothing_typed_home_and_end_stay_the_panes() {
+    let (mut app, dir) = app_on_a_long_list("command_line_empty_keys");
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.left.selected, app.left.entries.len() - 1);
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.left.selected, 0);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Delete);
+    assert!(app.command_line.is_empty());
+    // Typed and cleared again: the pane has them back.
+    type_text(&mut app, "x");
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.left.selected, app.left.entries.len() - 1);
+    // Up/Down stay the pane's even with something typed.
+    type_text(&mut app, "x");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.left.selected, app.left.entries.len() - 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn enter_runs_the_command_line_as_edited() {
+    let (mut app, dir) = app_on_a_file("command_line_enter", "", false);
+    type_text(&mut app, "eco hi");
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    type_text(&mut app, "h");
+    press(&mut app, KeyCode::Enter);
+    match app.external_request.take() {
+        Some(app::ExternalRequest::Shell { command, .. }) => assert_eq!(command, "echo hi"),
+        _ => panic!("no shell request"),
+    }
+    assert!(app.command_line.is_empty());
+    assert_eq!(app.command_line.cursor(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_click_on_the_command_line_puts_its_cursor_there() {
+    let (mut app, dir) = app_on_a_file("command_line_click", "", false);
+    type_text(&mut app, "echo hello");
+    draw_screen(&mut app);
+    let (area, start) = app.command_line_hit.expect("typed text drawn");
+    assert_eq!(start, 0);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x + 2,
+        area.y,
+    );
+    assert_eq!(app.command_line.cursor(), 2);
+    // Past the end: after the last character.
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.right() - 1,
+        area.y,
+    );
+    assert_eq!(app.command_line.cursor(), 10);
+    assert_eq!(app.command_line.text(), "echo hello");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A left pane in the tree on `dir/{src/{ui/tests.rs, app.rs}, Cargo.toml}`,
+/// drawn on an 80×20 screen.
+fn tree_app(name: &str) -> (App, PathBuf) {
+    let dir = fs_ops::test_dir(&format!("pc_test_main_tree_{name}"));
+    std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+    std::fs::write(dir.join("src/ui/tests.rs"), "t").unwrap();
+    std::fs::write(dir.join("src/app.rs"), "app").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "c").unwrap();
+    let mut app = App::new().unwrap();
+    app.left = pane::Pane::new(dir.clone(), false).unwrap();
+    app.right = pane::Pane::new(dir.clone(), false).unwrap();
+    app.active = app::Side::Left;
+    app.left.set_tree(true).unwrap();
+    app.left.select_name("src");
+    (app, dir)
+}
+
+/// The left pane's half of the screen, drawn.
+fn tree_screen(app: &mut App) -> Vec<String> {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    let buf = terminal.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width / 2)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn selected_name(app: &App) -> &str {
+    &app.left.entries[app.left.selected].name
+}
+
+/// ←/→ open and close the tree and step through it — but with text typed
+/// on the command line, they move its cursor instead.
+#[test]
+fn arrows_work_the_tree_unless_the_command_line_has_text() {
+    let (mut app, dir) = tree_app("arrows");
+    press(&mut app, KeyCode::Right);
+    assert!(app.left.entries.iter().any(|e| e.name == "src/app.rs"));
+    press(&mut app, KeyCode::Right);
+    assert_eq!(selected_name(&app), "src/ui");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected_name(&app), "src/ui/tests.rs");
+    press(&mut app, KeyCode::Left);
+    assert_eq!(selected_name(&app), "src/ui");
+    press(&mut app, KeyCode::Left);
+    assert_eq!(selected_name(&app), "src/ui");
+    assert!(!app.left.entries.iter().any(|e| e.name == "src/ui/tests.rs"));
+    // Typed text: ← is the command line's.
+    typed(&mut app, "ls");
+    press(&mut app, KeyCode::Left);
+    assert_eq!(selected_name(&app), "src/ui");
+    assert_eq!(app.command_line.cursor(), 1);
+    press(&mut app, KeyCode::Right);
+    assert!(!app.left.entries.iter().any(|e| e.name == "src/ui/tests.rs"));
+    // Cleared, ← is the tree's again.
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(selected_name(&app), "src");
+    // Enter on a directory goes into it, as always.
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.left.real_dir(), dir.join("src"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Triangles before directories, two cells in per level; files keep the
+/// names lined up; the Size/Date columns stay as they're set.
+#[test]
+fn the_tree_draws_triangles_and_indents_and_keeps_the_columns() {
+    let (mut app, dir) = tree_app("draw");
+    press(&mut app, KeyCode::Right);
+    let screen = tree_screen(&mut app);
+    let row = |name: &str| {
+        screen
+            .iter()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("{name}: {screen:#?}"))
+            .clone()
+    };
+    let src = row("\u{25be} src");
+    let ui = row("\u{25b8} ui");
+    let app_rs = row("app.rs");
+    let cargo = row("Cargo.toml");
+    // `▾ src` and `  Cargo.toml` start in the same cell; `▸ ui` two in.
+    let col = |line: &str, text: &str| line[..line.find(text).unwrap()].chars().count();
+    assert_eq!(col(&src, "\u{25be}"), col(&cargo, "Cargo.toml") - 2);
+    assert_eq!(col(&ui, "\u{25b8}"), col(&src, "\u{25be}") + 2);
+    assert_eq!(col(&app_rs, "app.rs"), col(&ui, "ui"));
+    assert!(src.contains("<DIR>"), "{src}");
+    assert!(app_rs.contains(" 3\u{2502}"), "{app_rs}");
+    // Brief: names alone, still a tree.
+    app.left.view.set_brief();
+    let screen = tree_screen(&mut app);
+    let line = screen.iter().find(|l| l.contains("app.rs")).unwrap();
+    assert!(
+        !line.contains(" 3\u{2502}") && line.contains("  app.rs"),
+        "{line}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A click on a directory's triangle opens or closes it (two clicks there
+/// are no double click); a double click on its name goes into it.
+#[test]
+fn a_click_on_the_triangle_toggles_and_a_double_click_enters() {
+    let (mut app, dir) = tree_app("mouse");
+    tree_screen(&mut app);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let rows = app.left_pane_hits.rows;
+    let src_row = app.left.selected as u16 + rows.y;
+    // The triangle, at the row's start.
+    mouse(&mut app, down, rows.x, src_row);
+    assert!(app.left.entries.iter().any(|e| e.name == "src/app.rs"));
+    tree_screen(&mut app);
+    mouse(&mut app, down, rows.x + 1, src_row);
+    assert!(!app.left.entries.iter().any(|e| e.name == "src/app.rs"));
+    assert_eq!(app.left.real_dir(), dir);
+    // Open again, then a click on `ui`'s triangle (two cells in).
+    mouse(&mut app, down, rows.x, src_row);
+    tree_screen(&mut app);
+    let ui_row = app
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "src/ui")
+        .unwrap() as u16
+        + rows.y;
+    mouse(&mut app, down, rows.x, ui_row);
+    assert!(!app.left.entries.iter().any(|e| e.name == "src/ui/tests.rs"));
+    mouse(&mut app, down, rows.x + 2, ui_row);
+    assert!(app.left.entries.iter().any(|e| e.name == "src/ui/tests.rs"));
+    // A double click on the name: into it.
+    tree_screen(&mut app);
+    mouse(&mut app, down, rows.x + 6, ui_row);
+    mouse(&mut app, down, rows.x + 6, ui_row);
+    assert_eq!(app.left.real_dir(), dir.join("src/ui"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Space on a Left/Right menu item applies it with the menu kept open;
+/// Enter applies and closes, as before.
+#[test]
+fn space_in_a_pane_menu_applies_and_keeps_it_open() {
+    let (mut app, dir) = tree_app("menu_space");
+    app.open_menu_at(0);
+    let items = app.menu_bar()[0].items;
+    let goto = |app: &mut App, item: menu::PaneItem| {
+        app.menu_item = items
+            .iter()
+            .position(|&a| a == Action::Pane(app::Side::Left, item))
+            .unwrap();
+    };
+    goto(&mut app, menu::PaneItem::Size);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.menu_open && !app.left.view.size);
+    goto(&mut app, menu::PaneItem::Tree);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.menu_open && !app.left.view.tree);
+    goto(&mut app, menu::PaneItem::Brief);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.menu_open && app.left.view.brief);
+    goto(&mut app, menu::PaneItem::Sort(pane::SortKey::Size));
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.menu_open && app.left.sort_key == pane::SortKey::Size);
+    // Re-read waits for Enter, which closes.
+    goto(&mut app, menu::PaneItem::Reread);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.menu_open);
+    goto(&mut app, menu::PaneItem::Full);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open && !app.left.view.brief);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Git's letters on rows deep in the tree: a nested change, and a file in
+/// an untracked directory.
+#[test]
+fn nested_rows_in_the_tree_get_their_git_markers() {
+    let (mut app, dir) = tree_app("git_markers");
+    let mut status = git::parse_status(
+        b"# branch.oid abc\0# branch.head main\0\
+1 .M N... 1 1 1 a a src/app.rs\0? src/ui/\0",
+    );
+    status.root = dir.clone();
+    app.left.git.set_view(&dir, status, "");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(selected_name(&app), "src/ui");
+    press(&mut app, KeyCode::Right);
+    let screen = tree_screen(&mut app);
+    let row = |name: &str| {
+        screen
+            .iter()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("{name}: {screen:#?}"))
+            .clone()
+    };
+    // On 40 columns the long names are cut, the letters kept.
+    assert!(row("app.rs ").contains("app.rs M"), "{screen:#?}");
+    assert!(row("tes\u{2026}").contains("tes\u{2026} ?"), "{screen:#?}");
+    assert!(row("\u{25be} ui").contains(" ?\u{2502}"), "{screen:#?}");
+    assert!(row("\u{25be} src").contains(" M\u{2502}"), "{screen:#?}");
+    assert!(row("Cargo.t").contains("\u{2026}  \u{2502}"), "{screen:#?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

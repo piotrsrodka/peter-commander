@@ -12,11 +12,12 @@ use crate::editor::{self, LineLayout};
 use crate::git_diff::{self, DiffKind, DiffRequest, DiffText};
 use crate::hex::{HexData, HexSource};
 use crate::pane::Pane;
+use crate::syntax::LineSpans;
 
 /// How much of a file's start is read for the quick-view preview and to
 /// sniff whether it's text or binary. Loaded once per selection and kept in
 /// memory; scrolling moves within this buffer rather than reading more.
-pub const PREVIEW_READ_LIMIT: usize = 1024 * 1024;
+pub const PREVIEW_READ_LIMIT: usize = 1_000_000;
 
 /// Formats PC can decode itself (the `image` crate features enabled in
 /// Cargo.toml).
@@ -200,6 +201,16 @@ pub fn build_preview(pane: &Pane) -> PreviewContent {
         }
         return read_diff(request, pane.git.generation, pane.readable_diff);
     }
+    // A change's file itself (F3 there: Text or Hex), or a binary one.
+    if pane.in_changes() {
+        return match changed_file(pane) {
+            Some(path) => match fs::metadata(&path) {
+                Ok(meta) => read_file(&path, &meta),
+                Err(err) => PreviewContent::Error(err.to_string()),
+            },
+            None => PreviewContent::Empty,
+        };
+    }
     let Some(entry) = pane.selected_entry() else {
         return PreviewContent::Empty;
     };
@@ -253,28 +264,34 @@ pub fn build_preview(pane: &Pane) -> PreviewContent {
 /// (`data.json.xz`) — not a tar, which is an archive, not one inside an
 /// archive, and not one whose diff git has to show.
 pub fn compressed_kind(pane: &Pane) -> Option<Compressed> {
-    if pane.in_archive() || pane.in_changes() || diff_request(pane).is_some() {
+    if pane.in_archive() || pane.in_changes() {
         return None;
     }
     let entry = pane.selected_entry()?;
     if entry.is_dir {
         return None;
     }
-    archive::compressed_of(&entry.name).map(|(kind, _)| kind)
+    let (kind, _) = archive::compressed_of(entry.leaf())?;
+    // Asked last: whether a changed file's diff shows reads the file.
+    diff_request(pane).is_none().then_some(kind)
 }
 
 /// The name syntax colours go by for the file under the pane's cursor:
 /// its own, its name in an archive, or — a single compressed file — the
 /// name of what it unpacks to (`data.json` for `data.json.xz`).
 pub fn syntax_name(pane: &Pane) -> Option<String> {
+    if pane.in_changes() {
+        let path = changed_file(pane)?;
+        return Some(path.file_name()?.to_string_lossy().into_owned());
+    }
     let entry = pane.selected_entry()?;
     if entry.is_dir {
         return None;
     }
     if compressed_kind(pane).is_some() {
-        return archive::compressed_of(&entry.name).map(|(_, inner)| inner.to_string());
+        return archive::compressed_of(entry.leaf()).map(|(_, inner)| inner.to_string());
     }
-    Some(entry.name.clone())
+    Some(entry.leaf().to_string())
 }
 
 /// The bytes the hex view shows for what's under the pane's cursor, if
@@ -286,6 +303,9 @@ pub fn syntax_name(pane: &Pane) -> Option<String> {
 pub fn hex_source(pane: &Pane) -> Option<HexData> {
     if diff_request(pane).is_some() {
         return None;
+    }
+    if pane.in_changes() {
+        return file_hex(changed_file(pane)?);
     }
     let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
     if pane.in_archive() {
@@ -308,8 +328,8 @@ pub fn hex_source(pane: &Pane) -> Option<HexData> {
         });
     }
     let path = pane.preview_target()?;
-    let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
     if let Some(kind) = compressed_kind(pane) {
+        let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
         let _ = read_compressed(&path, &meta, kind);
         let (bytes, cut) = LAST_COMPRESSED.with(|cell| {
             cell.borrow()
@@ -325,6 +345,13 @@ pub fn hex_source(pane: &Pane) -> Option<HexData> {
             cut,
         });
     }
+    file_hex(path)
+}
+
+/// The hex view's bytes of the file on disk at `path`, read where the
+/// view is.
+fn file_hex(path: PathBuf) -> Option<HexData> {
+    let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
     Some(HexData {
         source: HexSource::File {
             path,
@@ -338,8 +365,16 @@ pub fn hex_source(pane: &Pane) -> Option<HexData> {
 
 /// The picture the quick view shows for what's under the pane's cursor, if
 /// it's one it can show (`graphics`: the terminal's been found able to):
-/// an image file on disk.
+/// an image file on disk — in the Changes view too, when not a diff.
 pub fn picture_target(pane: &Pane, graphics: bool) -> Option<PathBuf> {
+    if !graphics || diff_request(pane).is_some() {
+        return None;
+    }
+    if pane.in_changes() {
+        let path = changed_file(pane)?;
+        let name = path.file_name()?.to_string_lossy();
+        return is_image(&name).then_some(path);
+    }
     let entry = pane.selected_entry()?;
     if !graphics || pane.in_archive() || entry.is_dir || !is_image(&entry.name) {
         return None;
@@ -567,11 +602,90 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
     content
 }
 
+/// The diff the quick view shows for what's under the pane's cursor, if
+/// it shows one: the change's (`change_request`), unless F3 has switched
+/// to the file itself (`Pane::show_file`), or that file is binary — whose
+/// diff says no more than that it differs, so the file is shown as any
+/// binary file is (hex, or the picture).
+pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
+    let request = change_request(pane)?;
+    let shows_file =
+        changed_file_of(pane, &request).is_some_and(|path| pane.show_file || is_binary_file(&path));
+    (!shows_file).then_some(request)
+}
+
+/// The work-tree file of the change under the pane's cursor, if it's
+/// there as a regular file: what F3 cycles to from the diff (Text, Hex).
+/// Not a directory, nor a file in an unpushed commit (its diff is of the
+/// commit, not of the file as it is now).
+pub fn changed_file(pane: &Pane) -> Option<PathBuf> {
+    changed_file_of(pane, &change_request(pane)?)
+}
+
+fn changed_file_of(pane: &Pane, request: &DiffRequest) -> Option<PathBuf> {
+    if request.kind == DiffKind::Commit || request.path.ends_with('/') {
+        return None;
+    }
+    let file = if pane.in_changes() {
+        // A deletion's row is the deletion, even with a file of that name
+        // back in the work tree (untracked: a row of its own).
+        if pane.selected_change().is_some_and(|row| row.letter == 'D') {
+            return None;
+        }
+        request.file()
+    } else {
+        pane.preview_target()?
+    };
+    fs::metadata(&file)
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(file)
+}
+
+/// Whether the file at `path` is binary as the preview has it (a NUL in
+/// its start): read as the preview reads it, and kept the same way.
+fn is_binary_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| matches!(read_file(path, &meta), PreviewContent::Binary(_)))
+}
+
+/// Whether what's under the pane's cursor is a changed file shown as a
+/// binary one, not as its diff: what the status bar says ("modified
+/// (binary)", or "new (binary)" for an untracked one in the Changes view).
+pub fn changed_binary_note(pane: &Pane) -> Option<&'static str> {
+    let request = change_request(pane)?;
+    let path = changed_file_of(pane, &request)?;
+    if !is_binary_file(&path) {
+        return None;
+    }
+    Some(match request.kind {
+        DiffKind::Untracked => "new (binary)",
+        _ => "modified (binary)",
+    })
+}
+
+/// What the quick view could show of the changed text file under the
+/// pane's cursor: its diff, its text, its bytes — F3 goes round them
+/// (`App::cycle_preview_view`). `false` for anything else.
+pub fn cycles_diff(pane: &Pane) -> bool {
+    change_request(pane)
+        .and_then(|request| changed_file_of(pane, &request))
+        .is_some_and(|path| !is_binary_file(&path))
+}
+
+/// The file the quick view's text is of, for find: the entry under the
+/// cursor, or in the Changes view the change's file.
+pub fn text_target(pane: &Pane) -> Option<PathBuf> {
+    if pane.in_changes() {
+        changed_file(pane)
+    } else {
+        pane.preview_target()
+    }
+}
+
 /// The diff F3 shows for what's under the pane's cursor, if it's one: a
 /// row of the Changes view or a file in a commit entered there, or in the listing a file git has as changed
 /// (against HEAD). A new file there, and anything unchanged, keeps the
 /// plain preview.
-pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
+pub fn change_request(pane: &Pane) -> Option<DiffRequest> {
     let view = pane.git.view.as_ref()?;
     if let Some(changes) = &pane.changes {
         // A file in an unpushed commit: what the commit did to it.
@@ -596,9 +710,10 @@ pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
     if pane.in_archive() {
         return None;
     }
-    let marks = pane.git.marks(pane.real_dir())?;
     let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
-    if marks.kind_of(&entry.name)? == crate::git::Kind::Untracked {
+    // A row deep in the tree is looked up where it is (its name is its
+    // path from the pane's directory, as git's prefix is to it).
+    if pane.git_kind_of(entry)? == crate::git::Kind::Untracked {
         return None;
     }
     let path = format!("{}{}", view.prefix, entry.name);
@@ -717,15 +832,150 @@ fn read_diff(request: DiffRequest, generation: u64, readable: bool) -> PreviewCo
     let Some(result) = result else {
         return last.map_or(PreviewContent::Loading, |(_, content)| content);
     };
+    // The same diff as before (the repo changed, not this file): the one
+    // shown is kept, and with it its colours (see `diff_colours`).
+    let kept = LAST_DIFF.with(|cell| match cell.borrow().as_ref() {
+        Some((at, Ok(views))) if at.0 == key.0 => {
+            Some((Rc::clone(&views.git), Rc::clone(&views.readable)))
+        }
+        _ => None,
+    });
     let result = result
-        .map(|(git, readable)| DiffViews {
-            git: Rc::new(git),
-            readable: Rc::new(readable),
+        .map(|(git, readable)| match kept {
+            Some((old_git, old_readable)) if *old_git == git => DiffViews {
+                git: old_git,
+                readable: old_readable,
+            },
+            _ => DiffViews {
+                git: Rc::new(git),
+                readable: Rc::new(readable),
+            },
         })
         .map_err(|err| format!("{err:#}"));
     let content = diff_content(&result, readable);
     LAST_DIFF.with(|cell| *cell.borrow_mut() = Some((key, result)));
     content
+}
+
+/// The name a diff's syntax colours go by: its file's (the new one's,
+/// for a rename), if what's under the pane's cursor is a diff.
+pub fn diff_syntax_name(pane: &Pane) -> Option<String> {
+    let request = diff_request(pane)?;
+    let name = request.path.rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A diff's syntax colours, per line, of git's view and of the readable
+/// one.
+type DiffSpans = (Rc<Vec<LineSpans>>, Rc<Vec<LineSpans>>);
+
+/// The syntax colours of the diff last shown: which diff (both its
+/// views, kept to be told by), and its colours — still being worked out,
+/// or done (`None`: there are none, no syntax for it).
+struct DiffColouring {
+    git: Rc<DiffText>,
+    readable: Rc<DiffText>,
+    colours: Colouring,
+}
+
+enum Colouring {
+    Working(Background<Option<(Vec<LineSpans>, Vec<LineSpans>)>>),
+    Done(Option<DiffSpans>),
+}
+
+thread_local! {
+    static DIFF_COLOURS: RefCell<Option<DiffColouring>> = const { RefCell::new(None) };
+}
+
+/// The syntax colours of `diff` (as shown, from `build_preview`), of a
+/// file called `name`: one per line, of the code only (see
+/// `git_diff::syntax_colours`). Worked out off the UI thread, both views at
+/// once, the first time they're asked for; `None` till they've come —
+/// though a diff that takes no longer than a moment is coloured from its
+/// first frame.
+pub fn diff_colours(diff: &Rc<DiffText>, name: &str) -> Option<Rc<Vec<LineSpans>>> {
+    if !crate::syntax::AVAILABLE {
+        return None;
+    }
+    DIFF_COLOURS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let known = slot
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(&c.git, diff) || Rc::ptr_eq(&c.readable, diff));
+        if !known {
+            // The old one's dropped first, which stops it.
+            *slot = None;
+            let (git, readable) = LAST_DIFF.with(|cell| match cell.borrow().as_ref() {
+                Some((_, Ok(views)))
+                    if Rc::ptr_eq(&views.git, diff) || Rc::ptr_eq(&views.readable, diff) =>
+                {
+                    Some((Rc::clone(&views.git), Rc::clone(&views.readable)))
+                }
+                _ => None,
+            })?;
+            let lines = (*git).clone();
+            let classes = readable.classes.clone();
+            let name = name.to_string();
+            let work = Background::spawn(move |cancel| {
+                Ok(git_diff::syntax_colours(&lines, &classes, &name, cancel))
+            });
+            let colours = match work.wait(READ_GRACE) {
+                Some(done) => Colouring::Done(done.ok().flatten().map(shared)),
+                None => Colouring::Working(work),
+            };
+            *slot = Some(DiffColouring {
+                git,
+                readable,
+                colours,
+            });
+        }
+        let colouring = slot.as_mut()?;
+        if let Colouring::Working(work) = &colouring.colours
+            && let Some(done) = work.try_take()
+        {
+            colouring.colours = Colouring::Done(done.ok().flatten().map(shared));
+        }
+        let Colouring::Done(Some((git, readable))) = &colouring.colours else {
+            return None;
+        };
+        Some(Rc::clone(if Rc::ptr_eq(&colouring.git, diff) {
+            git
+        } else {
+            readable
+        }))
+    })
+}
+
+fn shared((git, readable): (Vec<LineSpans>, Vec<LineSpans>)) -> DiffSpans {
+    (Rc::new(git), Rc::new(readable))
+}
+
+/// Whether a diff's syntax colours are being worked out: the main loop
+/// then redraws more often, to show them once they're there. Taken here
+/// too once done, so it never stays pending with nothing drawn to ask.
+pub fn diff_colours_pending() -> bool {
+    DIFF_COLOURS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(colouring) = slot.as_mut() else {
+            return false;
+        };
+        let Colouring::Working(work) = &colouring.colours else {
+            return false;
+        };
+        match work.try_take() {
+            Some(done) => {
+                colouring.colours = Colouring::Done(done.ok().flatten().map(shared));
+                false
+            }
+            None => true,
+        }
+    })
+}
+
+/// Stops working out a diff's colours, and lets go of them: the preview
+/// shows something else now, or no colours.
+pub fn forget_diff_colours() {
+    DIFF_COLOURS.with(|cell| *cell.borrow_mut() = None);
 }
 
 /// A directory in an archive, as `list_dir` lists one on disk.
@@ -917,7 +1167,8 @@ mod tests {
     #[test]
     fn a_big_file_is_counted_only_as_far_as_it_was_read() {
         let base = crate::fs_ops::test_dir("pc_test_preview_big_stats");
-        let mut text = "word\n".repeat(PREVIEW_READ_LIMIT / 5 + 10);
+        // Six bytes a line: the limit cuts one in two.
+        let mut text = "words\n".repeat(PREVIEW_READ_LIMIT / 6 + 10);
         text.push_str("tail\n");
         fs::write(base.join("big.txt"), &text).unwrap();
         fs::write(base.join("small.txt"), "a b\n").unwrap();
@@ -930,7 +1181,7 @@ mod tests {
         let big = stats(&build_preview(&pane));
         assert!(big.cut);
         assert_eq!(big.size, Some(text.len() as u64), "the whole file's");
-        assert_eq!(big.lines, PREVIEW_READ_LIMIT / 5 + 1, "a cut line too");
+        assert_eq!(big.lines, PREVIEW_READ_LIMIT / 6 + 1, "a cut line too");
         pane.selected = pane
             .entries
             .iter()

@@ -20,9 +20,9 @@ use crate::hex::{self, HexData, HexLayout};
 use crate::image_preview::ImagePreview;
 use crate::job::Job;
 use crate::logging;
-use crate::menu::{self, Action, MenuCategory};
+use crate::menu::{self, Action, MenuCategory, PaneItem};
 use crate::pack::PackDialog;
-use crate::pane::{Pane, SortKey};
+use crate::pane::{Column, Pane, PaneView, SortKey};
 use crate::preview;
 use crate::state;
 use crate::transfer::{self, Overwrite, TextField, Transfer};
@@ -86,6 +86,8 @@ pub enum DialogHit {
 pub struct PaneHits {
     pub rows: Rect,
     pub targets: Vec<Option<usize>>,
+    /// Each column header and what a click on it sorts by: Name's is the
+    /// type's while the pane is sorted by type.
     pub headers: Vec<(Rect, SortKey)>,
     /// The path in the top border, where a click copies it.
     pub title: Rect,
@@ -589,7 +591,13 @@ pub struct App {
     /// The popup in `error_dialog` is a plain note rather than a failure
     /// (`set_notice`): drawn like any other dialog, not in alarm red.
     pub error_dialog_is_notice: bool,
-    pub command_line: String,
+    /// What's typed on the command line under the panes, with its cursor.
+    pub command_line: TextField,
+    /// Where the command line's typed text was last drawn — the cells from
+    /// its first shown character to the row's end, and that character's
+    /// index — for a click to put the cursor in it. `None` when it wasn't
+    /// drawn, or shows nothing to click into.
+    pub command_line_hit: Option<(Rect, usize)>,
     /// While Command > Quick Search is active: what's been typed so far
     /// (shown in place of the command line), the cursor jumping to the
     /// first entry whose name contains it.
@@ -979,7 +987,8 @@ impl App {
             about_open: false,
             error_dialog: None,
             error_dialog_is_notice: false,
-            command_line: String::new(),
+            command_line: TextField::new(String::new()),
+            command_line_hit: None,
             quick_search: None,
             job: None,
             archive_load: None,
@@ -1063,6 +1072,7 @@ impl App {
         app.set_readable_diff(readable_diffs);
         if !editor_only {
             app.restore_sorts();
+            app.restore_views();
         }
         Ok(app)
     }
@@ -1102,22 +1112,18 @@ impl App {
         }
     }
 
-    /// The menu text for `action`: the Sort item matching the active
-    /// pane's current sort gets its direction arrow appended, and in the
+    /// The menu text for `action`: the sort item of a Left/Right menu
+    /// matching that pane's sort gets its direction arrow appended, and in the
     /// Changes view Rename and Delete say what F2 and F8 do to the row, as
     /// the F-key bar does.
     pub fn menu_label(&self, action: Action) -> String {
         if let Some(label) = self.changes_fn_key_label(action) {
             return label.to_string();
         }
-        let key = match action {
-            Action::SortByName => SortKey::Name,
-            Action::SortByExtension => SortKey::Extension,
-            Action::SortBySize => SortKey::Size,
-            Action::SortByDate => SortKey::Modified,
-            _ => return action.label().to_string(),
+        let Action::Pane(side, PaneItem::Sort(key)) = action else {
+            return action.label().to_string();
         };
-        let pane = self.active_pane_ref();
+        let pane = self.pane_ref(side);
         if pane.sort_key == key {
             let arrow = if pane.sort_descending() {
                 '\u{2193}'
@@ -1285,6 +1291,7 @@ impl App {
                     | Action::About
                     | Action::ShowLogs
                     | Action::Quit
+                    | Action::Pane(..)
             )
         {
             return false;
@@ -1362,6 +1369,9 @@ impl App {
             Action::WrapLines => self.quick_view || self.editor.is_some(),
             // `pce` has no panes.
             Action::EqualPanes => !self.editor_only && self.split != EQUAL_SPLIT,
+            // An archive is always listed flat.
+            Action::Pane(side, PaneItem::Tree) => !self.pane_ref(side).in_archive(),
+            Action::Pane(..) => true,
             Action::Separator => false,
             Action::Save
             | Action::SaveAs
@@ -1375,10 +1385,6 @@ impl App {
             | Action::UnselectFiles
             | Action::InvertSelection
             | Action::QuickSearch
-            | Action::SortByName
-            | Action::SortByExtension
-            | Action::SortBySize
-            | Action::SortByDate
             | Action::Help
             | Action::Settings
             | Action::About
@@ -1456,15 +1462,49 @@ impl App {
     }
 
     /// Whether F3 can switch the quick view between hex and what it usually
-    /// shows: for a file (on disk, in an archive, a compressed one), not a
-    /// listing or a diff.
+    /// shows: for a file (on disk, in an archive, a compressed one, a
+    /// change's in the Changes view), not a listing or a diff.
     pub fn preview_can_hex(&self) -> bool {
         if !self.quick_view || self.editor.is_some() {
             return false;
         }
         let pane = self.active_pane_ref();
-        preview::diff_request(pane).is_none()
-            && pane.selected_entry().is_some_and(|entry| !entry.is_dir)
+        if preview::diff_request(pane).is_some() {
+            return false;
+        }
+        if pane.in_changes() {
+            return preview::changed_file(pane).is_some();
+        }
+        pane.selected_entry().is_some_and(|entry| !entry.is_dir)
+    }
+
+    /// Whether F3 goes round Diff, Text and Hex in the quick view: for a
+    /// changed text file that's there in the work tree (see
+    /// `preview::cycles_diff`), in the listing or the Changes view.
+    pub fn preview_cycles_diff(&self) -> bool {
+        self.quick_view && self.editor.is_none() && preview::cycles_diff(self.active_pane_ref())
+    }
+
+    /// Whether the quick view shows a changed file's diff.
+    fn preview_shows_diff(&self) -> bool {
+        self.quick_view
+            && self.editor.is_none()
+            && preview::diff_request(self.active_pane_ref()).is_some()
+    }
+
+    /// The quick view shows a changed file itself (`true`) or its diff:
+    /// both panes alike, as the preview may be of either.
+    fn set_show_file(&mut self, show: bool) {
+        self.left.show_file = show;
+        self.right.show_file = show;
+    }
+
+    /// Back to how the next file shows first: from its top, as it comes
+    /// (a changed file as its diff).
+    fn reset_preview_view(&mut self) {
+        self.preview_hex = None;
+        self.preview_hex_top = 0;
+        self.set_show_file(false);
     }
 
     /// Whether the quick view shows the file as hex: always when it's
@@ -1490,9 +1530,10 @@ impl App {
 
     /// Whether F3 (or Options > Hex View) switches the quick view between
     /// hex and text: a file that has hex (`preview_can_hex`) but isn't
-    /// binary, whose text would be garbage.
+    /// binary, whose text would be garbage — or a changed text file, whose
+    /// diff F3 goes on from.
     pub fn preview_hex_switchable(&self) -> bool {
-        self.preview_can_hex() && !self.preview_is_binary()
+        self.preview_cycles_diff() || (self.preview_can_hex() && !self.preview_is_binary())
     }
 
     /// The hex view's bytes and their rows as drawn now, while there's one.
@@ -1505,13 +1546,43 @@ impl App {
         Some((data, layout))
     }
 
-    /// F3 / Options > Hex View: hex for this file, or back to how it
-    /// usually shows — from its top, either way.
+    /// Options > Hex View: hex for this file, or back to how it usually
+    /// shows (a changed text file: its diff) — from its top, either way.
     pub fn toggle_preview_hex(&mut self) {
         if !self.preview_hex_switchable() {
             return;
         }
-        self.preview_hex = Some(!self.preview_shows_hex());
+        let hex = !self.preview_shows_hex();
+        if self.preview_cycles_diff() {
+            self.set_show_file(hex);
+            self.preview_hex = hex.then_some(true);
+        } else {
+            self.preview_hex = Some(hex);
+        }
+        self.preview_view_from_top();
+    }
+
+    /// F3 with the quick view's keyboard: the file's next view — Text and
+    /// Hex for a file, and for a changed text file Diff, Text, Hex and back
+    /// to Diff — from its top.
+    pub fn cycle_preview_view(&mut self) {
+        if !self.preview_cycles_diff() {
+            return self.toggle_preview_hex();
+        }
+        if self.preview_shows_diff() {
+            self.set_show_file(true);
+            self.preview_hex = Some(false);
+        } else if !self.preview_shows_hex() {
+            self.preview_hex = Some(true);
+        } else {
+            self.set_show_file(false);
+            self.preview_hex = None;
+        }
+        self.preview_view_from_top();
+    }
+
+    /// The quick view's new view, from its top, with no search in it.
+    fn preview_view_from_top(&mut self) {
         self.preview_hex_top = 0;
         self.preview_scroll = 0;
         self.preview_scroll_x = 0;
@@ -1567,8 +1638,10 @@ impl App {
 
     /// The F-key tile for `key` with the quick view's keyboard, where it
     /// does something of its own there: F3 switches a file to hex and back
-    /// ("another view"; dimmed for a diff or a listing, which have no hex,
-    /// and as "Text" for a binary file, which has no text),
+    /// ("another view"; dimmed for a listing or a diff of a file that's
+    /// gone, which have no hex, and as "Text" for a binary file, which has
+    /// no text) — for a changed text file, round its diff, text and hex,
+    /// naming the next,
     /// F5 in hex goes to an offset. F3 is Find Next instead while a search
     /// is going on (see `preview_f3_finds_next`); F4 edits, as in the panel.
     pub fn preview_fn_key(&self, key: &menu::FnKey) -> Option<(&'static str, bool)> {
@@ -1577,6 +1650,16 @@ impl App {
         }
         match key.action {
             Some(Action::View) if self.preview_f3_finds_next() => None,
+            Some(Action::View) if self.preview_cycles_diff() => Some((
+                if self.preview_shows_diff() {
+                    "Text"
+                } else if self.preview_shows_hex() {
+                    "Diff"
+                } else {
+                    "Hex"
+                },
+                true,
+            )),
             // Dimmed on a binary file: no text to switch to.
             Some(Action::View) if self.preview_shows_hex() => {
                 Some(("Text", self.preview_hex_switchable()))
@@ -1598,7 +1681,7 @@ impl App {
             return false;
         }
         match action {
-            Some(Action::View) => self.toggle_preview_hex(),
+            Some(Action::View) => self.cycle_preview_view(),
             Some(Action::Copy) => self.request_goto(),
             _ => return false,
         }
@@ -1823,7 +1906,7 @@ impl App {
             return false;
         }
         let pane = self.active_pane_ref();
-        let Some(target) = pane.preview_target() else {
+        let Some(target) = preview::text_target(pane) else {
             return false;
         };
         if self
@@ -1833,9 +1916,12 @@ impl App {
         {
             return true;
         }
-        let truncated = pane
-            .selected_entry()
-            .is_some_and(|entry| entry.size > preview::PREVIEW_READ_LIMIT as u64);
+        let size = match pane.selected_entry() {
+            Some(entry) => entry.size,
+            // A change's file in the Changes view.
+            None => std::fs::metadata(&target).map_or(0, |meta| meta.len()),
+        };
+        let truncated = size > preview::PREVIEW_READ_LIMIT as u64;
         let preview::PreviewContent::Text(lines) = preview::build_preview(pane) else {
             return false;
         };
@@ -2105,8 +2191,16 @@ impl App {
         if !self.quick_view {
             crate::syntax::forget();
         }
-        let diff = preview::diff_request(pane);
-        preview::cancel_diff_unless(diff.as_ref().filter(|_| self.quick_view));
+        // Asked only for a quick view: whether a changed file's diff shows
+        // reads the file.
+        let diff = self
+            .quick_view
+            .then(|| preview::diff_request(pane))
+            .flatten();
+        preview::cancel_diff_unless(diff.as_ref());
+        if !self.quick_view || diff.is_none() {
+            preview::forget_diff_colours();
+        }
         // In the Changes view a path can have two rows (staged, and
         // changed since), each with its own diff.
         // A file in an unpushed commit: the same path in another commit
@@ -2119,8 +2213,7 @@ impl App {
         if target != self.last_preview_target {
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
-            self.preview_hex = None;
-            self.preview_hex_top = 0;
+            self.reset_preview_view();
             self.preview_find = None;
             self.last_preview_target = target;
         }
@@ -2323,12 +2416,8 @@ impl App {
         }
         // Onto the new archive or directory, if its pane is still where it
         // was made.
-        if let Some((target, side)) = reveal
-            && let (Some(dir), Some(name)) = (target.parent(), target.file_name())
-            && self.pane_ref(side).real_dir() == dir
-            && !self.pane_ref(side).in_archive()
-        {
-            self.pane_mut(side).select_name(&name.to_string_lossy());
+        if let Some((target, side)) = reveal {
+            self.pane_mut(side).select_path(&target);
         }
         if self.quit_when_job_done {
             self.should_quit = true;
@@ -2449,6 +2538,7 @@ impl App {
         self.archive_load.is_some()
             || !self.reindexing.is_empty()
             || preview::is_loading()
+            || preview::diff_colours_pending()
             || crate::syntax::is_pending()
             || self.editor.as_ref().is_some_and(Editor::syntax_pending)
     }
@@ -2541,9 +2631,64 @@ impl App {
         }
     }
 
-    fn sort_active_pane(&mut self, key: SortKey) {
-        if let Err(err) = self.active_pane().set_sort(key) {
-            self.set_error(format!("Cannot reload pane: {err}"));
+    /// An item of `side`'s Left/Right menu, for that pane whichever one
+    /// is active: its view, kept for the next start, its sort, or Re-read.
+    fn run_pane_item(&mut self, side: Side, item: PaneItem) {
+        let pane = self.pane_mut(side);
+        let mut view = pane.view;
+        match item {
+            PaneItem::Full => view.set_full(),
+            PaneItem::Brief => view.set_brief(),
+            PaneItem::Size => view.toggle(Column::Size),
+            PaneItem::Date => view.toggle(Column::Date),
+            PaneItem::Time => view.toggle(Column::Time),
+            PaneItem::Tree => {
+                let result = pane.set_tree(!view.tree);
+                if let Err(err) = result {
+                    self.set_error(format!("Cannot reload pane: {err}"));
+                }
+                if !self.editor_only {
+                    state::save_views(self.left.view, self.right.view);
+                }
+                return;
+            }
+            PaneItem::Sort(key) => {
+                if let Err(err) = pane.set_sort(key) {
+                    self.set_error(format!("Cannot reload pane: {err}"));
+                }
+                return;
+            }
+            PaneItem::Reread => {
+                pane.git.mark_dirty();
+                if let Err(err) = pane.reload_keeping_selection() {
+                    self.set_error(format!("Cannot reload pane: {err}"));
+                }
+                return;
+            }
+        }
+        pane.view = view;
+        if !self.editor_only {
+            state::save_views(self.left.view, self.right.view);
+        }
+    }
+
+    /// Each pane's view (Left/Right menus) from last session.
+    fn restore_views(&mut self) {
+        let Some((left, right)) = state::load_views() else {
+            return;
+        };
+        for (side, view) in [(Side::Left, left), (Side::Right, right)] {
+            let pane = self.pane_mut(side);
+            pane.view = PaneView {
+                tree: false,
+                ..view
+            };
+            // The tree is listed anew.
+            if view.tree
+                && let Err(err) = pane.set_tree(true)
+            {
+                self.set_error(format!("Cannot reload pane: {err}"));
+            }
         }
     }
 
@@ -2592,14 +2737,19 @@ impl App {
     /// go one name per line into a temp file that `main` opens in $EDITOR.
     fn request_bulk_rename(&mut self) {
         let pane = self.active_pane_ref();
-        let names: Vec<String> = pane
-            .marked_items()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        if names.len() < 2 {
+        let items = pane.marked_items();
+        if items.len() < 2 {
             return;
         }
+        // Each name is renamed where it is: in the tree, they have to be
+        // in one directory.
+        let Some(dir) = common_parent(&items) else {
+            self.set_error(
+                "Rename selected works on items in one directory: these are in several".to_string(),
+            );
+            return;
+        };
+        let names: Vec<String> = items.into_iter().map(|(name, _)| name).collect();
         if names
             .iter()
             .any(|name| name.contains('\n') || name.contains('\r'))
@@ -2609,7 +2759,6 @@ impl App {
             );
             return;
         }
-        let dir = pane.real_dir().to_path_buf();
         let list_file = env::temp_dir().join(format!("pc-bulk-rename-{}.txt", std::process::id()));
         if let Err(err) = std::fs::write(&list_file, bulk_rename::list_text(&names)) {
             self.set_error(format!(
@@ -2698,6 +2847,19 @@ impl App {
                 "{verb} needs the other pane, which {what} has: close {close} first (Esc)"
             ));
         }
+        // Left/Right work on that pane's file list.
+        if let Action::Pane(side, item) = action
+            && self.pane_ref(side).in_changes()
+        {
+            let menu = match side {
+                Side::Left => "Left",
+                Side::Right => "Right",
+            };
+            let label = item.label();
+            return Some(format!(
+                "{menu} > {label} works on the file list: Esc or Ctrl+G goes back to it"
+            ));
+        }
         // What the editor does to its own file is no business of the panes.
         if self.editor_has_focus() {
             return None;
@@ -2741,10 +2903,6 @@ impl App {
                     | Action::UnselectFiles
                     | Action::InvertSelection
                     | Action::QuickSearch
-                    | Action::SortByName
-                    | Action::SortByExtension
-                    | Action::SortBySize
-                    | Action::SortByDate
             );
         // F4 edits the file a row is of, while it's there; F2 stages or
         // unstages it and F8 discards it (see `stage_change`).
@@ -2808,8 +2966,29 @@ impl App {
     /// Ctrl+F is the editor's Find, so the panes' Quick Search doesn't show
     /// it.
     /// Wrap Lines shows its on/off mark there instead, at the right edge
-    /// like the keys.
+    /// like the keys, and so do the Left/Right menus' switches: `[x]` for
+    /// a column shown, `(*)` for the view and the sort in use.
     pub fn menu_shortcut(&self, action: Action) -> Option<&'static str> {
+        if let Action::Pane(side, item) = action {
+            let pane = self.pane_ref(side);
+            let view = pane.view;
+            let (on, radio) = match item {
+                PaneItem::Full => (!view.brief, true),
+                PaneItem::Brief => (view.brief, true),
+                PaneItem::Tree => (view.tree, false),
+                PaneItem::Size => (view.shows(Column::Size), false),
+                PaneItem::Date => (view.shows(Column::Date), false),
+                PaneItem::Time => (view.shows(Column::Time), false),
+                PaneItem::Sort(key) => (pane.sort_key == key, true),
+                PaneItem::Reread => return None,
+            };
+            return Some(match (radio, on) {
+                (true, true) => "(*)",
+                (true, false) => "( )",
+                (false, true) => "[x]",
+                (false, false) => "[ ]",
+            });
+        }
         if action == Action::WrapLines {
             return Some(if self.wrap_lines { "[x]" } else { "[ ]" });
         }
@@ -2843,8 +3022,10 @@ impl App {
         self.menu_item_tiles.clear();
     }
 
+    /// F9: the menu bar, on File (Left comes before it, as in Norton
+    /// Commander, but File is what F9 is for most often).
     pub fn open_menu(&mut self) {
-        self.open_menu_at(0);
+        self.open_menu_at(self.menu_category_for('f').unwrap_or(0));
     }
 
     /// Opens the menu directly on `category` — used when clicking a menu
@@ -2966,6 +3147,20 @@ impl App {
         }
     }
 
+    /// Space in the pulldown: an item of the Left/Right menus (a column,
+    /// Tree, Full/Brief or a sort) is applied with the menu left open, the
+    /// pane changing behind it at once. Re-read and other menus' items
+    /// take Enter.
+    pub fn menu_space(&mut self) -> Result<()> {
+        let action = self.menu_bar()[self.menu_category].items[self.menu_item];
+        if matches!(action, Action::Pane(_, item) if item != PaneItem::Reread)
+            && self.action_enabled(action)
+        {
+            self.run_action(action)?;
+        }
+        Ok(())
+    }
+
     pub fn confirm_menu_selection(&mut self) -> Result<()> {
         let action = self.menu_bar()[self.menu_category].items[self.menu_item];
         self.menu_open = false;
@@ -3029,10 +3224,7 @@ impl App {
             Action::QuickSearch => {
                 self.quick_search = Some(String::new());
             }
-            Action::SortByName => self.sort_active_pane(SortKey::Name),
-            Action::SortByExtension => self.sort_active_pane(SortKey::Extension),
-            Action::SortBySize => self.sort_active_pane(SortKey::Size),
-            Action::SortByDate => self.sort_active_pane(SortKey::Modified),
+            Action::Pane(side, item) => self.run_pane_item(side, item),
             Action::ShowProgress => {
                 if self.job.is_some() {
                     self.job_visible = true;
@@ -3321,8 +3513,10 @@ impl App {
         if let Some(entry) = pane.selected_entry()
             && entry.is_executable
         {
+            // A row deep in the tree runs by its path from the pane's
+            // directory, where it runs.
             let command = if cfg!(windows) {
-                format!("\"{}\"", entry.name)
+                format!("\"{}\"", entry.name.replace('/', "\\"))
             } else {
                 format!("./{}", shell_words::quote(&entry.name))
             };
@@ -3490,7 +3684,7 @@ impl App {
         let Some(entry) = pane.selected_entry() else {
             return;
         };
-        let name = entry.name.clone();
+        let name = entry.leaf().to_string();
         let Some(src) = pane.selected_path() else {
             return;
         };
@@ -3564,12 +3758,9 @@ impl App {
     /// renamed from the list beside it, it isn't — Save then asks where to
     /// save, suggesting the new name (see `save_editor`).
     fn after_rename(&mut self, src: &Path, dest: &Path, was_on: [bool; 2]) {
-        if let Some(name) = dest.file_name() {
-            let name = name.to_string_lossy();
-            for (side, was_on) in [Side::Left, Side::Right].into_iter().zip(was_on) {
-                if was_on {
-                    self.pane_mut(side).select_name(&name);
-                }
+        for (side, was_on) in [Side::Left, Side::Right].into_iter().zip(was_on) {
+            if was_on {
+                self.pane_mut(side).select_path(dest);
             }
         }
         if std::mem::take(&mut self.renaming_edited_file) {
@@ -3685,8 +3876,7 @@ impl App {
             self.preview_focus = false;
             self.preview_scroll = 0;
             self.preview_scroll_x = 0;
-            self.preview_hex = None;
-            self.preview_hex_top = 0;
+            self.reset_preview_view();
         }
     }
 
@@ -3820,10 +4010,18 @@ impl App {
             let Some(entry) = pane.selected_entry() else {
                 return;
             };
-            vec![(entry.name.clone(), src)]
+            vec![(entry.leaf().to_string(), src)]
         } else {
             items
         };
+        // Marked at different levels of the tree, two of the same name
+        // would land on one another.
+        if let Some(name) = same_name_twice(&items) {
+            self.set_error(format!(
+                "Two marked items are both called \"{name}\": copy or move them separately"
+            ));
+            return;
+        }
         let dest_dir = self.inactive_pane_ref().real_dir().to_path_buf();
         let mut transfer = Transfer::new(kind, items, dest_dir);
         transfer.from = from;
@@ -3842,8 +4040,12 @@ impl App {
             return;
         }
         if let Some((kind, name, src)) = self.selected_compressed_file() {
-            // Beside it, as an archive is.
-            let dest_dir = self.active_pane_ref().real_dir().to_path_buf();
+            // Beside it, as an archive is (in the tree, maybe below the
+            // pane's directory).
+            let dest_dir = src.parent().map_or_else(
+                || self.active_pane_ref().real_dir().to_path_buf(),
+                Path::to_path_buf,
+            );
             let mut transfer = Transfer::new(DialogKind::Extract, vec![(name, src)], dest_dir);
             transfer.compressed = Some(kind);
             self.dialog = Dialog::Transfer(transfer);
@@ -3867,7 +4069,7 @@ impl App {
             return None;
         }
         let entry = pane.selected_entry().filter(|entry| !entry.is_dir)?;
-        let (kind, name) = crate::archive::compressed_of(&entry.name)?;
+        let (kind, name) = crate::archive::compressed_of(entry.leaf())?;
         Some((kind, name.to_string(), pane.selected_path()?))
     }
 
@@ -3889,7 +4091,12 @@ impl App {
             )],
             _ => vec![(name, path)],
         };
-        let dest_dir = self.active_pane_ref().real_dir().to_path_buf();
+        // Beside the archive, which in the tree may be below the pane's
+        // directory.
+        let dest_dir = archive.path.parent().map_or_else(
+            || self.active_pane_ref().real_dir().to_path_buf(),
+            Path::to_path_buf,
+        );
         let mut transfer = Transfer::new(DialogKind::Extract, items, dest_dir);
         transfer.from = Some(archive);
         self.dialog = Dialog::Transfer(transfer);
@@ -3909,17 +4116,25 @@ impl App {
         if items.is_empty()
             && let (Some(entry), Some(src)) = (pane.selected_entry(), pane.selected_path())
         {
-            items.push((entry.name.clone(), src));
+            items.push((entry.leaf().to_string(), src));
         }
+        if let Some(name) = same_name_twice(&items) {
+            self.set_error(format!(
+                "Two marked items are both called \"{name}\": pack them separately"
+            ));
+            return;
+        }
+        // Beside them: in the tree, the directory they're all in, if
+        // there's one, else the pane's.
+        let dest_dir = common_parent(&items).unwrap_or_else(|| pane.real_dir().to_path_buf());
         let base = match items.as_slice() {
             [] => return,
             [(name, _)] => name.clone(),
-            _ => pane.real_dir().file_name().map_or_else(
+            _ => dest_dir.file_name().map_or_else(
                 || "archive".to_string(),
                 |n| n.to_string_lossy().into_owned(),
             ),
         };
-        let dest_dir = pane.real_dir().to_path_buf();
         self.dialog = Dialog::Pack(PackDialog::new(items, dest_dir, &base, self.pack_format));
         self.dialog_cancel_focused = false;
     }
@@ -4067,8 +4282,7 @@ impl App {
         }
         self.quick_view = true;
         self.preview_scroll = 0;
-        self.preview_hex = None;
-        self.preview_hex_top = 0;
+        self.reset_preview_view();
     }
 
     /// Whether the active pane has something under its cursor for the
@@ -4245,7 +4459,10 @@ impl App {
     /// the terminal has to be asked how to draw one. Never on a bare console,
     /// whose pictures are full-screen.
     pub fn image_preview_needs_detection(&self) -> bool {
-        if !self.quick_view || self.image_preview.is_detected() || !self.selected_is_image() {
+        if !self.quick_view
+            || self.image_preview.is_detected()
+            || preview::picture_target(self.active_pane_ref(), true).is_none()
+        {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -4557,11 +4774,8 @@ impl App {
                 for &side in sides {
                     let pane = self.pane_mut(side);
                     let result = pane.reload_keeping_selection();
-                    if show
-                        && path.parent() == Some(pane.real_dir())
-                        && let Some(name) = path.file_name()
-                    {
-                        pane.select_name(&name.to_string_lossy());
+                    if show {
+                        pane.select_path(path);
                     }
                     if let Err(err) = result {
                         self.set_error(format!("Cannot reload pane: {err}"));
@@ -4943,7 +5157,7 @@ impl App {
             let Some(entry) = pane.selected_entry() else {
                 return;
             };
-            vec![(entry.name.clone(), path)]
+            vec![(entry.leaf().to_string(), path)]
         } else {
             items
         };
@@ -4982,6 +5196,9 @@ impl App {
                             match fs_ops::move_path(&src, &dest) {
                                 Ok(()) => {
                                     self.set_status(format!("Renamed to {new_name}"));
+                                    // A directory open in the tree stays so.
+                                    self.left.moved_path(&src, &dest);
+                                    self.right.moved_path(&src, &dest);
                                     renamed = Some((src.clone(), dest));
                                 }
                                 Err(err) => self.set_error(format!("Rename failed: {err}")),
@@ -5083,7 +5300,8 @@ impl App {
                     self.dialog = Dialog::None;
                     return Ok(());
                 }
-                let target = self.active_pane().real_dir().join(&name);
+                // In the tree, beside the row under the cursor.
+                let target = self.active_pane_ref().cursor_dir().join(&name);
 
                 match kind {
                     TextInputKind::MkDir => match std::fs::create_dir(&target) {
@@ -5109,6 +5327,13 @@ impl App {
                 self.dialog = Dialog::None;
                 self.left.reload()?;
                 self.right.reload()?;
+                // In the tree, onto what was made, which may be far from
+                // the cursor.
+                if matches!(kind, TextInputKind::MkDir | TextInputKind::NewFile)
+                    && self.active_pane_ref().tree_active()
+                {
+                    self.active_pane().select_path(&target);
+                }
             }
             Dialog::ConfirmRenameSelected { dir, plan } => {
                 let (done, errors) = bulk_rename::execute(dir, plan);
@@ -5551,12 +5776,99 @@ impl App {
         self.dialog_cancel_focused = !self.dialog_cancel_focused;
     }
 
+    /// Types `c` at the command line's cursor.
     pub fn command_line_push(&mut self, c: char) {
-        self.command_line.push(c);
+        self.command_line.insert(c);
     }
 
     pub fn command_line_backspace(&mut self) {
-        self.command_line.pop();
+        self.command_line.backspace();
+    }
+
+    /// Whether the command line under the panes has the keyboard: nothing
+    /// over the panes, and neither the editor nor the quick view holding it.
+    pub fn command_line_has_keyboard(&self) -> bool {
+        matches!(self.dialog, Dialog::None)
+            && self.error_dialog.is_none()
+            && self.archive_load.is_none()
+            && !self.menu_open
+            && !self.help_open
+            && !self.logs_open
+            && !self.about_open
+            && !self.job_visible
+            && self.quick_search.is_none()
+            && !self.editor_has_focus()
+            && !(self.quick_view && self.preview_focus)
+    }
+
+    /// The command line's own keys while something is typed on it:
+    /// Left/Right (Ctrl: by word), Home/End and Delete move and edit there
+    /// rather than in the pane. With nothing typed they're the pane's, as
+    /// they always were. Returns whether the key was taken.
+    pub fn command_line_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        if self.command_line.is_empty() {
+            return false;
+        }
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let field = &mut self.command_line;
+        match code {
+            KeyCode::Left if ctrl => field.move_word_left(),
+            KeyCode::Right if ctrl => field.move_word_right(),
+            KeyCode::Left => field.move_left(),
+            KeyCode::Right => field.move_right(),
+            KeyCode::Home => field.move_home(),
+            KeyCode::End => field.move_end(),
+            KeyCode::Delete => {
+                field.delete();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// → with nothing typed on the command line: in the tree, opens the
+    /// directory under the cursor, or steps into one already open.
+    pub fn tree_right(&mut self) {
+        let pane = self.active_pane();
+        if pane.in_changes() {
+            return;
+        }
+        if let Err(message) = pane.tree_right() {
+            self.set_error(message);
+        }
+    }
+
+    /// ← with nothing typed on the command line: in the tree, closes the
+    /// directory under the cursor, or goes to the one it's listed under.
+    pub fn tree_left(&mut self) {
+        let pane = self.active_pane();
+        if !pane.in_changes() {
+            pane.tree_left();
+        }
+    }
+
+    /// A click on the command line's typed text: the cursor goes to the
+    /// character clicked (after the last one, past the end). Returns
+    /// whether the click was there.
+    pub fn click_command_line(&mut self, pos: ratatui::layout::Position) -> bool {
+        let Some((area, start)) = self.command_line_hit else {
+            return false;
+        };
+        if !area.contains(pos) || !self.command_line_has_keyboard() {
+            return false;
+        }
+        let mut x = area.x;
+        let mut index = start;
+        for c in self.command_line.text().chars().skip(start) {
+            let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+            if pos.x < x + width.max(1) {
+                break;
+            }
+            x += width;
+            index += 1;
+        }
+        self.command_line.set_cursor(index);
+        true
     }
 
     /// Esc with the panes' keyboard, one thing at a time: a find match
@@ -5596,7 +5908,7 @@ impl App {
     /// instead (matching classic Norton Commander: Enter runs the typed
     /// command, or opens the selection when nothing was typed).
     pub fn submit_command_line(&mut self) -> bool {
-        let command = self.command_line.trim().to_string();
+        let command = self.command_line.text().trim().to_string();
         if command.is_empty() {
             return false;
         }
@@ -5684,6 +5996,25 @@ fn existing_destinations(items: &[(String, PathBuf)], dest_dir: &Path) -> Vec<St
         })
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// A name two of `items` share, if they do: marked at different levels of
+/// the tree, they'd go to the same place.
+fn same_name_twice(items: &[(String, PathBuf)]) -> Option<&str> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .find(|name| !seen.insert(*name))
+}
+
+/// The directory all of `items` are in, if it's one.
+fn common_parent(items: &[(String, PathBuf)]) -> Option<PathBuf> {
+    let mut parents = items.iter().map(|(_, path)| path.parent());
+    let first = parents.next()??;
+    parents
+        .all(|parent| parent == Some(first))
+        .then(|| first.to_path_buf())
 }
 
 #[cfg(test)]

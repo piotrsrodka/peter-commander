@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::git::{Commit, Kind, RepoStatus};
+use crate::syntax::{DiffRow, LineSpans};
 
 /// The groups the Changes view lists, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -506,7 +507,7 @@ impl DiffText {
 }
 
 /// How much of a diff is shown: the start of a bigger one, with a note.
-pub const DIFF_LIMIT: usize = 1024 * 1024;
+pub const DIFF_LIMIT: usize = 1_000_000;
 
 const CUT_NOTE: &str = "\u{2026} (the rest of the diff is not shown: over 1 MB)";
 const BINARY_NOTE: &str = "Binary file differs";
@@ -768,6 +769,90 @@ pub fn readable(diff: &DiffText) -> DiffText {
     out
 }
 
+/// The syntax colours of the code in `git` (a diff as git gives it,
+/// numbered) and in its readable view (whose line classes are
+/// `readable`), each a line's colours per line, for a file called `name`.
+/// Worked out once, on the code without its `+`/`-` columns, the new side
+/// of the file apart from the old (see `syntax::diff_colours`), afresh at
+/// each hunk; in git's view moved past those columns, so the marks keep
+/// their own colour. `None` with no syntax for the file, or once `cancel`
+/// is set.
+pub fn syntax_colours(
+    git: &DiffText,
+    readable: &[LineClass],
+    name: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<(Vec<LineSpans>, Vec<LineSpans>)> {
+    let mut columns = 1;
+    // Each row, and how many characters of marks its code is after.
+    let mut rows: Vec<(DiffRow<'_>, u32)> = Vec::with_capacity(git.lines.len());
+    for (line, &class) in git.lines.iter().zip(&git.classes) {
+        rows.push(match class {
+            LineClass::FileHeader => {
+                if line.starts_with("diff --") {
+                    columns = if line.starts_with("diff --cc ") { 2 } else { 1 };
+                }
+                (DiffRow::Restart, 0)
+            }
+            LineClass::Hunk | LineClass::Separator => (DiffRow::Restart, 0),
+            LineClass::Note => (DiffRow::Skip, 0),
+            LineClass::Added | LineClass::Removed | LineClass::Context => {
+                let cut = line
+                    .char_indices()
+                    .nth(columns)
+                    .map_or(line.len(), |(at, _)| at);
+                let marks = line[..cut].chars().count() as u32;
+                let code = DiffRow::Code {
+                    text: &line[cut..],
+                    old: class != LineClass::Added,
+                    new: class != LineClass::Removed,
+                };
+                (code, marks)
+            }
+        });
+    }
+    // The file's first line, if the diff shows it: some files tell their
+    // syntax by it (`#!/bin/sh`).
+    let first_line = rows
+        .iter()
+        .zip(&git.numbers)
+        .find_map(|((row, _), numbers)| match row {
+            DiffRow::Code { text, .. } if numbers.0 == Some(1) || numbers.1 == Some(1) => {
+                Some(*text)
+            }
+            _ => None,
+        })
+        .unwrap_or("");
+    let code: Vec<DiffRow<'_>> = rows.iter().map(|(row, _)| *row).collect();
+    let colours = crate::syntax::diff_colours(name, first_line, &code, cancel)?;
+    // Readable: the same code lines, in the same order, without marks.
+    let mut code_lines = rows
+        .iter()
+        .zip(&colours)
+        .filter(|((row, _), _)| matches!(row, DiffRow::Code { .. }))
+        .map(|(_, spans)| spans);
+    let readable = readable
+        .iter()
+        .map(|class| match class {
+            LineClass::Added | LineClass::Removed | LineClass::Context => {
+                code_lines.next().cloned().unwrap_or_default()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    let git = colours
+        .into_iter()
+        .zip(&rows)
+        .map(|(spans, &(_, marks))| {
+            spans
+                .into_iter()
+                .map(|(from, to, category)| (from + marks, to + marks, category))
+                .collect()
+        })
+        .collect();
+    Some((git, readable))
+}
+
 /// How wide the line numbers' columns of `diff` (numbered) are: the digits
 /// of its largest old and new line number (at least two), 0 for a side it
 /// has none of.
@@ -920,6 +1005,39 @@ fn run_git_diff(root: &Path, args: &[String]) -> anyhow::Result<DiffText> {
 mod tests {
     use super::*;
     use crate::git::parse_status;
+
+    /// Each side of the file coloured on its own: a comment opened on a
+    /// removed line doesn't run on into the added one, nor into the
+    /// context after it; git's view has the colours past the mark.
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn syntax_colours_go_by_each_side_of_the_file() {
+        use crate::syntax::{Category, category_at};
+        use std::sync::atomic::AtomicBool;
+        let text = "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n\
+                    @@ -1,2 +1,2 @@\n-/* old\n+fn a() {}\n let x = 1;\n";
+        let git = numbered(parse_diff(text.as_bytes(), false));
+        let view = readable(&git);
+        let (colours, readable_colours) =
+            syntax_colours(&git, &view.classes, "m.rs", &AtomicBool::new(false)).unwrap();
+        assert_eq!(colours.len(), git.lines.len());
+        assert_eq!(readable_colours.len(), view.lines.len());
+        let at = |colours: &[LineSpans], line: usize, col: usize| category_at(&colours[line], col);
+        assert_eq!(git.lines[4], "-/* old");
+        assert_eq!(at(&colours, 4, 0), None, "the mark");
+        assert_eq!(at(&colours, 4, 1), Some(Category::Comment));
+        assert_eq!(at(&colours, 5, 0), None, "the mark");
+        assert_eq!(at(&colours, 5, 1), Some(Category::Keyword), "fn");
+        assert_eq!(at(&colours, 6, 1), Some(Category::Keyword), "let");
+        assert!(colours[..4].iter().all(Vec::is_empty), "headers plain");
+        // Readable: the same, without the marks.
+        assert_eq!(view.lines[2], "fn a() {}");
+        assert_eq!(at(&readable_colours, 2, 0), Some(Category::Keyword));
+        assert_eq!(at(&readable_colours, 3, 0), Some(Category::Keyword));
+        // Nothing to colour by: none.
+        assert!(syntax_colours(&git, &view.classes, "m.txt", &AtomicBool::new(false)).is_none());
+        assert!(syntax_colours(&git, &view.classes, "m.rs", &AtomicBool::new(true)).is_none());
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_string).collect()

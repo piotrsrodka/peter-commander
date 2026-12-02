@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::pane::SortKey;
+use crate::pane::{PaneView, SortKey};
 
 #[derive(Debug, Clone)]
 pub struct LastDirs {
@@ -83,6 +83,73 @@ fn format_sorts(left: PaneSort, right: PaneSort) -> String {
         right.0.key(),
         right.1
     )
+}
+
+fn views_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("views"))
+}
+
+/// The left and right panes' views (Left/Right menus) from last session,
+/// one `mode size date time [tree]` line each (e.g. `full true true false
+/// tree`), in a file of its own: `settings` holds only on/off switches.
+/// In Brief the flags are the columns Full brings back. A line without
+/// the last word (from before the tree) is a flat listing. `None` if
+/// missing or unreadable.
+pub fn load_views() -> Option<(PaneView, PaneView)> {
+    parse_views(&fs::read_to_string(views_file()?).ok()?)
+}
+
+fn parse_views(contents: &str) -> Option<(PaneView, PaneView)> {
+    let parse = |line: &str| {
+        let mut words = line.split_whitespace();
+        let brief = match words.next()? {
+            "full" => false,
+            "brief" => true,
+            _ => return None,
+        };
+        let mut flag = || words.next()?.parse().ok();
+        let (size, date, time) = (flag()?, flag()?, flag()?);
+        let tree = match words.next() {
+            None | Some("flat") => false,
+            Some("tree") => true,
+            Some(_) => return None,
+        };
+        Some(
+            PaneView {
+                brief,
+                size,
+                date,
+                time,
+                tree,
+            }
+            .normalized(),
+        )
+    };
+    let mut lines = contents.lines();
+    Some((parse(lines.next()?)?, parse(lines.next()?)?))
+}
+
+pub fn save_views(left: PaneView, right: PaneView) {
+    let Some(path) = views_file() else { return };
+    let Some(parent) = path.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _ = fs::write(path, format_views(left, right));
+}
+
+fn format_views(left: PaneView, right: PaneView) -> String {
+    let line = |view: PaneView| {
+        format!(
+            "{} {} {} {} {}\n",
+            if view.brief { "brief" } else { "full" },
+            view.size,
+            view.date,
+            view.time,
+            if view.tree { "tree" } else { "flat" }
+        )
+    };
+    format!("{}{}", line(left), line(right))
 }
 
 fn pack_format_file() -> Option<PathBuf> {
@@ -223,6 +290,50 @@ mod tests {
         );
         assert_eq!(parse_sorts("size false\n"), None);
         assert_eq!(parse_sorts("bogus false\nname true\n"), None);
+    }
+
+    #[test]
+    fn round_trips_views_and_rejects_garbage() {
+        let left = PaneView {
+            brief: true,
+            ..PaneView::default()
+        };
+        let right = PaneView {
+            date: false,
+            tree: true,
+            ..PaneView::default()
+        };
+        let text = format_views(left, right);
+        assert_eq!(
+            text,
+            "brief true true true flat\nfull true false true tree\n"
+        );
+        assert_eq!(parse_views(&text), Some((left, right)));
+        assert_eq!(
+            parse_views("full true true true tre\nfull true true true\n"),
+            None
+        );
+        assert_eq!(parse_views("full true true true\n"), None);
+        assert_eq!(
+            parse_views("wide true true true\nfull true true true\n"),
+            None
+        );
+        assert_eq!(parse_views("full true true\nfull true true true\n"), None);
+    }
+
+    #[test]
+    fn loads_views_saved_before_the_tree_and_full_with_no_columns_as_brief() {
+        let (left, right) = parse_views("brief true false true\nfull false false false\n").unwrap();
+        assert_eq!(
+            left,
+            PaneView {
+                brief: true,
+                date: false,
+                ..PaneView::default()
+            }
+        );
+        assert!(!left.tree);
+        assert!(right.brief);
     }
 
     #[test]
