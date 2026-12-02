@@ -33,6 +33,36 @@ pub struct DirEntryPreview {
     pub is_dir: bool,
 }
 
+/// A text file as the quick view shows it: its lines, and what its status
+/// line (on the bottom border) says of it, counted once when it's read.
+#[derive(Debug)]
+pub struct TextPreview {
+    /// Shared on with syntax colouring and find, which know the text by it.
+    pub lines: Arc<Vec<String>>,
+    pub stats: TextStats,
+}
+
+impl std::ops::Deref for TextPreview {
+    type Target = Vec<String>;
+
+    fn deref(&self) -> &Vec<String> {
+        &self.lines
+    }
+}
+
+/// What's known of a previewed text: its lines and words (whitespace
+/// separated, as `wc -w` counts them) in the part read, the whole size if
+/// known, whether only its start was read (`cut`: the counts are then of
+/// that start only), and its encoding if it was valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextStats {
+    pub lines: usize,
+    pub words: usize,
+    pub size: Option<u64>,
+    pub cut: bool,
+    pub encoding: Option<&'static str>,
+}
+
 /// What the quick-view preview pane has to show for the currently selected
 /// entry in the source pane.
 pub enum PreviewContent {
@@ -45,7 +75,7 @@ pub enum PreviewContent {
     Binary(u64),
     /// Shared with the cache (see `read_file`), so showing it again costs
     /// nothing.
-    Text(Arc<Vec<String>>),
+    Text(Arc<TextPreview>),
     Error(String),
     /// A file in an archive still being read, off the UI thread (see
     /// `read_archive_file`), or a diff still coming (`read_diff`).
@@ -168,7 +198,7 @@ pub fn build_preview(pane: &Pane) -> PreviewContent {
                 Err(err) => PreviewContent::Error(err.to_string()),
             };
         }
-        return read_diff(request, pane.git.generation);
+        return read_diff(request, pane.git.generation, pane.readable_diff);
     }
     let Some(entry) = pane.selected_entry() else {
         return PreviewContent::Empty;
@@ -389,7 +419,9 @@ fn read_compressed(path: &Path, meta: &fs::Metadata, kind: Compressed) -> Previe
         match archive::read_decompressed_prefix(path, kind, PREVIEW_READ_LIMIT) {
             Ok(buf) => {
                 let cut = buf.len() >= PREVIEW_READ_LIMIT;
-                (content_of(&buf, meta.len()), cut, Some(Rc::new(buf)))
+                let text_size = (!cut).then_some(buf.len() as u64);
+                let content = content_of(&buf, meta.len(), text_size, cut);
+                (content, cut, Some(Rc::new(buf)))
             }
             Err(err) => (PreviewContent::Error(format!("{err:#}")), false, None),
         };
@@ -520,7 +552,12 @@ fn read_archive_file(archive: &Arc<Archive>, inner: &str) -> PreviewContent {
         .and_then(|mut items| items.find(|item| item.path == inner))
         .map_or(0, |item| item.size);
     let (content, bytes) = match result {
-        Ok(buf) => (content_of(&buf, size), Some(Rc::new(buf))),
+        Ok(buf) => {
+            // Not found in the listing: at least what was read.
+            let size = size.max(buf.len() as u64);
+            let cut = size > buf.len() as u64;
+            (content_of(&buf, size, Some(size), cut), Some(Rc::new(buf)))
+        }
         Err(err) => (PreviewContent::Error(format!("{err:#}")), None),
     };
     let copy = content.clone_with_errors();
@@ -586,14 +623,32 @@ pub fn diff_request(pane: &Pane) -> Option<DiffRequest> {
 /// either asks git again.
 type DiffKey = (DiffRequest, u64, Option<(Option<SystemTime>, u64)>);
 
-type DiffResult = Result<Rc<DiffText>, String>;
+/// A diff both ways it can be shown, each line numbered: as git gives it,
+/// and readable (see `git_diff::readable`).
+struct DiffViews {
+    git: Rc<DiffText>,
+    readable: Rc<DiffText>,
+}
+
+type DiffResult = Result<DiffViews, String>;
+
+/// A diff got off the UI thread: git's view and the readable one.
+type DiffPair = (DiffText, DiffText);
+
+/// Gets the diff `request` asks for, numbered, and its readable view.
+fn diff_views(request: &DiffRequest) -> anyhow::Result<DiffPair> {
+    let git = git_diff::numbered(git_diff::run(request)?);
+    let readable = git_diff::readable(&git);
+    Ok((git, readable))
+}
 
 thread_local! {
     /// The diff last shown, failures too: asked for on every redraw.
     static LAST_DIFF: RefCell<Option<(DiffKey, DiffResult)>> = const { RefCell::new(None) };
     /// The diff being got, on a thread of its own, if any: only the one
     /// last asked for.
-    static DIFF_READ: RefCell<Option<(DiffKey, Background<DiffText>)>> = const { RefCell::new(None) };
+    static DIFF_READ: RefCell<Option<(DiffKey, Background<DiffPair>)>> =
+        const { RefCell::new(None) };
 }
 
 /// Stops getting a diff unless it's for `request` (the cursor moved on, or
@@ -610,17 +665,20 @@ pub fn cancel_diff_unless(request: Option<&DiffRequest>) {
     });
 }
 
-fn diff_content(result: &DiffResult) -> PreviewContent {
+/// The diff in `result` as shown: `readable`, or as git gives it.
+fn diff_content(result: &DiffResult, readable: bool) -> PreviewContent {
     match result {
-        Ok(diff) => PreviewContent::Diff(Rc::clone(diff)),
+        Ok(views) if readable => PreviewContent::Diff(Rc::clone(&views.readable)),
+        Ok(views) => PreviewContent::Diff(Rc::clone(&views.git)),
         Err(message) => PreviewContent::Error(message.clone()),
     }
 }
 
 /// The diff `request` asks for, got off the UI thread: `Loading` until it's
 /// there — or, when it's the same file's diff asked again (it or the repo
-/// changed), the one shown before, so it doesn't flash.
-fn read_diff(request: DiffRequest, generation: u64) -> PreviewContent {
+/// changed), the one shown before, so it doesn't flash. In the readable
+/// view, with `readable`.
+fn read_diff(request: DiffRequest, generation: u64, readable: bool) -> PreviewContent {
     let stamp = fs::symlink_metadata(request.file())
         .ok()
         .map(|meta| (meta.modified().ok(), meta.len()));
@@ -629,7 +687,7 @@ fn read_diff(request: DiffRequest, generation: u64) -> PreviewContent {
         cell.borrow()
             .as_ref()
             .filter(|(at, _)| at.0 == key.0)
-            .map(|(at, result)| (*at == key, diff_content(result)))
+            .map(|(at, result)| (*at == key, diff_content(result, readable)))
     });
     if let Some((true, content)) = last {
         return content;
@@ -647,7 +705,7 @@ fn read_diff(request: DiffRequest, generation: u64) -> PreviewContent {
             // Another one's: dropped, which lets go of it.
             _ => {
                 let request = key.0.clone();
-                let reading = Background::spawn(move |_| git_diff::run(&request));
+                let reading = Background::spawn(move |_| diff_views(&request));
                 let result = reading.wait(READ_GRACE);
                 if result.is_none() {
                     *slot = Some((key.clone(), reading));
@@ -659,8 +717,13 @@ fn read_diff(request: DiffRequest, generation: u64) -> PreviewContent {
     let Some(result) = result else {
         return last.map_or(PreviewContent::Loading, |(_, content)| content);
     };
-    let result = result.map(Rc::new).map_err(|err| format!("{err:#}"));
-    let content = diff_content(&result);
+    let result = result
+        .map(|(git, readable)| DiffViews {
+            git: Rc::new(git),
+            readable: Rc::new(readable),
+        })
+        .map_err(|err| format!("{err:#}"));
+    let content = diff_content(&result, readable);
     LAST_DIFF.with(|cell| *cell.borrow_mut() = Some((key, result)));
     content
 }
@@ -693,20 +756,43 @@ fn read_file_now(path: &Path, size: u64) -> PreviewContent {
     if let Err(err) = file.take(PREVIEW_READ_LIMIT as u64).read_to_end(&mut buf) {
         return PreviewContent::Error(err.to_string());
     }
-    content_of(&buf, size)
+    let cut = size > buf.len() as u64;
+    content_of(&buf, size, Some(size), cut)
 }
 
 /// The start of a file, `size` bytes in all, as the preview shows it.
-fn content_of(buf: &[u8], size: u64) -> PreviewContent {
+/// As text, `text_size` is its whole size if known (a compressed file's
+/// unpacked size isn't, unless it was all read) and `cut` whether `buf`
+/// is only its start.
+fn content_of(buf: &[u8], size: u64, text_size: Option<u64>, cut: bool) -> PreviewContent {
     if buf.contains(&0u8) {
-        PreviewContent::Binary(size)
-    } else {
-        let text = String::from_utf8_lossy(buf).into_owned();
-        // An invisible byte order mark, dropped as the editor drops it, so
-        // the text (and find's columns in it) are the same in both.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        PreviewContent::Text(Arc::new(text.lines().map(str::to_string).collect()))
+        return PreviewContent::Binary(size);
     }
+    // Valid UTF-8 — a cut that splits the last character aside.
+    let valid = match std::str::from_utf8(buf) {
+        Ok(_) => true,
+        Err(err) => cut && err.error_len().is_none(),
+    };
+    let text = String::from_utf8_lossy(buf);
+    // An invisible byte order mark, dropped as the editor drops it, so
+    // the text (and find's columns in it) are the same in both.
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, &*text),
+    };
+    let lines: Arc<Vec<String>> = Arc::new(text.lines().map(str::to_string).collect());
+    let stats = TextStats {
+        lines: lines.len(),
+        words: text.split_whitespace().count(),
+        size: text_size,
+        cut,
+        encoding: match (valid, bom) {
+            (true, true) => Some("UTF-8 BOM"),
+            (true, false) => Some("UTF-8"),
+            (false, _) => None,
+        },
+    };
+    PreviewContent::Text(Arc::new(TextPreview { lines, stats }))
 }
 
 /// Lists `path`'s contents as names only (directories first, then files,
@@ -788,6 +874,71 @@ mod tests {
         pane.selected = pane.entries.iter().position(|e| e.name == "a.txt").unwrap();
 
         assert!(matches!(build_preview(&pane), PreviewContent::Text(lines) if lines[0] == "hello"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn stats(content: &PreviewContent) -> TextStats {
+        match content {
+            PreviewContent::Text(text) => text.stats,
+            _ => panic!("not text"),
+        }
+    }
+
+    /// What the status line says of a text: counted as it's read, its
+    /// encoding only when it's valid UTF-8 (a BOM said), and of a cut one
+    /// the counts marked as of its start.
+    #[test]
+    fn a_text_is_counted_as_it_is_read() {
+        let text = content_of(b"one two\n  three\tfour\n\nfive", 30, Some(30), false);
+        assert_eq!(
+            stats(&text),
+            TextStats {
+                lines: 4,
+                words: 5,
+                size: Some(30),
+                cut: false,
+                encoding: Some("UTF-8"),
+            }
+        );
+        let bom = content_of("\u{feff}a b\n".as_bytes(), 7, Some(7), false);
+        assert_eq!(stats(&bom).encoding, Some("UTF-8 BOM"));
+        assert_eq!((stats(&bom).lines, stats(&bom).words), (1, 2));
+        // Latin-1 "zażółć": shown, but not called UTF-8.
+        let latin = content_of(b"za\xbf\xf3\xb3\xe6\n", 7, Some(7), false);
+        assert_eq!(stats(&latin).encoding, None);
+        // Cut in the middle of "ż": still UTF-8.
+        let cut = content_of("a ż".as_bytes().split_at(3).0, 100, Some(100), true);
+        assert_eq!(stats(&cut).encoding, Some("UTF-8"));
+        assert!(stats(&cut).cut);
+        let empty = content_of(b"", 0, Some(0), false);
+        assert_eq!((stats(&empty).lines, stats(&empty).words), (0, 0));
+    }
+
+    #[test]
+    fn a_big_file_is_counted_only_as_far_as_it_was_read() {
+        let base = crate::fs_ops::test_dir("pc_test_preview_big_stats");
+        let mut text = "word\n".repeat(PREVIEW_READ_LIMIT / 5 + 10);
+        text.push_str("tail\n");
+        fs::write(base.join("big.txt"), &text).unwrap();
+        fs::write(base.join("small.txt"), "a b\n").unwrap();
+        let mut pane = Pane::new(base.clone(), false).unwrap();
+        pane.selected = pane
+            .entries
+            .iter()
+            .position(|e| e.name == "big.txt")
+            .unwrap();
+        let big = stats(&build_preview(&pane));
+        assert!(big.cut);
+        assert_eq!(big.size, Some(text.len() as u64), "the whole file's");
+        assert_eq!(big.lines, PREVIEW_READ_LIMIT / 5 + 1, "a cut line too");
+        pane.selected = pane
+            .entries
+            .iter()
+            .position(|e| e.name == "small.txt")
+            .unwrap();
+        let small = stats(&build_preview(&pane));
+        assert!(!small.cut);
+        assert_eq!((small.lines, small.words, small.size), (1, 2, Some(4)));
         fs::remove_dir_all(&base).unwrap();
     }
 

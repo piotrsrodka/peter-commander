@@ -48,15 +48,17 @@ cargo install peter-commander
 - Compress files and directories into a new zip or tar.gz beside them (File > Compress...), in the background with a progress bar
 - Respects theme selection in Omarchy
 - Quick preview (F3) for text, directories, binaries and images (Sixel, Kitty or iTerm2 graphics, colored half blocks elsewhere);
-  Tab onto it and Ctrl+F finds in the text (F3/Shift+F3 next/previous, first 1 MB of big files);
-  Esc closes it
+  Tab onto it and Ctrl+F finds in the text (F3/Shift+F3 next/previous, first 1 MB of big files),
+  F4 edits the file shown; Esc closes it; its status bar, as the panes' (or with Plain panes its
+  bottom border), says what's shown
+  (`312 lines · 1,845 words · 12.4 KB · UTF-8`, a diff's `+12 −3`)
 - Syntax highlighting in the F3 preview (68 languages bundled with syntect: Rust, C/C++, C#,
   Python, JavaScript, JSON, shell, Markdown…), coloured in the background so big files open at once;
   works with both colour schemes (Settings: Syntax highlighting, on by default)
 - Hex view in the quick view, Norton Commander style: a binary file shows as offset, bytes in
   UPPERCASE hex and their code page 437 characters (16 bytes a row, 8 in a narrow pane, 8 without
-  characters on an 80-column terminal); with the preview's keyboard (Tab) F4 switches any file
-  between hex and text (also Options > Hex View) and F5 Goto jumps to `0x1A40`, `1A40h`, `6720`
+  characters on an 80-column terminal); with the preview's keyboard (Tab) F3 switches a text file
+  between text and hex (also Options > Hex View; a binary one stays hex) and F5 Goto jumps to `0x1A40`, `1A40h`, `6720`
   or `50%`. A file on disk is read a window at a time, so gigabyte files scroll to their end; in
   an archive or a `.xz`/`.gz` the hex view covers the first 1 MB. No search in hex yet
 - Built-in text editor (F4) in the other pane, or full screen with F4 again:

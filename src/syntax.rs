@@ -1,7 +1,8 @@
 //! Syntax colours for text on screen — the quick view's (F3) and the
-//! editor's — worked out off the UI thread: the text shows plain at once,
-//! and each part is coloured as it's ready (the main loop redraws often
-//! while colours are pending).
+//! editor's — worked out off the UI thread, each part coloured as it's
+//! ready (the main loop redraws often while colours are pending). Only the
+//! first screenful of a text near its top is worked out at once, so a file
+//! just opened doesn't flash plain (see `at_once`).
 //!
 //! What a line is (comment, string, keyword…) is all that's kept, not a
 //! colour: `ui` picks the colour for the palette in use, so switching it
@@ -57,8 +58,9 @@ pub const LONG_LINE: usize = 16 * 1024;
 pub struct Visible {
     first_chunk: usize,
     chunks: Vec<Option<Chunk>>,
-    /// The editor's: lines' colours from before the last edit, for the
-    /// chunks whose new ones haven't come yet (see `State::stale`).
+    /// Lines' colours from before the editor's last edit, or worked out at
+    /// once as the job started, for the chunks whose colours haven't come
+    /// yet (see `State::stale`).
     #[cfg(feature = "syntax")]
     stale: Option<Arc<HashMap<usize, LineSpans>>>,
 }
@@ -163,8 +165,9 @@ mod engine {
     /// first, and are worked out again from their checkpoint if needed.
     const KEPT_CHUNKS: usize = 64;
 
-    /// The bundled syntaxes, loaded once, by the first worker that needs
-    /// them (never on the UI thread).
+    /// The bundled syntaxes, loaded once, by the first that needs them (a
+    /// worker, or `at_once` on the UI thread: under a millisecond in a
+    /// release build — syntect compiles each syntax's regexes lazily).
     fn syntaxes() -> &'static SyntaxSet {
         static SET: OnceLock<SyntaxSet> = OnceLock::new();
         SET.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -531,10 +534,12 @@ mod engine {
         fed: HashMap<usize, Arc<Vec<Option<String>>>>,
         /// The editor's: lines `first..=last` were on screen last.
         shown: (usize, usize),
-        /// The editor's: the colours the lines on screen had before the
-        /// last edit, moved to where those lines are now. Shown for a chunk
-        /// whose new colours haven't come yet, so the screen doesn't flash
-        /// plain at every key; dropped once all on screen is coloured.
+        /// The colours the lines on screen had before the editor's last
+        /// edit, moved to where those lines are now — or, as the job
+        /// starts, those worked out at once (see `at_once`). Shown for a
+        /// chunk whose colours haven't come yet, so the screen doesn't flash
+        /// plain at every key, nor as a file opens; dropped once all on
+        /// screen is coloured.
         stale: Option<Arc<HashMap<usize, LineSpans>>>,
     }
 
@@ -657,15 +662,19 @@ mod engine {
         /// Starts working out the colours of a text of `count` lines,
         /// called `name`, its first line `first_line`: all of it in `whole`
         /// (the preview's), or else handed over as needed (the editor's).
+        /// `screen`: the colours of the lines on screen worked out already
+        /// (see `at_once`), shown till the worker's come.
         fn spawn(
             whole: Option<&Arc<Vec<String>>>,
             count: usize,
             name: &str,
             first_line: &str,
+            screen: Option<Arc<HashMap<usize, LineSpans>>>,
         ) -> Job {
             let shared = Arc::new(Shared {
                 state: Mutex::new(State {
                     lines: count,
+                    stale: screen,
                     ..State::default()
                 }),
                 wake: Condvar::new(),
@@ -856,6 +865,48 @@ mod engine {
         }
     }
 
+    /// How far down the text the lines on screen may reach, and how many
+    /// bytes may lead up to their end, for their colours to be worked out
+    /// at once, on the UI thread, as a job starts — so a file just opened
+    /// (F3, F4, back from the editor) shows coloured from its first frame,
+    /// not plain for a moment. Bounded by work, not time: in a release
+    /// build a screenful of Rust takes 2–3 ms, the slowest grammars (C#)
+    /// about 3 ms a KiB — more the first time a language is met in a
+    /// session, while syntect compiles its regexes. Past that, or further
+    /// down, the worker alone does it.
+    const AT_ONCE_LINES: usize = 120;
+    const AT_ONCE_BYTES: usize = 6 * 1024;
+
+    /// The colours of lines `first..=last` of `lines` (of a file called
+    /// `name`), parsed from the top here and now — if they're near enough
+    /// to it (see `AT_ONCE_LINES`) and the text has a syntax at all.
+    fn at_once(
+        lines: &[String],
+        name: &str,
+        first: usize,
+        last: usize,
+    ) -> Option<Arc<HashMap<usize, LineSpans>>> {
+        let last = last.min(lines.len().checked_sub(1)?);
+        if last >= AT_ONCE_LINES || first > last {
+            return None;
+        }
+        let upto = &lines[..=last];
+        if upto.iter().map(String::len).sum::<usize>() > AT_ONCE_BYTES {
+            return None;
+        }
+        let set = syntaxes();
+        let syntax = detect(set, name, lines.first().map_or("", String::as_str))?;
+        let mut at = start(syntax);
+        let mut screen = HashMap::new();
+        for (idx, line) in upto.iter().enumerate() {
+            let spans = step(set, &mut at, line, idx >= first);
+            if idx >= first {
+                screen.insert(idx, spans);
+            }
+        }
+        Some(Arc::new(screen))
+    }
+
     thread_local! {
         /// The text whose colours are being worked out: only ever the one
         /// the preview last showed. Another replaces it, which stops the
@@ -873,7 +924,14 @@ mod engine {
                 // The old one dropped first, which stops its worker.
                 *slot = None;
                 let first_line = lines.first().map_or("", String::as_str);
-                *slot = Some(Job::spawn(Some(lines), lines.len(), name, first_line));
+                let screen = at_once(lines, name, first, last);
+                *slot = Some(Job::spawn(
+                    Some(lines),
+                    lines.len(),
+                    name,
+                    first_line,
+                    screen,
+                ));
             }
             let Some(job) = slot.as_ref() else {
                 return Visible::default();
@@ -931,7 +989,8 @@ mod engine {
             if !self.job.as_ref().is_some_and(|job| job.name == name) {
                 self.job = None;
                 let first_line = lines.first().map_or("", String::as_str);
-                self.job = Some(Job::spawn(None, lines.len(), name, first_line));
+                let screen = at_once(lines, name, first, last);
+                self.job = Some(Job::spawn(None, lines.len(), name, first_line, screen));
             }
             let Some(job) = &self.job else {
                 return Visible::default();

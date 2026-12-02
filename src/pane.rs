@@ -307,6 +307,14 @@ impl CommitView {
         self.reading.is_some()
     }
 
+    /// For tests: waits for git to give the files.
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            self.files = Some(reading.join().unwrap_or_else(|_| Err(String::new())));
+        }
+    }
+
     /// Takes in the files once git is done.
     fn poll(&mut self) {
         if let Some(reading) = self.reading.take_if(|reading| reading.is_finished()) {
@@ -429,6 +437,14 @@ impl ChangesView {
         self.selected = self.selected.saturating_add_signed(step).min(last);
     }
 
+    /// The cursor on row `idx`, counted as `selected` counts.
+    fn select(&mut self, idx: usize) {
+        match &mut self.commit {
+            Some(view) => view.selected = idx.min(view.file_list().len()),
+            None => self.selected = idx.min(self.len().saturating_sub(1)),
+        }
+    }
+
     /// The cursor on the first row.
     fn cursor_to_top(&mut self) {
         match &mut self.commit {
@@ -499,6 +515,9 @@ pub struct Pane {
     /// next Ctrl+G to bring back as it was — cursor, commit entered and
     /// all — when it's in the same repo (see `sync_changes`).
     left_changes: Option<ChangesView>,
+    /// F3 shows a diff in the readable view rather than git's own (the
+    /// setting, or Ctrl+D for the session); kept the same in both panes.
+    pub readable_diff: bool,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -546,6 +565,7 @@ impl Pane {
             reindex_wanted: false,
             changes: None,
             left_changes: None,
+            readable_diff: true,
         };
         pane.reload()?;
         Ok(pane)
@@ -568,6 +588,7 @@ impl Pane {
             reindex_wanted: false,
             changes: None,
             left_changes: None,
+            readable_diff: true,
         }
     }
 
@@ -1068,7 +1089,17 @@ impl Pane {
     /// steps the cursor down like any other entry) and moves the cursor
     /// down, so repeated presses sweep down through a run of files.
     pub fn toggle_mark_selected(&mut self) {
-        let Some(entry) = self.selected_entry() else {
+        if self.selected_entry().is_none() {
+            return;
+        }
+        self.toggle_mark_at(self.selected);
+        self.move_down();
+    }
+
+    /// Tags or untags the entry on row `idx` (never `..`), the cursor
+    /// staying where it is: a right click marks without moving it.
+    pub fn toggle_mark_at(&mut self, idx: usize) {
+        let Some(entry) = self.entries.get(idx) else {
             return;
         };
         if entry.name != ".." {
@@ -1077,7 +1108,6 @@ impl Pane {
                 self.marked.insert(name);
             }
         }
-        self.move_down();
     }
 
     /// The marked entries as `(name, full path)` pairs, in listing order.
@@ -1208,6 +1238,19 @@ impl Pane {
         (!inner.is_empty()).then(|| (archive, archive::parent_of(inner).to_string()))
     }
 
+    /// The path in the title of the quick view beside this pane, in full:
+    /// a change's file in the Changes view (an unpushed commit's, where it
+    /// is in the work tree), else the entry under the cursor — or the
+    /// directory shown, on `..` or with nothing.
+    pub fn preview_title(&self) -> PathBuf {
+        match (self.selected_change_file(), self.selected_entry()) {
+            (Some((file, _)), _) => file,
+            (None, _) if let Some((file, _)) = self.selected_commit_file() => file,
+            (None, Some(entry)) if entry.name != ".." => self.shown_path().join(&entry.name),
+            _ => self.shown_path(),
+        }
+    }
+
     /// The filesystem path the quick-view preview should show for the
     /// current selection: the parent directory for "..", otherwise the
     /// selected entry itself. Unlike `selected_path`, this resolves ".."
@@ -1245,6 +1288,15 @@ impl Pane {
         if self.selected + 1 < self.entries.len() {
             self.selected += 1;
         }
+    }
+
+    /// The cursor on row `idx` of what's shown (a click on it), held to
+    /// the last row.
+    pub fn select_row(&mut self, idx: usize) {
+        if let Some(changes) = &mut self.changes {
+            return changes.select(idx);
+        }
+        self.selected = idx.min(self.entries.len().saturating_sub(1));
     }
 
     pub fn move_to_top(&mut self) {

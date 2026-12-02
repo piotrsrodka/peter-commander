@@ -46,7 +46,7 @@ pub enum Action {
     OpenEditor,
     WrapLines,
     /// Options > Hex View, with the quick view open: the file it shows as
-    /// hex, or back (F4 with its keyboard).
+    /// hex, or back (F3 with its keyboard).
     HexView,
     SelectAll,
     Find,
@@ -113,7 +113,6 @@ impl Action {
             Action::SelectFile => Some("Insert"),
             Action::ShowTerminal => Some("Ctrl+O"),
             Action::ShowLogs => Some("Ctrl+L"),
-            Action::Settings => Some("Ctrl+S"),
             Action::ShowProgress => Some("Ctrl+B"),
             Action::GitChanges => Some("Ctrl+G"),
             Action::QuickSearch => Some("Ctrl+F"),

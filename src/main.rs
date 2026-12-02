@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::ExecutableCommand;
@@ -426,6 +426,9 @@ fn run(
             let _ = terminal.clear();
         }
 
+        // A flash message whose time is up goes from this frame.
+        app.expire_flash(Instant::now());
+
         // One finished frame at a time: a terminal that knows synchronized
         // updates shows nothing of a redraw until it's done, so resizing
         // (which clears the whole screen first) doesn't flicker. Others
@@ -467,6 +470,10 @@ fn run(
         } else {
             200
         };
+        // No later than a flash message is due to go, to redraw without it.
+        let poll_timeout = app.flash_left(Instant::now()).map_or(poll_timeout, |left| {
+            poll_timeout.min(left.as_millis() as u64 + 1)
+        });
         if event::poll(Duration::from_millis(poll_timeout))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -869,13 +876,19 @@ fn side_at(app: &App, column: u16, row: u16) -> Option<app::Side> {
 }
 
 /// Mouse support: wheel scrolls a pane (or the quick-view preview, if that's
-/// what's showing under the pointer) by exactly one row per notch, and
-/// clicking an F-key bar tile does whatever pressing that key would do.
+/// what's showing under the pointer) by exactly one row per notch,
+/// clicking an F-key bar tile does whatever pressing that key would do and
+/// clicking a pane works its rows and headers (see `click_pane`).
 /// With a dialog or help open, only a click on the dialog does something
 /// (see `click_dialog`), matching how `handle_key` gives them the keyboard;
 /// with the pulldown menu open, the wheel scrolls it and a click picks an
 /// item or closes it.
 fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
+    // A flash message goes with the next click — before it's handled, as
+    // the click may well bring the next.
+    if matches!(mouse.kind, MouseEventKind::Down(_)) {
+        app.flash = None;
+    }
     if app.error_dialog.is_some()
         || app.job_visible
         || app.archive_load.is_some()
@@ -940,16 +953,97 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         MouseEventKind::Down(MouseButton::Left) => {
             handle_mouse_click(app, mouse.column, mouse.row)?
         }
+        MouseEventKind::Down(MouseButton::Right) if !app.menu_open => {
+            click_pane(app, Position::new(mouse.column, mouse.row), true)?
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Two clicks on the same row of a pane this close together are a double
+/// click: the second opens it, as Enter would.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// A click on a pane gives it the keyboard, as Tab would: the quick view
+/// beside the list too, which takes nothing else but a click on the path
+/// in its title, which goes to the clipboard. On a row the cursor goes
+/// there, and a second click on the same row soon after opens it, as Enter
+/// does (without running what's typed on the command line) — a text file
+/// for editing, as F4 does (see `open_clicked`); a right click tags the
+/// row, as Insert does, but leaves the cursor where it was — in the
+/// Changes view it does nothing. A column header sorts by
+/// its column, and again the other way; the path in the top border goes to
+/// the clipboard.
+fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
+    let Some(side) = side_at(app, pos.x, pos.y) else {
+        return Ok(());
+    };
+    if app.quick_search.is_some() {
+        app.end_quick_search();
+    }
+    if app.quick_view && side != app.active {
+        app.preview_focus = true;
+        app.last_click = None;
+        // The path in its title goes to the clipboard.
+        if !right && app.preview_title.contains(pos) {
+            app.copy_preview_title_path();
+        }
+        return Ok(());
+    }
+    app.active = side;
+    app.preview_focus = false;
+    let hits = app.pane_hits(side);
+    let header = hits.headers.iter().find(|(rect, _)| rect.contains(pos));
+    if let Some(&(_, key)) = header.filter(|_| !right) {
+        app.last_click = None;
+        let action = match key {
+            pane::SortKey::Name => Action::SortByName,
+            pane::SortKey::Extension => Action::SortByExtension,
+            pane::SortKey::Size => Action::SortBySize,
+            pane::SortKey::Modified => Action::SortByDate,
+        };
+        return app.run_action(action);
+    }
+    if !right && hits.title.contains(pos) {
+        app.last_click = None;
+        app.copy_title_path(side);
+        return Ok(());
+    }
+    let Some(row) = hits.row_at(pos) else {
+        app.last_click = None;
+        return Ok(());
+    };
+    let pane = app.pane_mut(side);
+    if right {
+        if !pane.in_changes() {
+            pane.toggle_mark_at(row);
+        }
+        app.last_click = None;
+        return Ok(());
+    }
+    pane.select_row(row);
+    let now = Instant::now();
+    let double = app.last_click.is_some_and(|(at, at_side, at_row)| {
+        at_side == side && at_row == row && now.duration_since(at) <= DOUBLE_CLICK
+    });
+    if double {
+        // A third click starts over rather than opening what this opens.
+        app.last_click = None;
+        app.open_clicked()?;
+    } else {
+        app.last_click = Some((now, side, row));
     }
     Ok(())
 }
 
 /// The mouse while editing: the wheel over the editor scrolls it, a click in
 /// its text gives it the keyboard and places its cursor (Shift+click or a
-/// drag selects), a click in the file list beside it gives the keyboard to
-/// the list, the menu bar opens the menu, and with the editor's keyboard an
-/// F-key tile does what that key does there (nothing, for the dimmed ones).
+/// drag selects), elsewhere on it just gives it the keyboard, a click in the
+/// file list beside it gives the keyboard to the list and works its rows
+/// (see `click_pane`), the menu bar opens the menu, and with the editor's
+/// keyboard an F-key tile does what that key does there (nothing, for the
+/// dimmed ones); the path in its title goes to the clipboard.
 /// Returns `false` for what's handled as if no editor were open: the wheel
 /// over the list, and with the list's keyboard the F-key bar.
 fn handle_editor_mouse(app: &mut App, mouse: MouseEvent) -> Result<bool> {
@@ -1005,8 +1099,11 @@ fn handle_editor_mouse(app: &mut App, mouse: MouseEvent) -> Result<bool> {
                 editor.click(row, x, true);
             }
         }
-        MouseEventKind::Down(MouseButton::Left) if list_area.contains(pos) => {
+        MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right))
+            if list_area.contains(pos) =>
+        {
             app.set_list_focus(true);
+            click_pane(app, pos, button == MouseButton::Right)?;
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if click_menu_bar(app, pos) {
@@ -1016,6 +1113,13 @@ fn handle_editor_mouse(app: &mut App, mouse: MouseEvent) -> Result<bool> {
             match tile {
                 Some(_) if app.list_focus => return Ok(false),
                 Some(&(_, action)) => app.click_editor_fn_key(action)?,
+                // The path in its title, to the clipboard.
+                None if app.editor_title.contains(pos) => {
+                    app.set_list_focus(false);
+                    app.copy_editor_title_path();
+                }
+                // Its border, title or status row.
+                None if app.editor_area.contains(pos) => app.set_list_focus(false),
                 None => {}
             }
         }
@@ -1052,7 +1156,14 @@ fn click_dialog(app: &mut App, pos: Position) -> Result<()> {
         }
         return Ok(());
     }
+    // The box drawn on top: the logs over help.
     if app.help_open || app.logs_open {
+        match hit {
+            DialogHit::Page(page) if app.help_open => app.help_page = page,
+            DialogHit::Close if app.logs_open => app.logs_open = false,
+            DialogHit::Close => app.help_open = false,
+            _ => {}
+        }
         return Ok(());
     }
     if app.about_open {
@@ -1151,13 +1262,12 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16) -> Result<()> {
         .iter()
         .find(|(rect, _)| rect.contains(pos))
         .map(|(_, action)| *action);
-    if let Some(clicked_action) = clicked {
-        match clicked_action {
-            Some(Action::View) if app.preview_next_mode() => app.preview_find_next(true),
-            action if app.press_preview_fn_key(action) => {}
-            Some(action) => app.run_action(action)?,
-            None => app.open_menu(),
-        }
+    match clicked {
+        Some(Some(Action::View)) if app.preview_f3_finds_next() => app.preview_find_next(true),
+        Some(action) if app.press_preview_fn_key(action) => {}
+        Some(Some(action)) => app.run_action(action)?,
+        Some(None) => app.open_menu(),
+        None => click_pane(app, pos, false)?,
     }
     Ok(())
 }
@@ -1221,6 +1331,8 @@ fn first_pasted_line(text: &str) -> (String, usize) {
 }
 
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
+    // A flash message goes with the next key, as it does with a click.
+    app.flash = None;
     if app.error_dialog.is_some() {
         app.error_dialog = None;
         return Ok(());
@@ -1399,6 +1511,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         }
     }
 
+    // Ctrl+D with a diff in the quick view: its readable view or git's own,
+    // the keyboard on either side.
+    if code == KeyCode::Char('d')
+        && modifiers.contains(KeyModifiers::CONTROL)
+        && app.toggle_diff_view()
+    {
+        return Ok(());
+    }
+
     // Find in the quick view, with the keyboard on it (Tab).
     if app.quick_view && app.preview_focus {
         if app.preview_find_bar_open() {
@@ -1422,11 +1543,12 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     app.set_notice("Search in the hex view: not yet".to_string());
                     return Ok(());
                 }
-                // F4 Hex/Text, F5 Goto (Shift+F4 and Alt+F5 stay theirs).
-                KeyCode::F(n @ (4 | 5))
+                // F3 Hex/Text (unless it's Find Next), F5 Goto; F4 edits as
+                // in the panel, and Shift+F3 and Alt+F5 stay theirs.
+                KeyCode::F(n @ (3 | 5))
                     if modifiers.is_empty()
-                        && app.press_preview_fn_key(Some(if n == 4 {
-                            Action::Edit
+                        && app.press_preview_fn_key(Some(if n == 3 {
+                            Action::View
                         } else {
                             Action::Copy
                         })) =>
@@ -1442,6 +1564,13 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                 }
                 KeyCode::F(3) if app.preview_next_mode() => {
                     app.preview_find_next(!modifiers.contains(KeyModifiers::SHIFT));
+                    return Ok(());
+                }
+                // Go to line in text or a diff (an offset in hex); over a
+                // listing Ctrl+G stays the Changes view.
+                KeyCode::Char('g')
+                    if modifiers.contains(KeyModifiers::CONTROL) && app.request_goto_line() =>
+                {
                     return Ok(());
                 }
                 _ => {}
@@ -1530,9 +1659,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         KeyCode::Char('g') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.run_action(Action::GitChanges)?;
         }
-        KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.run_action(Action::Settings)?;
-        }
+        // Ctrl+S is only the editor's Save; here it does nothing (rather
+        // than typing an "s" on the command line).
+        KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => {}
         // Some terminals (e.g. GNOME/ptyxis) intercept F10 for their own
         // menu and never forward it to us, leaving F10-only Quit
         // unreachable there. Ctrl+Q is a widely recognized "quit" shortcut
@@ -1691,11 +1820,11 @@ mod tests {
         handle_key(app, code, KeyModifiers::NONE).unwrap();
     }
 
-    /// With the quick view's keys: F4 switches hex and text, F5 asks
+    /// With the quick view's keys: F3 switches hex and text, F5 asks
     /// where to go in hex, Ctrl+F says hex has no find yet; Shift+F4 is
-    /// still New File, and without the keys F4 edits.
+    /// still New File, and F4 edits, as it does without the keys.
     #[test]
-    fn f4_and_f5_with_the_quick_view_keys_are_hex_and_goto() {
+    fn f3_and_f5_with_the_quick_view_keys_are_hex_and_goto() {
         let (mut app, dir) = app_on_a_file("hex_keys", "kot\n", false);
         app.builtin_editor = true;
         press(&mut app, KeyCode::F(3));
@@ -1703,7 +1832,8 @@ mod tests {
         press(&mut app, KeyCode::Tab);
         assert!(app.quick_view && app.preview_focus);
         assert!(!app.preview_shows_hex());
-        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view, "F3 inside: hex, not closed");
         assert!(app.preview_shows_hex() && app.editor.is_none());
         ctrl(&mut app, 'f');
         assert!(app.error_dialog.take().unwrap().contains("not yet"));
@@ -1726,15 +1856,56 @@ mod tests {
             }
         ));
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::F(4));
-        assert!(!app.preview_shows_hex(), "F4 again: text");
+        press(&mut app, KeyCode::F(3));
+        assert!(!app.preview_shows_hex(), "F3 again: text");
+        assert!(app.quick_view);
         // F5 in text is Copy, which the quick view rules out.
         press(&mut app, KeyCode::F(5));
         assert!(matches!(app.dialog, Dialog::None));
         assert!(app.error_dialog.take().unwrap().contains("Copy needs"));
+        // A click on the F3 tile does what F3 does.
+        let tile = |x| ratatui::layout::Rect::new(x, 23, 7, 1);
+        app.fn_key_tiles = vec![(tile(16), Some(Action::View))];
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 17, 23);
+        assert!(app.quick_view && app.preview_shows_hex());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F4 with the quick view's keys edits the file shown, in hex too, as
+    /// F4 in the panel does; closing the editor brings the view back.
+    #[test]
+    fn f4_with_the_quick_view_keys_edits_the_file_shown() {
+        for hex in [false, true] {
+            let (mut app, dir) = app_on_a_file("preview_f4_edit", "kot\n", false);
+            app.builtin_editor = true;
+            press(&mut app, KeyCode::F(3));
+            app.sync_preview_scroll();
+            press(&mut app, KeyCode::Tab);
+            if hex {
+                press(&mut app, KeyCode::F(3));
+                assert!(app.preview_shows_hex());
+            }
+            press(&mut app, KeyCode::F(4));
+            let editor = app.editor.as_ref().expect("F4 edits");
+            assert_eq!(editor.path, dir.join("a.txt"));
+            assert!(!app.quick_view);
+            app.run_action(Action::Close).unwrap();
+            assert!(app.editor.is_none());
+            assert!(app.quick_view && app.preview_focus, "the view is back");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // The external editor, set so: asked for, as from the panel.
+        let (mut app, dir) = app_on_a_file("preview_f4_external", "kot\n", false);
+        app.builtin_editor = false;
+        press(&mut app, KeyCode::F(3));
+        app.sync_preview_scroll();
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::F(4));
-        assert!(app.editor.is_some(), "the list's F4 edits");
+        assert!(app.editor.is_none());
+        assert!(matches!(
+            app.external_request,
+            Some(app::ExternalRequest::Edit(ref path)) if *path == dir.join("a.txt")
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1972,8 +2143,9 @@ mod tests {
         assert!(quit(&app, 11));
         draw(&mut app);
         assert!(app.fn_key_tiles.is_empty());
-        // Row 0 is the panes' top border, the last row the command line.
-        mouse(&mut app, down, 2, 0);
+        // Row 0 is the panes' top border (its corner: no path there to
+        // copy), the last row the command line.
+        mouse(&mut app, down, 0, 0);
         assert!(!app.menu_open);
         mouse(&mut app, down, 76, 9);
         assert!(!app.menu_open && matches!(app.dialog, Dialog::None));
@@ -2158,6 +2330,27 @@ mod tests {
         (app, dir)
     }
 
+    /// Ctrl+S is only the editor's Save: in the panels it does nothing, and
+    /// Settings, reached through F9 > Options, shows no key in the menu.
+    #[test]
+    fn ctrl_s_in_the_panels_does_nothing() {
+        let (mut app, dir) = app_on_a_file("ctrl_s_panels", "x\n", false);
+        ctrl(&mut app, 's');
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!app.menu_open && app.editor.is_none());
+        assert_eq!(app.command_line, "", "not typed either");
+        assert_eq!(app.menu_shortcut(Action::Settings), None);
+        assert_eq!(Action::Settings.shortcut(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Nor with the quick view's keyboard.
+        let (mut app, dir) = previewing("ctrl_s_preview", "x\n");
+        ctrl(&mut app, 's');
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.quick_view && app.editor.is_none());
+        assert_eq!(app.command_line, "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn ctrl(app: &mut App, c: char) {
         handle_key(app, KeyCode::Char(c), KeyModifiers::CONTROL).unwrap();
     }
@@ -2243,6 +2436,64 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_switches_the_diff_shown_either_side_having_the_keys() {
+        let (mut app, dir) = app_on_a_file("ctrl_d_diff", "x\n", false);
+        std::fs::write(dir.join("new.txt"), "one\n").unwrap();
+        let mut status = git::parse_status(b"# branch.oid abc\0? new.txt\0");
+        status.root = dir.clone();
+        app.left.git.set_view(&dir, status, "");
+        app.run_action(Action::GitChanges).unwrap();
+        app.quick_view = true;
+        let changes = app.left.changes.as_mut().unwrap();
+        changes.selected = changes
+            .rows
+            .iter()
+            .position(|row| row.path == "new.txt")
+            .unwrap();
+        assert!(app.left.readable_diff, "readable by default");
+        ctrl(&mut app, 'd');
+        assert!(!app.left.readable_diff && !app.right.readable_diff);
+        assert!(app.command_line.is_empty(), "nothing typed");
+        app.preview_focus = true;
+        ctrl(&mut app, 'd');
+        assert!(app.left.readable_diff);
+        ctrl(&mut app, 'd');
+        assert!(!app.left.readable_diff);
+        assert!(app.readable_diffs, "the setting stays");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ctrl_g_on_the_preview_goes_to_a_line_and_on_the_listing_is_git_changes() {
+        let text: String = (1..=40).map(|n| format!("{n}\n")).collect();
+        let (mut app, dir) = previewing("preview_goto_line", &text);
+        let asks_line = |app: &App| {
+            matches!(
+                app.dialog,
+                Dialog::TextInput {
+                    kind: app::TextInputKind::GotoLine,
+                    ..
+                }
+            )
+        };
+        ctrl(&mut app, 'g');
+        assert!(asks_line(&app));
+        for c in "15".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Dialog::None));
+        // Off screen: line 15 (row 14) in the middle of the view.
+        assert!(app.preview_visible_lines < 15);
+        assert_eq!(app.preview_scroll, 14 - app.preview_visible_lines / 2);
+        // The listing's keys: Ctrl+G is Git Changes, not Go to line.
+        press(&mut app, KeyCode::Tab);
+        ctrl(&mut app, 'g');
+        assert!(!asks_line(&app));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ctrl_f_on_the_preview_finds_in_it_and_on_the_listing_searches_names() {
         let (mut app, dir) = previewing("preview_find_keys", "kot pies\nKOT\nkot\n");
         ctrl(&mut app, 'f');
@@ -2306,34 +2557,101 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// F3 inside the quick view is another view (hex), not closing it:
+    /// Esc closes it, as does F3 from the panel (Tab).
     #[test]
-    fn f3_on_the_preview_with_nothing_searched_closes_it_as_before() {
+    fn f3_on_the_preview_with_nothing_searched_is_hex_and_esc_closes_it() {
         let (mut app, dir) = previewing("preview_find_f3", "kot\n");
         assert!(!app.preview_next_mode());
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view && app.preview_shows_hex());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.quick_view && !app.preview_focus);
+        // From the panel, F3 opens and closes it as before.
+        press(&mut app, KeyCode::F(3));
+        assert!(
+            app.quick_view && !app.preview_shows_hex(),
+            "as it comes again"
+        );
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.preview_focus);
         press(&mut app, KeyCode::F(3));
         assert!(!app.quick_view);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// F3 is Find Next while the match is on screen; once Esc lets go of
+    /// it (or on another file), F3 is Hex again, and Shift+F3 still
+    /// knows the query.
     #[test]
-    fn another_previewed_file_drops_the_find_but_f3_still_knows_the_query() {
-        let (mut app, dir) = previewing("preview_find_other", "kot\n");
+    fn another_previewed_file_drops_the_find_but_shift_f3_still_knows_the_query() {
+        let (mut app, dir) = previewing("preview_find_other", "kot\nkot\n");
         ctrl(&mut app, 'f');
         typed(&mut app, "kot");
         press(&mut app, KeyCode::Enter);
+        assert!(app.preview_f3_finds_next());
+        press(&mut app, KeyCode::F(3));
+        assert_eq!(
+            preview_selection(&app),
+            Some((editor::Pos::new(1, 0), editor::Pos::new(1, 3))),
+            "F3: the next match"
+        );
+        assert!(!app.preview_shows_hex());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.quick_view && preview_selection(&app).is_none());
+        assert!(!app.preview_f3_finds_next());
+        press(&mut app, KeyCode::F(3));
+        assert!(app.preview_shows_hex(), "no match shown: F3 is Hex");
+        press(&mut app, KeyCode::F(3));
+        assert!(!app.preview_shows_hex());
+
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Down);
         app.sync_preview_scroll();
         assert!(app.preview_find.is_none());
         press(&mut app, KeyCode::Tab);
-        assert!(app.preview_next_mode());
-        press(&mut app, KeyCode::F(3));
+        assert!(app.preview_next_mode() && !app.preview_f3_finds_next());
+        handle_key(&mut app, KeyCode::F(3), KeyModifiers::SHIFT).unwrap();
         let find = app.preview_find.as_ref().unwrap();
         assert_eq!(find.target, dir.join("b.txt"));
         assert_eq!(
             find.text.selection(),
             Some((editor::Pos::new(0, 0), editor::Pos::new(0, 3)))
         );
+        assert!(app.preview_f3_finds_next(), "and F3 goes on from there");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A diff in the quick view has no hex: F3 inside does nothing (its
+    /// tile dimmed), F4 edits the work-tree file.
+    #[test]
+    fn f3_and_f4_on_a_diff_in_the_quick_view() {
+        let (mut app, dir) = app_on_a_file("preview_diff_keys", "x\n", false);
+        app.builtin_editor = true;
+        std::fs::write(dir.join("new.txt"), "one\n").unwrap();
+        let mut status = git::parse_status(b"# branch.oid abc\0? new.txt\0");
+        status.root = dir.clone();
+        app.left.git.set_view(&dir, status, "");
+        app.run_action(Action::GitChanges).unwrap();
+        let changes = app.left.changes.as_mut().unwrap();
+        changes.selected = changes
+            .rows
+            .iter()
+            .position(|row| row.path == "new.txt")
+            .unwrap();
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.preview_focus && !app.preview_can_hex());
+        let f3 = menu::FN_KEYS.iter().find(|k| k.key == "F3").unwrap();
+        assert_eq!(app.preview_fn_key(f3), Some(("Hex", false)));
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view && app.preview_focus, "F3 does nothing here");
+        assert!(!app.preview_shows_hex());
+        press(&mut app, KeyCode::F(4));
+        let editor = app.editor.as_ref().expect("F4 edits the file");
+        assert!(fs_ops::is_same_path(&editor.path, &dir.join("new.txt")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2524,11 +2842,13 @@ mod tests {
             let editor = app.editor.as_ref().expect("the editor stays open");
             assert_eq!(editor.snapshot(), before, "{code:?} {modifiers:?}");
             assert_eq!(app.clipboard.paste(), clipboard, "{code:?} {modifiers:?}");
-            // Only Tab, and F4 on the edited file, give the keyboard back.
+            // Only Tab, and F4 or Enter (which edits a text file as F4
+            // does) on the edited file, give the keyboard back.
             // (Esc, F3, F10 and Ctrl+Q ask about the editor's changes —
             // answered with Cancel here — and the editor stays as it was.)
             let back = code == KeyCode::Tab
-                || code == KeyCode::F(4) && !modifiers.contains(KeyModifiers::SHIFT);
+                || code == KeyCode::F(4) && !modifiers.contains(KeyModifiers::SHIFT)
+                || code == KeyCode::Enter;
             assert_eq!(app.list_focus, !back, "{code:?} {modifiers:?}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -2550,12 +2870,13 @@ mod tests {
             let before = panes_snapshot(&app);
             handle_key(&mut app, code, modifiers).unwrap();
             // What the editor may open: its own prompt, the Rename of its
-            // file, Save As, its help page and its menu bar — never a pane
-            // dialog, nothing run, the panes' menus or help.
+            // file, Save As, Go to line, its help page and its menu bar —
+            // never a pane dialog, nothing run, the panes' menus or help.
             let what = opened(&app);
             let (dialog, rest) = what.split_once(';').unwrap();
             assert!(
-                ["none", "unsaved", "text SaveAs"].contains(&dialog) || dialog == edited(&dir),
+                ["none", "unsaved", "text SaveAs", "text GotoLine"].contains(&dialog)
+                    || dialog == edited(&dir),
                 "{code:?} {modifiers:?} opened {what}"
             );
             assert!(
@@ -2620,10 +2941,9 @@ mod tests {
             _ => panic!("no Rename dialog"),
         }
         app.cancel_dialog();
-        // Ctrl+S is Settings here.
+        // Ctrl+S is the editor's Save only: on the list it does nothing.
         ctrl(&mut app, 's');
-        assert!(app.dialog_is_settings());
-        app.settings_cancel();
+        assert!(matches!(app.dialog, Dialog::None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3457,6 +3777,31 @@ mod tests {
     }
 
     #[test]
+    fn the_info_preset_takes_clicks_on_its_halves() {
+        let (mut app, dir) = app_on_a_file("click_preset", "x\n", false);
+        app.git_available = true;
+        let before = (app.column_headers, app.line_numbers, app.readable_diffs);
+        app.run_action(Action::Settings).unwrap();
+        // Off the top row first, so the click has to select it.
+        app.settings_move_down();
+        let right = click_hit(&mut app, DialogHit::Setting { row: 0, side: 1 });
+        assert!(right.contains("Minimum info"), "{right:?}");
+        assert!(matches!(app.dialog, Dialog::Settings { selected: 0, .. }));
+        assert_eq!(app.info_preset(), Some(false));
+        assert!(!app.column_headers && !app.line_numbers && app.readable_diffs);
+        let left = click_hit(&mut app, DialogHit::Setting { row: 0, side: 0 });
+        assert!(left.contains("Full info"), "{left:?}");
+        assert_eq!(app.info_preset(), Some(true));
+        assert!(app.column_headers && app.line_numbers && !app.readable_diffs);
+        assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Cancel ]");
+        assert_eq!(
+            (app.column_headers, app.line_numbers, app.readable_diffs),
+            before
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn settings_switches_take_clicks_and_cancel_puts_them_back() {
         let (mut app, dir) = app_on_a_file("click_settings", "x\n", false);
         let row = app::SettingItem::ALL
@@ -3516,6 +3861,567 @@ mod tests {
         app.dialog = Dialog::None;
         draw_screen(&mut app);
         assert!(app.dialog_tiles.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A listing with a directory and more files than the pane shows.
+    fn app_on_a_long_list(name: &str) -> (App, PathBuf) {
+        let (mut app, dir) = app_on_a_file(name, "x\n", false);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for n in 0..30 {
+            std::fs::write(dir.join(format!("f{n:02}.txt")), "").unwrap();
+        }
+        app.left.reload().unwrap();
+        app.right = pane::Pane::new(dir.clone(), false).unwrap();
+        (app, dir)
+    }
+
+    /// Where the last drawn frame put entry `idx` of `side`'s listing (as
+    /// `selected` counts), and the text of its row there.
+    fn pane_row(
+        app: &App,
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        side: app::Side,
+        idx: usize,
+    ) -> (u16, u16, String) {
+        let hits = app.pane_hits(side);
+        let n = hits
+            .targets
+            .iter()
+            .position(|&target| target == Some(idx))
+            .unwrap_or_else(|| panic!("row {idx} not shown in {:?}", hits.targets));
+        let y = hits.rows.y + n as u16;
+        let buf = terminal.backend().buffer();
+        let text = (hits.rows.x..hits.rows.right())
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect();
+        (hits.rows.x + 1, y, text)
+    }
+
+    /// Draws, then clicks entry `idx` of `side`'s listing with `button`;
+    /// says what the row read.
+    fn click_row(app: &mut App, side: app::Side, idx: usize, button: MouseButton) -> String {
+        let terminal = draw_screen(app);
+        let (column, row, text) = pane_row(app, &terminal, side, idx);
+        mouse(app, MouseEventKind::Down(button), column, row);
+        text
+    }
+
+    fn entry_index(pane: &pane::Pane, name: &str) -> usize {
+        pane.entries.iter().position(|e| e.name == name).unwrap()
+    }
+
+    #[test]
+    fn a_click_puts_the_cursor_on_a_row_and_a_double_click_opens_it() {
+        let (mut app, dir) = app_on_a_long_list("click_rows");
+        let left = app::Side::Left;
+        // Scrolled down: the click goes by what's on the screen.
+        press(&mut app, KeyCode::End);
+        draw_screen(&mut app);
+        assert!(app.left_list_state.offset() > 0);
+        let f20 = entry_index(&app.left, "f20.txt");
+        assert!(click_row(&mut app, left, f20, MouseButton::Left).contains("f20.txt"));
+        assert_eq!(app.left.selected, f20);
+
+        // What's typed on the command line stays there, not run.
+        app.command_line = "echo".to_string();
+        let sub = entry_index(&app.left, "sub");
+        press(&mut app, KeyCode::Home);
+        assert!(click_row(&mut app, left, sub, MouseButton::Left).contains("sub"));
+        assert_eq!(app.left.real_dir(), dir.as_path());
+        // Too late for a double click: just a click again.
+        let (at, _, _) = app.last_click.as_mut().unwrap();
+        *at -= DOUBLE_CLICK + Duration::from_millis(1);
+        click_row(&mut app, left, sub, MouseButton::Left);
+        assert_eq!(app.left.real_dir(), dir.as_path());
+        click_row(&mut app, left, sub, MouseButton::Left);
+        assert_eq!(app.left.real_dir(), dir.join("sub").as_path());
+        assert_eq!(app.command_line, "echo");
+        // A third click is a first one again.
+        std::fs::write(dir.join("sub/b.txt"), "").unwrap();
+        app.left.reload().unwrap();
+        assert!(click_row(&mut app, left, 1, MouseButton::Left).contains("b.txt"));
+        assert_eq!(app.left.real_dir(), dir.join("sub").as_path());
+        assert_eq!(app.left.selected_entry().unwrap().name, "b.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A double click on a text file edits it, as F4 does; on anything
+    /// else it does what Enter does.
+    #[test]
+    fn a_double_click_edits_a_text_file_and_opens_the_rest_as_enter() {
+        let (mut app, dir) = app_on_a_file("double_click_edit", "kot\n", false);
+        std::fs::write(dir.join("b.bin"), b"\0\x01").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        app.left.reload().unwrap();
+        let left = app::Side::Left;
+        let double = |app: &mut App, name: &str| {
+            let idx = entry_index(&app.left, name);
+            click_row(app, left, idx, MouseButton::Left);
+            assert!(click_row(app, left, idx, MouseButton::Left).contains(name));
+        };
+        // Binary: as Enter, nothing (and no complaint).
+        double(&mut app, "b.bin");
+        assert!(app.editor.is_none() && app.error_dialog.is_none());
+        double(&mut app, "a.txt");
+        let editor = app.editor.as_ref().expect("a.txt in the editor");
+        assert_eq!(editor.file_name(), "a.txt");
+        app.run_action(Action::Close).unwrap();
+        assert!(app.editor.is_none());
+        // A directory: in, as ever.
+        double(&mut app, "sub");
+        assert_eq!(app.left.real_dir(), dir.join("sub").as_path());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Enter on a text file edits it too, as F4 does — unless something is
+    /// typed on the command line, which Enter runs instead; on a binary
+    /// file it still does nothing.
+    #[test]
+    fn enter_edits_a_text_file_unless_the_command_line_has_something() {
+        let (mut app, dir) = app_on_a_file("enter_edit", "kot\n", false);
+        std::fs::write(dir.join("b.bin"), b"\0\x01").unwrap();
+        app.left.reload().unwrap();
+        app.left.select_name("b.bin");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.editor.is_none() && app.error_dialog.is_none());
+        assert!(app.external_request.is_none());
+
+        app.left.select_name("a.txt");
+        app.command_line = "true".to_string();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.editor.is_none(), "the command line runs instead");
+        assert!(app.command_line.is_empty());
+        app.external_request = None;
+
+        press(&mut app, KeyCode::Enter);
+        let editor = app.editor.as_ref().expect("a.txt in the editor");
+        assert_eq!(editor.file_name(), "a.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program: Enter runs it, as ever (NC); a double click edits a text
+    /// one (a script, or any file where everything is executable) and runs
+    /// a binary one.
+    #[cfg(unix)]
+    #[test]
+    fn enter_runs_a_program_and_a_double_click_edits_a_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut app, dir) = app_on_a_file("enter_program", "kot\n", false);
+        let executable = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        executable("build.sh", b"#!/bin/sh\necho hi\n");
+        executable("prog", b"\x7fELF\0\x01\x02");
+        app.left.reload().unwrap();
+        let left = app::Side::Left;
+        let run = |app: &mut App| match app.external_request.take() {
+            Some(ExternalRequest::Shell { command, .. }) => command,
+            _ => panic!("expected a run"),
+        };
+
+        app.left.select_name("build.sh");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.editor.is_none());
+        assert_eq!(run(&mut app), "./build.sh");
+
+        let double = |app: &mut App, name: &str| {
+            let idx = entry_index(&app.left, name);
+            click_row(app, left, idx, MouseButton::Left);
+            assert!(click_row(app, left, idx, MouseButton::Left).contains(name));
+        };
+        double(&mut app, "prog");
+        assert!(app.editor.is_none());
+        assert_eq!(run(&mut app), "./prog");
+
+        double(&mut app, "build.sh");
+        assert!(app.external_request.is_none());
+        let editor = app.editor.as_ref().expect("build.sh in the editor");
+        assert_eq!(editor.file_name(), "build.sh");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click on the path in a pane's top border copies it; in the Changes
+    /// view, the repository's root.
+    #[test]
+    fn a_click_on_a_panes_path_copies_it() {
+        let (mut app, dir) = app_on_a_file("click_title", "x\n", false);
+        app.active = app::Side::Right;
+        draw_screen(&mut app);
+        let title = app.pane_hits(app::Side::Left).title;
+        assert!(title.width > 0);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, title.x + title.width - 1, title.y);
+        assert_eq!(app.active, app::Side::Left, "and it has the keyboard");
+        let path = dir.to_string_lossy().into_owned();
+        assert_eq!(app.clipboard.paste(), path);
+        // Said in passing, no popup to close.
+        assert!(app.error_dialog.is_none());
+        assert_eq!(app.flash.as_ref().unwrap().0, format!("Copied: {path}"));
+        // Past the path, on the border: nothing copied.
+        app.clipboard.copy(String::new());
+        draw_screen(&mut app);
+        mouse(&mut app, down, title.x + title.width, title.y);
+        assert_eq!(app.clipboard.paste(), "");
+
+        let root = std::env::temp_dir().join("pc_click_title_repo");
+        let mut status = git::parse_status(b"# branch.oid abc\0? a.txt\0");
+        status.root = root.clone();
+        app.left.git.set_view(&dir, status, "");
+        app.left.open_changes();
+        draw_screen(&mut app);
+        let title = app.pane_hits(app::Side::Left).title;
+        mouse(&mut app, down, title.x, title.y);
+        assert_eq!(app.clipboard.paste(), root.to_string_lossy());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click on the path in the quick view's title copies the full path
+    /// of the file shown — in the Changes view, the changed file's — and
+    /// gives the quick view the keyboard.
+    #[test]
+    fn a_click_on_the_quick_views_path_copies_the_file_shown() {
+        let (mut app, dir) = app_on_a_file("click_preview_title", "x\n", false);
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view && !app.preview_focus);
+        draw_screen(&mut app);
+        let title = app.preview_title;
+        assert!(title.width > 0);
+        assert!(app.right_pane_area.contains(title.as_position()));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, title.x, title.y);
+        assert!(app.preview_focus, "it has the keyboard");
+        let file = dir.join("a.txt").to_string_lossy().into_owned();
+        assert_eq!(app.clipboard.paste(), file);
+        assert!(app.error_dialog.is_none());
+        // Past the path, on the border: nothing more.
+        app.clipboard.copy(String::new());
+        draw_screen(&mut app);
+        mouse(&mut app, down, title.x + title.width, title.y);
+        assert_eq!(app.clipboard.paste(), "");
+
+        // A diff in the Changes view: the changed file, under the root.
+        let root = std::env::temp_dir().join("pc_click_preview_title_repo");
+        let mut status = git::parse_status(b"# branch.oid abc\0? a.txt\0");
+        status.root = root.clone();
+        app.left.git.set_view(&dir, status, "");
+        app.left.open_changes();
+        draw_screen(&mut app);
+        let title = app.preview_title;
+        mouse(&mut app, down, title.x, title.y);
+        assert_eq!(app.clipboard.paste(), root.join("a.txt").to_string_lossy());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click on the path in the editor's title copies the edited file's
+    /// full path and gives the editor the keyboard; an untitled text has
+    /// none to copy.
+    #[test]
+    fn a_click_on_the_editors_path_copies_it() {
+        let (mut app, dir) = app_on_a_file("click_editor_title", "x\n", true);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.list_focus);
+        draw_screen(&mut app);
+        let title = app.editor_title;
+        assert!(title.width > 0);
+        assert!(app.editor_area.contains(title.as_position()));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, title.x + title.width - 1, title.y);
+        assert!(!app.list_focus, "the editor has the keyboard");
+        let file = dir.join("a.txt").to_string_lossy().into_owned();
+        assert_eq!(app.clipboard.paste(), file);
+        assert_eq!(app.flash.as_ref().unwrap().0, format!("Copied: {file}"));
+
+        // Full screen alike.
+        app.clipboard.copy(String::new());
+        app.editor.as_mut().unwrap().full_screen = true;
+        draw_screen(&mut app);
+        let title = app.editor_title;
+        assert!(title.width > 0);
+        mouse(&mut app, down, title.x, title.y);
+        assert_eq!(app.clipboard.paste(), file);
+
+        app.clipboard.copy(String::new());
+        app.editor.as_mut().unwrap().untitled = true;
+        draw_screen(&mut app);
+        assert_eq!(app.editor_title, ratatui::layout::Rect::default());
+        app.copy_editor_title_path();
+        assert_eq!(app.clipboard.paste(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A flash message shows on the bottom row, over the F-key bar (whose
+    /// tiles take no clicks meanwhile), and goes by itself in time, or with
+    /// the next key or click.
+    #[test]
+    fn a_flash_message_shows_on_the_bottom_row_and_goes_by_itself() {
+        let (mut app, dir) = app_on_a_file("flash", "x\n", false);
+        let bottom = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.width)
+                .map(|x| buf[(x, buf.area.height - 1)].symbol())
+                .collect::<String>()
+        };
+        app.flash("Copied: /tmp/x".to_string());
+        let terminal = draw_screen(&mut app);
+        assert!(
+            bottom(&terminal).starts_with(" Copied: /tmp/x"),
+            "{}",
+            bottom(&terminal)
+        );
+        assert!(app.fn_key_tiles.is_empty());
+        // The time it's waited for, then gone.
+        let now = Instant::now();
+        let left = app.flash_left(now).unwrap();
+        assert!(left <= app::FLASH_FOR && left > Duration::ZERO);
+        app.expire_flash(now);
+        assert!(app.flash.is_some());
+        app.expire_flash(now + app::FLASH_FOR);
+        assert!(app.flash.is_none());
+        let terminal = draw_screen(&mut app);
+        assert!(!bottom(&terminal).contains("Copied"));
+        assert!(!app.fn_key_tiles.is_empty());
+
+        // A long one keeps what it is and the path's end.
+        let long = format!("Copied: /{}/end.txt", "d".repeat(100));
+        app.flash(long);
+        let row = bottom(&draw_screen(&mut app));
+        assert!(row.starts_with(" Copied: \u{2026}"), "{row}");
+        assert!(row.trim_end().ends_with("/end.txt"), "{row}");
+
+        // Over the full-screen editor's bottom border too.
+        app.run_action(Action::Edit).unwrap();
+        app.editor.as_mut().unwrap().full_screen = true;
+        app.flash("Copied: /tmp/x".to_string());
+        assert!(bottom(&draw_screen(&mut app)).starts_with(" Copied: /tmp/x"));
+
+        // A key or a click takes it away; a wheel or a move doesn't.
+        mouse(&mut app, MouseEventKind::Moved, 5, 5);
+        mouse(&mut app, MouseEventKind::ScrollDown, 5, 5);
+        assert!(app.flash.is_some());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 5, 5);
+        assert!(app.flash.is_none());
+        app.flash("Copied: /tmp/x".to_string());
+        press(&mut app, KeyCode::Down);
+        assert!(app.flash.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_the_other_pane_gives_it_the_keyboard_and_a_right_click_tags() {
+        let (mut app, dir) = app_on_a_long_list("click_other_pane");
+        let right = app::Side::Right;
+        let f03 = entry_index(&app.right, "f03.txt");
+        assert!(click_row(&mut app, right, f03, MouseButton::Left).contains("f03.txt"));
+        assert_eq!(app.active, right);
+        assert_eq!(app.right.selected, f03);
+
+        // Tagged and untagged, the cursor staying where it was; `..` never.
+        let f05 = entry_index(&app.right, "f05.txt");
+        click_row(&mut app, right, f05, MouseButton::Right);
+        assert_eq!(app.right.selected, f03);
+        assert!(app.right.marked.contains("f05.txt"));
+        click_row(&mut app, right, f05, MouseButton::Right);
+        assert!(app.right.marked.is_empty());
+        click_row(&mut app, right, 0, MouseButton::Right);
+        assert!(app.right.marked.is_empty() && app.right.selected == f03);
+
+        // Back on the left pane's border: it gets the keyboard, its cursor
+        // stays where it was.
+        let selected = app.left.selected;
+        draw_screen(&mut app);
+        let area = app.left_pane_area;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            area.x,
+            area.y,
+        );
+        assert_eq!(app.active, app::Side::Left);
+        assert_eq!(app.left.selected, selected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_a_column_header_sorts_by_it_and_again_the_other_way() {
+        let (mut app, dir) = app_on_a_long_list("click_headers");
+        app.active = app::Side::Right;
+        let header = |app: &mut App, key: pane::SortKey| {
+            let terminal = draw_screen(app);
+            let &(rect, _) = app
+                .pane_hits(app::Side::Left)
+                .headers
+                .iter()
+                .find(|(_, k)| *k == key)
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text: String = (rect.x..rect.right())
+                .map(|x| buf[(x, rect.y)].symbol().to_string())
+                .collect();
+            let down = MouseEventKind::Down(MouseButton::Left);
+            mouse(app, down, rect.x + rect.width / 2, rect.y);
+            text
+        };
+        assert_eq!(header(&mut app, pane::SortKey::Size).trim(), "Size");
+        assert_eq!(app.active, app::Side::Left);
+        assert_eq!(app.left.sort_key, pane::SortKey::Size);
+        let reversed = app.left.sort_reversed;
+        assert!(header(&mut app, pane::SortKey::Size).contains("Size"));
+        assert_ne!(app.left.sort_reversed, reversed);
+        assert!(header(&mut app, pane::SortKey::Modified).contains("Date"));
+        assert_eq!(app.left.sort_key, pane::SortKey::Modified);
+        assert!(header(&mut app, pane::SortKey::Name).contains("Name"));
+        assert_eq!(app.left.sort_key, pane::SortKey::Name);
+        assert_eq!(app.right.sort_key, pane::SortKey::Name);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_the_quick_view_gives_it_the_keyboard_and_nothing_else() {
+        let (mut app, dir) = app_on_a_long_list("click_quick_view");
+        press(&mut app, KeyCode::F(3));
+        assert!(app.quick_view && !app.preview_focus);
+        draw_screen(&mut app);
+        assert!(app.pane_hits(app::Side::Right).targets.is_empty());
+        let area = app.right_pane_area;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, area.x + 5, area.y + 3);
+        assert!(app.preview_focus);
+        assert_eq!(app.active, app::Side::Left);
+        let f01 = entry_index(&app.left, "f01.txt");
+        click_row(&mut app, app::Side::Left, f01, MouseButton::Left);
+        assert!(!app.preview_focus);
+        assert_eq!(app.left.selected, f01);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Group headers take no clicks, nor does a right click,
+    /// a double click goes into a commit and out by its `..`, and to a file.
+    #[test]
+    fn the_changes_view_rows_take_clicks() {
+        use crate::git::{Commit, Kind};
+        use crate::git_diff::CommitFile;
+        let (mut app, dir) = app_on_a_file("click_changes", "x\n", false);
+        std::fs::write(dir.join("new.txt"), "").unwrap();
+        let mut status = crate::git::parse_status(
+            b"# branch.oid abc\0# branch.head master\0# branch.upstream origin/master\0\
+# branch.ab +1 -0\0\
+1 M. N... 1 1 1 a a a.txt\0? new.txt\0",
+        );
+        status.root = dir.clone();
+        let commit = Commit {
+            hash: "d1cd5790000".into(),
+            short: "d1cd579".into(),
+            parent: Some("p".into()),
+            subject: "Short one".into(),
+        };
+        status.unpushed = vec![commit.clone()];
+        app.left.git.set_view(&dir, status, "");
+        app.left.open_changes();
+        let left = app::Side::Left;
+        let selected = |app: &App| app.left.changes.as_ref().unwrap().selected;
+
+        let terminal = draw_screen(&mut app);
+        let hits = app.pane_hits(left).clone();
+        assert_eq!(
+            hits.targets[..6],
+            [None, Some(0), None, Some(1), None, Some(2)]
+        );
+        // On the "Untracked (1)" header: nothing.
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let (_, row, _) = pane_row(&app, &terminal, left, 1);
+        mouse(&mut app, down, hits.rows.x + 1, row - 1);
+        assert_eq!(selected(&app), 0);
+        click_row(&mut app, left, 1, MouseButton::Right);
+        assert_eq!(selected(&app), 0);
+        let text = click_row(&mut app, left, 2, MouseButton::Left);
+        assert!(text.contains("d1cd579 Short one"), "{text:?}");
+        assert_eq!(selected(&app), 2);
+        click_row(&mut app, left, 2, MouseButton::Left);
+        let entered = app.left.changes.as_mut().unwrap().commit.as_mut();
+        // Done with git before its directory goes.
+        entered.expect("the commit entered").wait();
+
+        app.left.changes.as_mut().unwrap().commit = Some(pane::CommitView::with_files(
+            commit,
+            vec![CommitFile {
+                path: "a.txt".into(),
+                orig_path: None,
+                letter: 'M',
+                kind: Kind::Modified,
+            }],
+        ));
+        let view = |app: &App| {
+            let changes = app.left.changes.as_ref().unwrap();
+            changes.commit.as_ref().map(|view| view.selected)
+        };
+        assert!(click_row(&mut app, left, 1, MouseButton::Left).contains("a.txt"));
+        assert_eq!(view(&app), Some(1));
+        assert!(click_row(&mut app, left, 0, MouseButton::Left).contains(".."));
+        click_row(&mut app, left, 0, MouseButton::Left);
+        assert_eq!(view(&app), None);
+        assert_eq!(selected(&app), 2);
+
+        // A double click on a file: the listing, on it.
+        click_row(&mut app, left, 0, MouseButton::Left);
+        click_row(&mut app, left, 0, MouseButton::Left);
+        assert!(!app.left.in_changes());
+        assert_eq!(app.left.selected_entry().unwrap().name, "a.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn help_pages_and_the_logs_close_take_clicks() {
+        let (mut app, dir) = app_on_a_file("click_help", "x\n", false);
+        app.run_action(Action::Help).unwrap();
+        assert_eq!(click_hit(&mut app, DialogHit::Page(2)), "\u{25cb}");
+        assert_eq!(app.help_page, 2);
+        assert_eq!(click_hit(&mut app, DialogHit::Page(1)), "\u{2190}");
+        assert_eq!(app.help_page, 1);
+        assert_eq!(click_hit(&mut app, DialogHit::Page(1)), "\u{25cf}");
+        // Each mark, both arrows and the words.
+        assert_eq!(app.dialog_tiles.len(), ui::HELP_PAGE_COUNT + 3);
+        let (_, next) = app.dialog_tiles[ui::HELP_PAGE_COUNT + 1];
+        assert_eq!(next, DialogHit::Page(2));
+        click_hit(&mut app, DialogHit::Page(2));
+        assert_eq!(app.help_page, 2);
+        // Outside the box: still open.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 12);
+        assert!(app.help_open);
+        assert_eq!(
+            click_hit(&mut app, DialogHit::Close),
+            "any other key closes"
+        );
+        assert!(!app.help_open);
+
+        app.run_action(Action::ShowLogs).unwrap();
+        assert!(click_hit(&mut app, DialogHit::Close).starts_with("Any key closes"));
+        assert!(!app.logs_open);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the editor beside the list, a click on the list's rows works
+    /// them as without it, and one on the editor's border gives it the
+    /// keyboard back; the edit is kept all along.
+    #[test]
+    fn the_list_beside_the_editor_takes_row_clicks() {
+        let (mut app, dir) = editing_beside_a_list("click_beside_editor");
+        let left = app::Side::Left;
+        let b = entry_index(&app.left, "b.txt");
+        assert!(click_row(&mut app, left, b, MouseButton::Left).contains("b.txt"));
+        assert!(app.list_focus);
+        assert_eq!(app.left.selected, b);
+        click_row(&mut app, left, b, MouseButton::Right);
+        assert!(app.left.marked.contains("b.txt"));
+        assert_eq!(app.left.selected, b);
+        let area = app.editor_area;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, area.x + area.width / 2, area.y);
+        assert!(!app.list_focus);
+        let editor = app.editor.as_ref().unwrap();
+        assert!(editor.is_modified() && editor.file_name() == "a.txt");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -95,6 +95,8 @@ pub enum Command {
     Help,
     /// F2: rename the file being edited (the app's own Rename dialog).
     Rename,
+    /// Ctrl+G: ask for a line to go to (the app's Go to line dialog).
+    GotoLine,
     Quit,
     /// F9 (`None`), or Alt+letter for the menu category starting with it.
     Menu(Option<char>),
@@ -138,6 +140,7 @@ pub fn command_for_key(code: KeyCode, modifiers: KeyModifiers) -> Option<Command
             'y' => Some(Command::Redo),
             'f' => Some(Command::Find),
             'q' => Some(Command::Quit),
+            'g' => Some(Command::GotoLine),
             // Not Ctrl+H for Ctrl+Backspace, although some terminals send
             // it that way: others send ^H for a plain Backspace, which would
             // then delete whole words.
@@ -342,6 +345,37 @@ fn wrap_rows_from(chars: &[char], first: usize, width: usize, mut next: impl FnM
 /// same rows there as here.
 pub fn wrap_width_for(cols: usize) -> usize {
     cols.saturating_sub(1).max(1)
+}
+
+/// Text narrower than this beside line numbers isn't worth showing them.
+const MIN_TEXT_BESIDE_NUMBERS: usize = 10;
+
+/// Cells the line numbers take, in the editor and the quick view alike, for
+/// a text of `lines` lines in `cols` cells: the last line's digits (at
+/// least `MIN_NUMBER_DIGITS`), a space and a thin line between them and the
+/// text — or none, where that would leave too little room for the text.
+pub fn gutter_width(lines: usize, cols: usize) -> usize {
+    gutter_if_room(number_digits(lines.max(1)) + 2, cols)
+}
+
+/// A line numbers' column is never narrower than this, so a short file's
+/// numbers sit where a longer one's do.
+pub const MIN_NUMBER_DIGITS: usize = 2;
+
+/// Cells line number `number` takes in its column: its digits, at least
+/// `MIN_NUMBER_DIGITS`.
+pub fn number_digits(number: usize) -> usize {
+    number.to_string().len().max(MIN_NUMBER_DIGITS)
+}
+
+/// `gutter` cells for line numbers in `cols` cells, or none where that
+/// would leave too little room for the text.
+pub fn gutter_if_room(gutter: usize, cols: usize) -> usize {
+    if cols >= gutter + MIN_TEXT_BESIDE_NUMBERS {
+        gutter
+    } else {
+        0
+    }
 }
 
 /// Characters between the columns `LineLayout` notes down.
@@ -984,6 +1018,34 @@ impl Editor {
         self.scroll_x
     }
 
+    /// How many lines the text has (an empty one has one).
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Go to line: the cursor to line `line` and column `col` (both from
+    /// 1, as shown), held to the text — past the end, its last line; past a
+    /// line's end, that end — with nothing selected. A line already on
+    /// screen leaves the view as it is; any other is brought to its middle
+    /// (as near as the start or end of the text allows).
+    pub fn go_to(&mut self, line: usize, col: usize) {
+        let line = line.clamp(1, self.lines.len()) - 1;
+        let len = self.lines[line].chars().count();
+        self.merge = None;
+        self.message = None;
+        self.anchor = None;
+        self.goal_x = None;
+        self.follow_cursor = true;
+        self.cursor = Pos::new(line, col.saturating_sub(1).min(len));
+        let at = (line, self.visual(self.cursor).0);
+        let top = (self.scroll_row, self.scroll_sub);
+        let bottom = self.step_rows(top, self.view_rows as isize - 1);
+        if at < top || at > bottom {
+            let centred = self.step_rows(at, -((self.view_rows / 2) as isize));
+            self.set_top(centred.min(self.max_top()));
+        }
+    }
+
     /// The selected range, start first; `None` when nothing is selected.
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         let anchor = self.anchor?;
@@ -1456,6 +1518,7 @@ impl Editor {
             | Command::ToggleFullScreen
             | Command::Help
             | Command::Rename
+            | Command::GotoLine
             | Command::Quit
             | Command::Menu(_) => {}
         }
@@ -2276,6 +2339,30 @@ mod tests {
         ctrl(&mut ed, KeyCode::End);
         ed.scroll_into_view(10, 80);
         assert_eq!(ed.scroll_row, 40);
+    }
+
+    #[test]
+    fn go_to_line_centres_a_line_off_screen_and_leaves_one_on_it() {
+        let mut ed = editor(&"x\n".repeat(100));
+        ed.scroll_into_view(10, 80);
+        // On screen: only the cursor moves.
+        ed.go_to(7, 1);
+        ed.scroll_into_view(10, 80);
+        assert_eq!((ed.cursor().line, ed.scroll_row), (6, 0));
+        // Off it: in the middle, and kept there by the next frame.
+        ed.go_to(50, 1);
+        ed.scroll_into_view(10, 80);
+        assert_eq!((ed.cursor().line, ed.scroll_row), (49, 44));
+        ed.go_to(52, 1);
+        ed.scroll_into_view(10, 80);
+        assert_eq!(ed.scroll_row, 44);
+        // Near either end, as near the middle as the text allows.
+        ed.go_to(3, 1);
+        ed.scroll_into_view(10, 80);
+        assert_eq!(ed.scroll_row, 0);
+        ed.go_to(99, 1);
+        ed.scroll_into_view(10, 80);
+        assert_eq!(ed.scroll_row, 90);
     }
 
     #[test]

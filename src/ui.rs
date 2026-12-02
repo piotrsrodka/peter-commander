@@ -10,7 +10,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap,
 };
 
-use crate::app::{App, ChangeConfirm, Dialog, DialogHit, DialogKind, SettingItem, Side};
+use crate::app::{App, ChangeConfirm, Dialog, DialogHit, DialogKind, PaneHits, SettingItem, Side};
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
 use crate::git;
@@ -27,12 +27,50 @@ use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    // Recorded again by whichever is drawn.
+    app.preview_title = Rect::default();
+    app.editor_title = Rect::default();
     if app.editor.as_ref().is_some_and(|editor| editor.full_screen) {
         draw_full_screen_editor(frame, app);
     } else {
         draw_panels(frame, app);
     }
+    if let Some((message, _)) = &app.flash {
+        let area = frame.area();
+        let row = Rect {
+            y: area.bottom().saturating_sub(1),
+            height: area.height.min(1),
+            ..area
+        };
+        draw_flash(frame, row, message, app.classic_style);
+        // The F-key bar under it, if that's where it went, takes no clicks.
+        app.fn_key_tiles.retain(|(rect, _)| !rect.intersects(row));
+    }
     draw_overlays(frame, app);
+}
+
+/// A flash message (`App::flash`) on the screen's bottom row — over the
+/// F-key bar, or the editor's bottom border when it has the whole screen —
+/// in the bar's label colours. Too long, what follows its `: ` gives way
+/// from the left, as a long path in a title does (`Copied: …/src/main.rs`).
+fn draw_flash(frame: &mut Frame, row: Rect, message: &str, classic_style: bool) {
+    let style = if classic_style {
+        Style::default()
+            .fg(classic::FN_KEY_LABEL_FG)
+            .bg(classic::FN_KEY_LABEL_BG)
+    } else {
+        Style::default().fg(Color::Black).bg(Color::Cyan)
+    };
+    let width = row.width.saturating_sub(2) as usize;
+    let text = match message.split_once(": ") {
+        Some((head, tail)) if Span::raw(message).width() > width => {
+            let room = width.saturating_sub(Span::raw(head).width() + 2);
+            format!("{head}: {}", fit_path_title(tail, room))
+        }
+        _ => message.to_string(),
+    };
+    frame.render_widget(Clear, row);
+    frame.render_widget(Paragraph::new(format!(" {text}")).style(style), row);
 }
 
 /// Whether anything is open over the panes (or the editor), which then
@@ -56,6 +94,8 @@ fn draw_full_screen_editor(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.left_pane_area = Rect::default();
     app.right_pane_area = Rect::default();
+    app.left_pane_hits = PaneHits::default();
+    app.right_pane_hits = PaneHits::default();
     app.fn_key_tiles.clear();
     app.menu_bar_tiles.clear();
     app.menu_item_tiles.clear();
@@ -87,17 +127,31 @@ fn draw_editor_in(frame: &mut Frame, area: Rect, app: &mut App) {
     let classic_style = app.classic_style;
     let standalone = app.editor_only;
     let syntax = app.syntax_highlight;
+    let line_numbers = app.line_numbers;
+    let shaded_gutter = app.shaded_gutter;
     if let Some(editor) = app.editor.as_mut() {
-        app.editor_text_area = draw_editor(
+        (app.editor_text_area, app.editor_title) = draw_editor(
             frame,
             area,
             editor,
-            (classic_style, syntax),
+            (classic_style, syntax, line_numbers, shaded_gutter),
             (focused, show_cursor),
             standalone,
         );
         app.editor_area = area;
     }
+}
+
+/// Records the quick view's size inside its frame in `area`, for scrolling:
+/// its rows (less its status bar's, with `status_bar`), and the cells its
+/// text has across — less the line numbers, if it shows them.
+fn set_preview_size(app: &mut App, area: Rect, status_bar: bool) {
+    let width = area.width.saturating_sub(2) as usize;
+    let inner_height = area.height.saturating_sub(2);
+    app.preview_visible_lines =
+        inner_height.saturating_sub(preview_footer_rows(inner_height, status_bar)) as usize;
+    app.preview_gutter = app.preview_line_gutter(width);
+    app.preview_visible_width = width - app.preview_gutter;
 }
 
 /// Lowest screen height with the F-key bar at the bottom; below it its row
@@ -169,6 +223,14 @@ impl PanelLayout {
     }
 }
 
+/// Where `side`'s rows and headers are recorded.
+fn pane_hits_mut(app: &mut App, side: Side) -> &mut PaneHits {
+    match side {
+        Side::Left => &mut app.left_pane_hits,
+        Side::Right => &mut app.right_pane_hits,
+    }
+}
+
 fn draw_panels(frame: &mut Frame, app: &mut App) {
     let layout = PanelLayout::of(frame.area());
 
@@ -202,6 +264,9 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         .saturating_sub(2 + footer_rows + header_rows) as usize;
     app.left_pane_area = panes[0];
     app.right_pane_area = panes[1];
+    // A side showing the quick view or the editor has no rows to click.
+    app.left_pane_hits = PaneHits::default();
+    app.right_pane_hits = PaneHits::default();
 
     if app.editor.is_some() {
         // The editor takes the other pane, like the quick view; the listing
@@ -214,7 +279,8 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
             Side::Left => (&app.left, &mut app.left_list_state),
             Side::Right => (&app.right, &mut app.right_list_state),
         };
-        draw_pane(frame, list_area, pane, app.list_focus, list_state, look);
+        let hits = draw_pane(frame, list_area, pane, app.list_focus, list_state, look);
+        *pane_hits_mut(app, app.active) = hits;
         draw_editor_in(frame, editor_area, app);
     } else if app.quick_view {
         // Graphics sit on top of the text grid and don't mix with anything
@@ -222,9 +288,8 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         let covered = overlay_open(app);
         match app.active {
             Side::Left => {
-                app.preview_visible_lines = panes[1].height.saturating_sub(2) as usize;
-                app.preview_visible_width = panes[1].width.saturating_sub(2) as usize;
-                draw_pane(
+                set_preview_size(app, panes[1], look.show_totals);
+                app.left_pane_hits = draw_pane(
                     frame,
                     panes[0],
                     &app.left,
@@ -236,23 +301,24 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
                     frame,
                     panes[1],
                     &app.left,
-                    PreviewLook::of(app, covered),
+                    PreviewLook::of(app, covered, look.show_totals),
                     &mut app.image_preview,
                     app.preview_find.as_ref(),
+                    &mut app.preview_title,
                 );
             }
             Side::Right => {
-                app.preview_visible_lines = panes[0].height.saturating_sub(2) as usize;
-                app.preview_visible_width = panes[0].width.saturating_sub(2) as usize;
+                set_preview_size(app, panes[0], look.show_totals);
                 draw_preview_pane(
                     frame,
                     panes[0],
                     &app.right,
-                    PreviewLook::of(app, covered),
+                    PreviewLook::of(app, covered, look.show_totals),
                     &mut app.image_preview,
                     app.preview_find.as_ref(),
+                    &mut app.preview_title,
                 );
-                draw_pane(
+                app.right_pane_hits = draw_pane(
                     frame,
                     panes[1],
                     &app.right,
@@ -263,7 +329,7 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        draw_pane(
+        app.left_pane_hits = draw_pane(
             frame,
             panes[0],
             &app.left,
@@ -271,7 +337,7 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
             &mut app.left_list_state,
             look,
         );
-        draw_pane(
+        app.right_pane_hits = draw_pane(
             frame,
             panes[1],
             &app.right,
@@ -406,13 +472,11 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
     }
 
     if app.help_open {
-        tiles.clear();
-        draw_help(frame, app.classic_style, app.help_page);
+        tiles = draw_help(frame, app.classic_style, app.help_page);
     }
 
     if app.logs_open {
-        tiles.clear();
-        draw_logs(frame, app.classic_style);
+        tiles = draw_logs(frame, app.classic_style);
     }
 
     if app.about_open {
@@ -518,7 +582,6 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+B    Progress       Show a copy/move running in background",
             "Ctrl+O    Terminal       Reveal the terminal under the panels",
             "Ctrl+L    Show Logs      Recent status and error messages",
-            "Ctrl+S    Settings       Open the settings",
             "Ctrl+Q    Quit           Same as F10",
             "Alt+F1    Left = Right   Point left pane at right pane's dir",
             "Alt+F2    Right = Left   Point right pane at left pane's dir",
@@ -547,10 +610,12 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Tab (full sc.) 4 spaces      Shift+Tab     Remove 4 spaces",
             "Ctrl+Bksp/Del Delete a word  F9, Alt+E     Menu, Edit menu",
             "Ctrl+F        Find           F3/Shift+F3   Next/previous",
+            "Ctrl+G        Go to line     12, or 12:5 for line and column",
             "In Find, typing searches as you go (case doesn't matter);",
             "Enter keeps the match selected, Esc clears it; F3 goes on.",
             "Wrap Lines (Edit or Options) wraps long lines, F3's as well.",
             "Code is coloured as in F3 (Settings: Syntax highlighting).",
+            "Settings: Line numbers shows them down the left, F3's too.",
             "Command > Open Editor: a new, untitled text. Line endings",
             "are kept (a stray CR shows as \u{240d}). Settings: External editor",
             "sends F4 to $EDITOR; Focus mode hides the bar full screen.",
@@ -584,17 +649,22 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "F3 shows the file under the cursor in the other pane; Tab",
             "gives it the keys: arrows, PgUp/PgDn and Home/End scroll it,",
             "\u{2190}/\u{2192} sideways (unwrapped). Ctrl+F finds in the text,",
-            "F3/Shift+F3 next/previous, Esc clears. F3 again closes it.",
+            "F3/Shift+F3 next/previous, Esc clears. F4 edits the file;",
+            "Esc closes the view (or Tab back and F3, as it opened).",
+            "Ctrl+G goes to a line (in hex: an offset, as F5); Settings:",
+            "Line numbers shows them down the left of the text.",
             "Code is coloured by its syntax, known from the file's name or",
             "first line (Settings: Syntax highlighting); lines over 16 KB",
             "stay plain.",
+            "The bottom line counts a text's lines and words (n+: of",
+            "the first 1 MB only), a diff's added and removed lines.",
             "",
             "A binary file shows as hex: offset, bytes and their characters",
             "(as in DOS, code page 437), 16 bytes a row or 8 when narrow.",
             "With the keys on the preview:",
-            "F4        Hex/Text      Switch this file to hex and back",
+            "F3        Hex/Text      Switch a text file to hex and back",
             "F5        Goto          Go to 0x1A40, 1A40h, 6720 or 50%",
-            "Options > Hex View does what F4 does. Another file starts",
+            "Options > Hex View does what F3 does. Another file starts",
             "as it comes again. The bottom line shows where you are.",
             "",
             "A file on disk scrolls through to its end, however big; in an",
@@ -674,6 +744,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Esc       Back          The listing as it was (Ctrl+G as well)",
             "",
             "F3 on a changed file in the listing shows its diff with HEAD.",
+            "Ctrl+D in a diff: readable (no +/-, coloured bands, a line",
+            "\u{2500}\u{2500} line 12 for each hunk) or git's own; Settings picks",
+            "the one to start with. Ctrl+G there: a line of the new file.",
             "The view follows git by itself, with Git status off as well.",
         ],
     ),
@@ -681,7 +754,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
 
 pub const HELP_PAGE_COUNT: usize = HELP_PAGES.len();
 
-fn draw_help(frame: &mut Frame, classic_style: bool, page: usize) {
+fn draw_help(frame: &mut Frame, classic_style: bool, page: usize) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     let (_, body) = HELP_PAGES[page.min(HELP_PAGES.len() - 1)];
 
@@ -710,21 +783,24 @@ fn draw_help(frame: &mut Frame, classic_style: bool, page: usize) {
         lines.push(DialogLine::Text(Line::from("")));
     }
 
-    let page_marks: String = (0..HELP_PAGES.len())
-        .map(|idx| if idx == page { '\u{25cf}' } else { '\u{25cb}' })
-        .map(|mark| format!("{mark} "))
-        .collect();
-    let footer = DialogLine::Centered(Line::from(vec![
-        Span::styled("\u{2190} ", Style::default().fg(pal.fg)),
-        Span::styled(
-            page_marks,
-            Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "\u{2192}   any other key closes",
-            Style::default().fg(pal.fg),
-        ),
-    ]));
+    // "← ● ○ ○ →   any other key closes": the arrows turn the page, a
+    // mark goes to its page and the words close the box, clicked.
+    let plain = Style::default().fg(pal.fg);
+    let last = HELP_PAGES.len() - 1;
+    let mut spans = vec![Span::styled("\u{2190}", plain), Span::raw(" ")];
+    let mut hits = vec![(Some(0), DialogHit::Page(page.saturating_sub(1)))];
+    for idx in 0..HELP_PAGES.len() {
+        let mark = if idx == page { "\u{25cf}" } else { "\u{25cb}" };
+        hits.push((Some(spans.len()), DialogHit::Page(idx)));
+        spans.push(Span::styled(mark, plain.add_modifier(Modifier::BOLD)));
+        spans.push(Span::raw(" "));
+    }
+    hits.push((Some(spans.len()), DialogHit::Page((page + 1).min(last))));
+    spans.push(Span::styled("\u{2192}", plain));
+    spans.push(Span::raw("   "));
+    hits.push((Some(spans.len()), DialogHit::Close));
+    spans.push(Span::styled("any other key closes", plain));
+    let footer = DialogLine::Clickable(Box::new(DialogLine::Centered(Line::from(spans))), hits);
 
     // The program and version head every page, above the page's own lines.
     let heading = DialogLine::Centered(Line::from(Span::styled(
@@ -738,7 +814,7 @@ fn draw_help(frame: &mut Frame, classic_style: bool, page: usize) {
         &help_title(page),
         vec![vec![heading], lines, vec![footer]],
         min_width,
-    );
+    )
 }
 
 /// The F1 box title for `page`, e.g. "Help — Tips (3/3)".
@@ -2060,16 +2136,21 @@ const SWITCH_TRACK: &str = "----";
 
 fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> DialogTiles {
     let pal = dialog_palette(app.classic_style);
+    // The preset's group sits indented under it; the switches still line
+    // up in one column for every row.
+    let indent = |item: &SettingItem| if item.in_info_preset_group() { 2 } else { 0 };
     let left_col_width = SettingItem::ALL
         .iter()
-        .map(|item| item.sides()[0].0.chars().count())
+        .map(|item| indent(item) + item.sides()[0].0.chars().count())
         .max()
         .unwrap_or(0);
 
-    // A switch that can't be changed now says why after its right label.
+    // Git status greyed for want of git says so after its right label;
+    // a switch greyed by another one (shading with no line numbers) is
+    // explained by that one, just above it.
     let right_label = |item: &SettingItem| {
         let label = item.sides()[1].0;
-        if app.setting_disabled(*item) {
+        if *item == SettingItem::GitStatus && app.setting_disabled(*item) {
             format!("{label} {SETTING_GIT_NOT_FOUND}")
         } else {
             label.to_string()
@@ -2084,19 +2165,29 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> Dialog
     // Every row is a full-width field — highlighted for the selected one,
     // dialog-colored otherwise — so all rows measure the same and moving
     // the selection never resizes the box.
-    let mut rows = vec![DialogLine::Text(Line::from(""))];
-    rows.extend(SettingItem::ALL.iter().enumerate().map(|(idx, item)| {
+    let row = |(idx, item): (usize, &SettingItem)| {
         let [(left_label, left_value), _] = item.sides();
         let right_label = right_label(item);
-        let (left_box, right_box) = if app.setting_value(*item) == left_value {
-            ("[x]", "[ ]")
+        // The preset with its group mixed stands at neither side.
+        let value = if *item == SettingItem::InfoPreset {
+            app.info_preset()
         } else {
-            ("[ ]", "[x]")
+            Some(app.setting_value(*item))
+        };
+        let (left_box, right_box) = match value {
+            Some(value) if value == left_value => ("[x]", "[ ]"),
+            Some(_) => ("[ ]", "[x]"),
+            None => ("[ ]", "[ ]"),
         };
         // Split at the middle of the track: a click on either half picks
         // that side, as Left/Right do.
         let (track_left, track_right) = SWITCH_TRACK.split_at(SWITCH_TRACK.len() / 2);
-        let left = format!(" {left_label:<left_col_width$} {left_box}{track_left}");
+        let indent = indent(item);
+        let label_width = left_col_width - indent;
+        let left = format!(
+            " {:indent$}{left_label:<label_width$} {left_box}{track_left}",
+            ""
+        );
         let right = format!("{track_right}{right_box} {right_label:<right_col_width$} ");
         let (mut style, fill_bg) = if idx == selected {
             (
@@ -2123,11 +2214,30 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> Dialog
         };
         let side = |side| (Some(side), DialogHit::Setting { row: idx, side });
         DialogLine::Clickable(Box::new(line), vec![side(0), side(1)])
-    }));
-    rows.push(DialogLine::Text(Line::from("")));
+    };
+    // The preset with its group above a divider, then the other settings.
+    // A blank line around each where the screen has room; 80x24 takes the
+    // box without them.
+    let (preset, settings): (Vec<_>, Vec<_>) = SettingItem::ALL
+        .iter()
+        .enumerate()
+        .partition(|(_, item)| **item == SettingItem::InfoPreset || item.in_info_preset_group());
+    let compact_height = SettingItem::ALL.len() + 7;
+    let roomy = usize::from(frame.area().height) >= compact_height + 4;
+    let padded = |lines: Vec<DialogLine<'static>>| {
+        if roomy {
+            let mut padded = vec![DialogLine::Text(Line::from(""))];
+            padded.extend(lines);
+            padded.push(DialogLine::Text(Line::from("")));
+            padded
+        } else {
+            lines
+        }
+    };
 
     let sections = vec![
-        rows,
+        padded(preset.into_iter().map(row).collect()),
+        padded(settings.into_iter().map(row).collect()),
         vec![DialogLine::Centered(Line::from(Span::styled(
             SETTINGS_HINT,
             Style::default().fg(pal.fg),
@@ -2635,6 +2745,19 @@ impl Columns {
             .collect()
     }
 
+    /// Where each header goes, counted from the content's left edge: the
+    /// column (0 Name, 1 Size, 2 Date, 3 Time), its first cell and width.
+    fn header_cells(self) -> Vec<(usize, usize, usize)> {
+        let mut x = self.name;
+        std::iter::once((0, 0, self.name))
+            .chain(self.extra().map(|(idx, width)| {
+                let start = x + 1 + self.pad;
+                x = start + width;
+                (idx, start, width)
+            }))
+            .collect()
+    }
+
     /// One listing row's cells: the fitted name, then the shown columns —
     /// the size right-aligned, the date and time (from `format_modified`,
     /// or empty) — each with `pad` cells of margin before it.
@@ -2794,6 +2917,22 @@ mod classic {
     pub const DIFF_REMOVED_FG: Color = Color::Rgb(0xFF, 0x87, 0x87);
     pub const DIFF_HUNK_FG: Color = INACTIVE_BORDER_FG;
     pub const DIFF_NOTE_FG: Color = FN_KEY_NUM_FG;
+    /// The readable diff's added and removed lines: DOS's own green and red
+    /// behind white text.
+    pub const DIFF_ADDED_BG: Color = Color::Rgb(0, 170, 0);
+    pub const DIFF_REMOVED_BG: Color = Color::Rgb(170, 0, 0);
+    pub const DIFF_BG_TEXT_FG: Color = Color::Rgb(255, 255, 255);
+    /// Line numbers beside the text: the F-key numbers' light grey, a
+    /// step back from the turquoise text yet clearly readable on the blue;
+    /// the thin line after them in the inactive border's darker cyan.
+    pub const LINE_NUMBER_FG: Color = FN_KEY_NUM_FG;
+    pub const LINE_NUMBER_LINE_FG: Color = INACTIVE_BORDER_FG;
+    /// The editor's cursor line: its number in white, and a band of a
+    /// slightly lighter blue behind its text.
+    pub const CURRENT_LINE_NUMBER_FG: Color = DIR_FG;
+    pub const CURRENT_LINE_BG: Color = Color::Rgb(0x10, 0x10, 0xD0);
+    /// The shaded line numbers' column: a deeper blue than the panel's.
+    pub const GUTTER_BG: Color = Color::Rgb(0, 0, 0x80);
     /// Syntax colours on the blue, beside the turquoise of plain text:
     /// DOS's yellow, light green and white, a light magenta that reads on
     /// blue, and comments in the F-key numbers' grey, a step back.
@@ -2884,8 +3023,10 @@ enum StatusKind {
     Marked,
     /// The repo's change counts.
     Git,
-    /// The cursor's entry, or the totals on `..`.
+    /// The cursor's entry.
     Entry,
+    /// The listing's file and dir counts, on `..`.
+    Totals,
 }
 
 /// The cells the git marker takes at the end of the name column: a space
@@ -2912,6 +3053,8 @@ fn git_marker_fg(kind: git::Kind, classic_style: bool) -> Color {
     }
 }
 
+/// Draws a pane's listing (or its Changes view) and says where its rows
+/// and column headers went, for clicks.
 fn draw_pane(
     frame: &mut Frame,
     area: Rect,
@@ -2919,7 +3062,7 @@ fn draw_pane(
     is_active: bool,
     list_state: &mut ListState,
     look: PaneLook,
-) {
+) -> PaneHits {
     if let Some(changes) = &pane.changes {
         return draw_changes_pane(frame, area, pane, changes, is_active, look);
     }
@@ -3077,7 +3220,7 @@ fn draw_pane(
         .collect();
 
     let mut block = Block::default()
-        .title(title)
+        .title(title.clone())
         .borders(Borders::ALL)
         .border_style(border_style);
     // With column headers the sort arrow sits on its column's header;
@@ -3111,8 +3254,13 @@ fn draw_pane(
         // Waiting on git for what looks like a repo: blank, not the
         // totals flashing up before the branch replaces them.
         StatusKind::Git
-    } else {
+    } else if pane
+        .selected_entry()
+        .is_some_and(|entry| entry.name != "..")
+    {
         StatusKind::Entry
+    } else {
+        StatusKind::Totals
     };
     let status_text = show_totals.then(|| match pane.marked_summary() {
         Some((count, bytes)) => format!(
@@ -3199,23 +3347,52 @@ fn draw_pane(
     let max_offset = list.len().saturating_sub(list_area.height as usize);
     *list_state.offset_mut() = list_state.offset().min(max_offset);
 
+    let count = list.len();
     frame.render_stateful_widget(list, list_area, list_state);
+    // Read after drawing: `List` scrolls to keep the cursor in sight.
+    let first = list_state.offset();
+    let targets = (first..first + usize::from(list_area.height))
+        .map(|idx| (idx < count).then_some(idx))
+        .collect();
+    let headers = header_area.map_or_else(Vec::new, |header| {
+        columns
+            .header_cells()
+            .into_iter()
+            .map(|(idx, start, width)| {
+                let rect = Rect {
+                    x: header.x + start as u16,
+                    width: width as u16,
+                    ..header
+                };
+                let key = match idx {
+                    0 => SortKey::Name,
+                    1 => SortKey::Size,
+                    _ => SortKey::Modified,
+                };
+                (rect.intersection(header), key)
+            })
+            .collect()
+    });
 
     if show_footer {
         let status_style = match status_kind {
             StatusKind::Marked => Style::default().fg(MARKED_FG).add_modifier(Modifier::BOLD),
-            // Plain text: the repo's state is worth a look, not an alarm.
-            StatusKind::Git if classic_style => Style::default().fg(classic::FILE_FG),
-            StatusKind::Git => Style::default().fg(Color::Reset),
+            // Plain text, as the quick view's summary: the repo's state is
+            // worth a look, not an alarm.
+            StatusKind::Git | StatusKind::Totals if classic_style => {
+                Style::default().fg(classic::FILE_FG)
+            }
+            StatusKind::Git | StatusKind::Totals => Style::default().fg(Color::Reset),
             StatusKind::Entry => border_style,
         };
-        // Centered for the marked-files summary and the repo's changes
-        // (standalone sentences); the per-entry line stays left-aligned so
-        // it lines up with the listing's own Name/Size/Date columns above it.
+        // Centered for the marked-files summary, the repo's changes and the
+        // totals (standalone sentences); the per-entry line stays
+        // left-aligned so it lines up with the listing's own Name/Size/Date
+        // columns above it.
         let status_paragraph = Paragraph::new(status_text.unwrap_or_default())
             .style(status_style)
             .alignment(match status_kind {
-                StatusKind::Marked | StatusKind::Git => Alignment::Center,
+                StatusKind::Marked | StatusKind::Git | StatusKind::Totals => Alignment::Center,
                 StatusKind::Entry => Alignment::Left,
             });
         draw_pane_footer(frame, area, list_area, status_paragraph, border_style);
@@ -3223,6 +3400,12 @@ fn draw_pane(
 
     if show_headers {
         draw_column_separators(frame, area, list_area, header_area, columns, border_style);
+    }
+    PaneHits {
+        rows: list_area,
+        targets,
+        headers,
+        title: title_rect(area, &title),
     }
 }
 
@@ -3369,7 +3552,7 @@ fn draw_changes_pane(
     changes: &crate::pane::ChangesView,
     is_active: bool,
     look: PaneLook,
-) {
+) -> PaneHits {
     use crate::git_diff::Group;
     let classic_style = look.classic_style;
     let border_style = pane_border_style(is_active, classic_style);
@@ -3391,20 +3574,21 @@ fn draw_changes_pane(
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style);
+    let shown_title;
     if inside >= label.len() + 1 + MIN_TITLE_PATH {
-        block = block
-            .title(fit_path_title(&title, inside - label.len() - 1))
-            .title_top(
-                Line::from(Span::styled(
-                    label,
-                    Style::default()
-                        .fg(SORT_INDICATOR_FG)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .right_aligned(),
-            );
+        shown_title = fit_path_title(&title, inside - label.len() - 1);
+        block = block.title(shown_title.clone()).title_top(
+            Line::from(Span::styled(
+                label,
+                Style::default()
+                    .fg(SORT_INDICATOR_FG)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
     } else {
-        block = block.title(fit_path_title(&title, inside));
+        shown_title = fit_path_title(&title, inside);
+        block = block.title(shown_title.clone());
     }
     if classic_style {
         block = block.style(Style::default().bg(classic::BG));
@@ -3465,6 +3649,9 @@ fn draw_changes_pane(
     // The rows with their headers, where the cursor's row is, and whether
     // the line above it is a header, to be kept in sight with it.
     let mut lines: Vec<Line> = Vec::new();
+    // What a click on each line selects, as `selected` counts: nothing on
+    // a header or a note.
+    let mut targets: Vec<Option<usize>> = Vec::new();
     let mut cursor_line = None;
     let mut header_above_cursor = false;
     let offset_cell = match &changes.commit {
@@ -3481,6 +3668,7 @@ fn draw_changes_pane(
             fit_name(&header, width),
             header_style,
         )));
+        targets.push(None);
         header_above_cursor = view.selected == 0;
         cursor_line = Some(lines.len() + view.selected.min(count));
         lines.push(row_line(
@@ -3489,6 +3677,7 @@ fn draw_changes_pane(
             vec![("..".to_string(), false)],
             view.selected == 0,
         ));
+        targets.push(Some(0));
         for (idx, file) in view.file_list().iter().enumerate() {
             let pieces = fit_pieces_tail(
                 change_row_pieces(file.orig_path.as_deref(), &file.path),
@@ -3500,17 +3689,25 @@ fn draw_changes_pane(
                 pieces,
                 view.selected == idx + 1,
             ));
+            targets.push(Some(idx + 1));
         }
+        // Waiting is dimmed; a failure is said in the error red (softened
+        // on the classic blue, as a removed diff line), to be read.
+        let error_fg = if classic_style {
+            classic::DIFF_REMOVED_FG
+        } else {
+            Color::Red
+        };
         let note = match &view.files {
-            None => Some(" Reading\u{2026}".to_string()),
-            Some(Err(err)) => Some(format!(" {err}")),
-            Some(Ok(files)) if files.is_empty() => Some(" No files changed".to_string()),
+            None => Some((" Reading\u{2026}".to_string(), dim_fg)),
+            Some(Err(err)) => Some((format!(" {err}"), error_fg)),
+            Some(Ok(files)) if files.is_empty() => Some((" No files changed".to_string(), dim_fg)),
             Some(Ok(_)) => None,
         };
-        if let Some(note) = note {
+        if let Some((note, fg)) = note {
             lines.push(Line::from(Span::styled(
                 fit_name(&note, width),
-                Style::default().fg(dim_fg),
+                Style::default().fg(fg),
             )));
         }
     } else {
@@ -3528,6 +3725,7 @@ fn draw_changes_pane(
                 fit_name(&format!(" {} ({})", group.title(), rows.len()), width),
                 header_style,
             )));
+            targets.push(None);
             for (n, (idx, row)) in rows.into_iter().enumerate() {
                 let is_cursor = idx == changes.selected;
                 if is_cursor {
@@ -3545,6 +3743,7 @@ fn draw_changes_pane(
                     pieces,
                     is_cursor,
                 ));
+                targets.push(Some(idx));
             }
         }
         // The branch's commits not on origin yet, newest first: `▸`, the
@@ -3554,6 +3753,7 @@ fn draw_changes_pane(
                 fit_name(&format!(" Unpushed ({})", changes.commits.len()), width),
                 header_style,
             )));
+            targets.push(None);
             for (n, commit) in changes.commits.iter().enumerate() {
                 let is_cursor = changes.rows.len() + n == changes.selected;
                 if is_cursor {
@@ -3568,6 +3768,7 @@ fn draw_changes_pane(
                     width.saturating_sub(3),
                 );
                 lines.push(row_line('\u{25b8}', file_fg, pieces, is_cursor));
+                targets.push(Some(changes.rows.len() + n));
             }
         }
         if lines.is_empty() {
@@ -3596,6 +3797,7 @@ fn draw_changes_pane(
     offset_cell.set(offset);
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
     frame.render_widget(Paragraph::new(shown), list_area);
+    let targets = targets.into_iter().skip(offset).take(height).collect();
 
     if show_footer {
         let text = status
@@ -3606,6 +3808,23 @@ fn draw_changes_pane(
             .style(style)
             .alignment(Alignment::Center);
         draw_pane_footer(frame, area, list_area, status, border_style);
+    }
+    PaneHits {
+        rows: list_area,
+        targets,
+        headers: Vec::new(),
+        title: title_rect(area, &shown_title),
+    }
+}
+
+/// Where a pane's `title`, left-aligned on its top border, lies.
+fn title_rect(area: Rect, title: &str) -> Rect {
+    let inside = area.width.saturating_sub(2);
+    Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: (Span::raw(title).width() as u16).min(inside),
+        height: 1,
     }
 }
 
@@ -3664,27 +3883,25 @@ fn draw_column_separators(
 /// has no header for it either; when that's the sorted column, the arrow
 /// moves to Name, with the sort's own label, so it's still shown.
 fn column_header_line(pane: &Pane, columns: Columns) -> Line<'static> {
-    let shown: Vec<(usize, usize)> = std::iter::once((0, columns.name))
-        .chain(columns.extra())
-        .collect();
+    let shown = columns.header_cells();
     let sorted_column = match pane.sort_key {
         SortKey::Name | SortKey::Extension => 0,
         SortKey::Size => 1,
         SortKey::Modified => 2,
     };
-    let sorted_column = if shown.iter().any(|&(idx, _)| idx == sorted_column) {
+    let sorted_column = if shown.iter().any(|&(idx, _, _)| idx == sorted_column) {
         sorted_column
     } else {
         0
     };
     let labels = ["Name", "Size", "Date", "Time"];
     let mut spans = Vec::new();
-    for (idx, width) in shown {
+    let mut end = 0;
+    for (idx, start, width) in shown {
         let label = labels[idx];
-        if idx > 0 {
-            // The column line, then the margin the values below have.
-            spans.push(Span::raw(" ".repeat(1 + columns.pad)));
-        }
+        // The column line, then the margin the values below have.
+        spans.push(Span::raw(" ".repeat(start - end)));
+        end = start + width;
         let text = if idx == sorted_column {
             let arrow = if pane.sort_descending() {
                 '\u{2193}'
@@ -3721,10 +3938,18 @@ struct PreviewLook {
     /// Whether the file is shown as hex, and the byte at the top then.
     hex: bool,
     hex_top: u64,
+    /// Cells the line numbers take on the left (the setting), for a text
+    /// file; 0 for none.
+    gutter: usize,
+    /// The line numbers' column shaded rather than lined (the setting).
+    shaded_gutter: bool,
+    /// A status bar at the bottom, as the panes have (the setting, where
+    /// the screen has room): the summary there, not on the border.
+    status_bar: bool,
 }
 
 impl PreviewLook {
-    fn of(app: &App, covered: bool) -> Self {
+    fn of(app: &App, covered: bool, status_bar: bool) -> Self {
         PreviewLook {
             focused: app.preview_focus,
             scroll: app.preview_scroll,
@@ -3735,8 +3960,44 @@ impl PreviewLook {
             covered,
             hex: app.preview_shows_hex(),
             hex_top: app.preview_hex_top,
+            gutter: app.preview_gutter,
+            shaded_gutter: app.shaded_gutter,
+            status_bar,
         }
     }
+}
+
+/// The rows the quick view's status bar takes inside a frame `inner_height`
+/// rows high: its line and its row, if it's on and a row of the view is
+/// left above them. Drawing and scrolling (`set_preview_size`) both go by it.
+fn preview_footer_rows(inner_height: u16, status_bar: bool) -> u16 {
+    if status_bar && inner_height >= 3 {
+        2
+    } else {
+        0
+    }
+}
+
+/// The quick view's status bar below `body`, as a pane's: the line across
+/// and `text` centred under it in the text's colour, as the pane's own
+/// summaries (the repo's changes, the marked files) are.
+fn draw_preview_footer(
+    frame: &mut Frame,
+    area: Rect,
+    body: Rect,
+    text: Option<String>,
+    border_style: Style,
+    classic_style: bool,
+) {
+    let fg = if classic_style {
+        classic::FILE_FG
+    } else {
+        Color::Reset
+    };
+    let status = Paragraph::new(text.unwrap_or_default())
+        .style(Style::default().fg(fg))
+        .alignment(Alignment::Center);
+    draw_pane_footer(frame, area, body, status, border_style);
 }
 
 /// Quick-view: renders a live preview of `source`'s selected entry, in
@@ -3748,6 +4009,7 @@ fn draw_preview_pane(
     look: PreviewLook,
     images: &mut ImagePreview,
     find: Option<&crate::app::PreviewFind>,
+    title_hit: &mut Rect,
 ) {
     let PreviewLook {
         focused,
@@ -3759,20 +4021,11 @@ fn draw_preview_pane(
         covered,
         hex,
         hex_top,
+        gutter: line_gutter,
+        shaded_gutter,
+        status_bar,
     } = look;
-    let title = match (source.selected_change_file(), source.selected_entry()) {
-        (Some((file, _)), _) => file.to_string_lossy().to_string(),
-        // A file in an unpushed commit, where it is in the work tree.
-        (None, _) if let Some((file, _)) = source.selected_commit_file() => {
-            file.to_string_lossy().to_string()
-        }
-        (None, Some(entry)) if entry.name != ".." => source
-            .shown_path()
-            .join(&entry.name)
-            .to_string_lossy()
-            .to_string(),
-        _ => source.shown_path().to_string_lossy().to_string(),
-    };
+    let title = source.preview_title().to_string_lossy().into_owned();
     // A diff says which.
     let label = match preview::diff_request(source) {
         Some(request) if !request.path.ends_with('/') => match request.kind {
@@ -3811,6 +4064,7 @@ fn draw_preview_pane(
         Style::default().fg(Color::DarkGray)
     };
 
+    *title_hit = labelled_title_rect(area, &title, label);
     let mut block = titled_with_label(
         Block::default()
             .borders(Borders::ALL)
@@ -3823,9 +4077,27 @@ fn draw_preview_pane(
         block = block.style(Style::default().bg(classic::BG).fg(classic::FILE_FG));
     }
 
+    // The view's rows: inside the frame, above the status bar if it's on.
+    let mut inner = block.inner(area);
+    let footer = preview_footer_rows(inner.height, status_bar) > 0;
+    if footer {
+        inner.height -= 2;
+    }
+
     if let Some(data) = hex_data {
         crate::syntax::forget();
-        draw_hex(frame, area, block, &data, hex_top, classic_style);
+        draw_hex(
+            frame,
+            area,
+            block,
+            HexPlace {
+                body: inner,
+                footer: footer.then_some(border_style),
+            },
+            &data,
+            hex_top,
+            classic_style,
+        );
         return;
     }
 
@@ -3837,8 +4109,10 @@ fn draw_preview_pane(
         && let Some(path) = source.preview_target()
     {
         crate::syntax::forget();
-        let inner = block.inner(area);
         frame.render_widget(block, area);
+        if footer {
+            draw_preview_footer(frame, area, inner, None, border_style, classic_style);
+        }
         if !covered {
             draw_preview_image(frame, inner, images, &path);
         }
@@ -3854,8 +4128,9 @@ fn draw_preview_pane(
     } else {
         Style::default().fg(Color::Reset)
     };
-    let mut inner = block.inner(area);
-    // The find bar, if open, takes the last row (searching this file).
+    // The view's rows, as above, less the find bar's: if open, it takes
+    // their last (searching this file).
+    let body = inner;
     let find = find.filter(|find| source.preview_target().as_ref() == Some(&find.target));
     let bar_area = find
         .filter(|find| find.text.find.is_some() && inner.height > 1)
@@ -3870,7 +4145,14 @@ fn draw_preview_pane(
     let editor_look = EditorLook::of(classic_style);
     let mut is_text = false;
     let mut colours = None;
-    let lines: Vec<Line> = match preview::build_preview(source) {
+    let content = preview::build_preview(source);
+    // What the status bar (or the bottom border) says of it, as much as
+    // fits between the corners.
+    let status = fit_status(
+        &preview_status(&content),
+        area.width.saturating_sub(2) as usize,
+    );
+    let lines: Vec<Line> = match content {
         PreviewContent::Empty => Vec::new(),
         PreviewContent::Directory(entries) => entries
             .into_iter()
@@ -3905,14 +4187,29 @@ fn draw_preview_pane(
         ))],
         content @ (PreviewContent::Text(_) | PreviewContent::Diff(_)) => {
             is_text = true;
-            let (text_lines, classes) = match &content {
-                PreviewContent::Text(lines) => (lines.as_slice(), None),
-                PreviewContent::Diff(diff) => {
-                    (diff.lines.as_slice(), Some(diff.classes.as_slice()))
-                }
-                _ => (&[][..], None),
+            let (text_lines, classes, readable) = match &content {
+                PreviewContent::Text(lines) => (lines.as_slice(), None, false),
+                PreviewContent::Diff(diff) => (
+                    diff.lines.as_slice(),
+                    Some(diff.classes.as_slice()),
+                    diff.readable,
+                ),
+                _ => (&[][..], None, false),
             };
-            let cols = inner.width as usize;
+            // Line numbers (the setting) take the left of the text's width;
+            // a diff's, a column for the old file's and one for the new's.
+            let gutter = line_gutter;
+            let gutter_look = GutterLook {
+                classic_style,
+                shaded: shaded_gutter,
+            };
+            let diff_numbers = match &content {
+                PreviewContent::Diff(diff) if gutter > 0 => {
+                    Some((&diff.numbers, crate::git_diff::number_widths(diff)))
+                }
+                _ => None,
+            };
+            let cols = (inner.width as usize).saturating_sub(gutter);
             let height = inner.height as usize;
             let wrap_at = wrap.then(|| editor::wrap_width_for(cols));
             let scroll_x = if wrap { 0 } else { scroll_x };
@@ -3927,7 +4224,12 @@ fn draw_preview_pane(
                 && let Some(name) = preview::syntax_name(source)
             {
                 let first = content.line_at_row(scroll, cols, wrap);
-                colours = Some(crate::syntax::visible(lines, &name, first, first + height));
+                colours = Some(crate::syntax::visible(
+                    &lines.lines,
+                    &name,
+                    first,
+                    first + height,
+                ));
             }
             let plain_style = |line: usize, col: usize| {
                 colours
@@ -3937,7 +4239,7 @@ fn draw_preview_pane(
             };
             let find_style = |line: usize, col: usize| {
                 if let Some(classes) = classes {
-                    return diff_line_style(classes[line], classic_style, text_style);
+                    return diff_line_style(classes[line], readable, classic_style, text_style);
                 }
                 let pos = Pos::new(line, col);
                 if selection.is_some_and(|(start, end)| start <= pos && pos < end) {
@@ -3981,16 +4283,56 @@ fn draw_preview_pane(
                         .get(idx + 1)
                         .copied()
                         .unwrap_or(layout.chars.len());
-                    rows.push(text_row_line(
+                    let mut row = text_row_line(
                         &layout,
                         (layout.starts[idx], end),
                         scroll_x,
                         cols,
                         |col| find_style(line_idx, col),
                         None,
-                    ));
+                    );
+                    // A readable diff's added and removed lines are a band
+                    // of colour across, empty ones too.
+                    if let Some(classes) = classes
+                        && readable
+                        && matches!(
+                            classes[line_idx],
+                            crate::git_diff::LineClass::Added | crate::git_diff::LineClass::Removed
+                        )
+                    {
+                        let style = find_style(line_idx, 0);
+                        let fill = cols.saturating_sub(row.width());
+                        row.spans.push(Span::styled(" ".repeat(fill), style));
+                    }
+                    // Outside the readable view's bands, so the numbers
+                    // read the same on every line.
+                    if let Some((numbers, widths)) = diff_numbers {
+                        let (old, new) = match numbers.get(line_idx) {
+                            Some(&numbers) if idx == 0 => numbers,
+                            _ => (None, None),
+                        };
+                        let columns = [(old, widths.0), (new, widths.1)];
+                        row.spans
+                            .splice(0..0, gutter_columns_span(&columns, gutter_look));
+                    } else if gutter > 0 {
+                        let number = (idx == 0).then_some(line_idx + 1);
+                        row.spans
+                            .splice(0..0, gutter_span(number, gutter, gutter_look));
+                    }
+                    rows.push(row);
                 }
                 skip = 0;
+            }
+            // Past the end, the numbers' cells stay blank but the thin line
+            // runs on down, a separator the whole height.
+            while gutter > 0 && rows.len() < height {
+                let blank = match diff_numbers {
+                    Some((_, widths)) => {
+                        gutter_columns_span(&[(None, widths.0), (None, widths.1)], gutter_look)
+                    }
+                    None => gutter_span(None, gutter, gutter_look),
+                };
+                rows.push(Line::from(blank.to_vec()));
             }
             rows
         }
@@ -4000,9 +4342,17 @@ fn draw_preview_pane(
         crate::syntax::forget();
     }
 
+    let (block, status) = match status {
+        // Right, where the hex view has its place.
+        Some(status) if !footer => (block.title_bottom(Line::from(status).right_aligned()), None),
+        status => (block, status),
+    };
     // The text inside, the frame round it: the find bar's row is the
     // frame's to keep clear.
     frame.render_widget(block, area);
+    if footer {
+        draw_preview_footer(frame, area, body, status, border_style, classic_style);
+    }
     let mut paragraph = Paragraph::new(lines);
     // Listings and notes may wrap as they always did; text is already laid
     // out to fit.
@@ -4024,20 +4374,85 @@ fn draw_preview_pane(
     }
 }
 
+/// The parts of the quick view's status line for `content`, most useful
+/// first: a text's lines, words, size and encoding (counts of only its
+/// start, if that's all that was read, marked "+"), a diff's added and
+/// removed lines, a listing's files and directories. All counted when the
+/// preview was read; nothing for the rest.
+fn preview_status(content: &PreviewContent) -> Vec<String> {
+    let count = |n: usize, one: &str, many: &str, cut: bool| {
+        let more = if cut { "+" } else { "" };
+        let noun = if n == 1 && !cut { one } else { many };
+        format!("{}{more} {noun}", with_thousands_separators(n as u64))
+    };
+    match content {
+        PreviewContent::Text(text) => {
+            let stats = &text.stats;
+            let mut parts = vec![
+                count(stats.lines, "line", "lines", stats.cut),
+                count(stats.words, "word", "words", stats.cut),
+            ];
+            parts.extend(stats.size.map(human_bytes));
+            parts.extend(stats.encoding.map(str::to_string));
+            parts
+        }
+        // A note alone ("Binary file differs", "No differences") says it.
+        PreviewContent::Diff(diff) if diff.added + diff.removed > 0 => {
+            let first = if diff.cut { " (first 1 MB)" } else { "" };
+            vec![format!(
+                "+{} \u{2212}{}{first}",
+                with_thousands_separators(diff.added as u64),
+                with_thousands_separators(diff.removed as u64)
+            )]
+        }
+        PreviewContent::Directory(entries) => {
+            let dirs = entries.iter().filter(|entry| entry.is_dir).count();
+            vec![format!("{} files, {dirs} dirs", entries.len() - dirs)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `parts` joined by " · " in at most `width` cells: whole parts dropped
+/// from the right till it fits, nothing if not even the first does.
+fn fit_status(parts: &[String], width: usize) -> Option<String> {
+    let mut status = String::new();
+    for part in parts {
+        let joined = if status.is_empty() {
+            part.clone()
+        } else {
+            format!("{status} \u{b7} {part}")
+        };
+        if Span::raw(joined.as_str()).width() > width {
+            break;
+        }
+        status = joined;
+    }
+    (!status.is_empty()).then_some(status)
+}
+
+/// Where the hex dump goes in the quick view's frame: its rows, and the
+/// status bar's line style if there's one below.
+struct HexPlace {
+    body: Rect,
+    footer: Option<Style>,
+}
+
 /// The quick view's hex dump of `data` in the framed `area`: rows from the
 /// one `top` is in (no further than puts the last row at the bottom), laid
-/// out for the width, and where it is on the bottom border —
-/// `0x1A40 / 4.2 GB  37%`.
+/// out for the width, and where it is — `0x1A40 / 4.2 GB  37%` — on the
+/// status bar, or else the bottom border.
 fn draw_hex(
     frame: &mut Frame,
     area: Rect,
     block: Block,
+    place: HexPlace,
     data: &crate::hex::HexData,
     top: u64,
     classic_style: bool,
 ) {
     use crate::hex::{HexLayout, Part};
-    let inner = block.inner(area);
+    let inner = place.body;
     let layout = HexLayout::for_width(inner.width as usize, data.len);
     let per_row = layout.per_row as u64;
     let height = inner.height as u64;
@@ -4083,19 +4498,28 @@ fn draw_hex(
         None => format!("first {}", human_bytes(data.len)),
     };
     let position = format!("0x{first:X} / {of}  {percent}%");
-    let block = if position.chars().count() + 2 <= area.width as usize {
-        block.title_bottom(Line::from(position).right_aligned())
+    let fits = position.chars().count() + 2 <= area.width as usize;
+    let block = if fits && place.footer.is_none() {
+        block.title_bottom(Line::from(position.clone()).right_aligned())
     } else {
         block
     };
     frame.render_widget(block, area);
+    if let Some(border_style) = place.footer {
+        let text = fits.then_some(position);
+        draw_preview_footer(frame, area, inner, text, border_style, classic_style);
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// A diff line's colour: muted, from the palette in use — added green,
-/// removed red, hunk headers cyan, file headers bold, notes dimmed.
+/// removed red, hunk headers cyan, file headers bold, notes dimmed. In the
+/// readable view (no `+`/`-` to tell them apart) added and removed lines
+/// get a green and a red background instead, dark text on it, and the
+/// separators the hunk headers' colour.
 fn diff_line_style(
     class: crate::git_diff::LineClass,
+    readable: bool,
     classic_style: bool,
     text_style: Style,
 ) -> Style {
@@ -4103,13 +4527,106 @@ fn diff_line_style(
     let fg = |default: Color, classic: Color| {
         Style::default().fg(if classic_style { classic } else { default })
     };
+    let bg = |default: Color, classic: Color| {
+        let (bg, fg) = if classic_style {
+            (classic, classic::DIFF_BG_TEXT_FG)
+        } else {
+            (default, Color::Black)
+        };
+        Style::default().bg(bg).fg(fg)
+    };
     match class {
         LineClass::FileHeader => text_style.add_modifier(Modifier::BOLD),
-        LineClass::Hunk => fg(Color::Cyan, classic::DIFF_HUNK_FG),
+        LineClass::Hunk | LineClass::Separator => fg(Color::Cyan, classic::DIFF_HUNK_FG),
+        LineClass::Added if readable => bg(Color::Green, classic::DIFF_ADDED_BG),
+        LineClass::Removed if readable => bg(Color::Red, classic::DIFF_REMOVED_BG),
         LineClass::Added => fg(Color::Green, classic::DIFF_ADDED_FG),
         LineClass::Removed => fg(Color::Red, classic::DIFF_REMOVED_FG),
         LineClass::Context => text_style,
-        LineClass::Note => fg(Color::DarkGray, classic::DIFF_NOTE_FG),
+        // Notes ("Binary file differs", "\ No newline at end of file")
+        // are there to be read: grey, not the faint `DarkGray`.
+        LineClass::Note => fg(Color::Gray, classic::DIFF_NOTE_FG),
+    }
+}
+
+/// How the line numbers' column looks: in which palette, and parted from
+/// the text by a thin line or by a shade of its own (the setting).
+#[derive(Clone, Copy, Default)]
+struct GutterLook {
+    classic_style: bool,
+    shaded: bool,
+}
+
+/// A row's cells of the line numbers' column, `gutter` wide: `number`
+/// right-aligned, a space and a thin line that parts it from the text, or
+/// just the line (a wrapped line's further rows).
+fn gutter_span(number: Option<usize>, gutter: usize, look: GutterLook) -> [Span<'static>; 2] {
+    gutter_columns_span(&[(number, gutter.saturating_sub(2))], look)
+}
+
+/// A row's cells of line numbers in columns (a diff's: the old file's and
+/// the new's), each `(number, digits)`: the number right-aligned or blank,
+/// and a space; then the thin line. A column 0 digits wide (a side with no
+/// numbers) isn't there. The numbers are readable but a step back from the
+/// text, the line a step further. Shaded, there's no line: the numbers sit
+/// a cell further right, one space before the text, and every cell has the
+/// shade behind it — as wide as with the line, so the text doesn't move.
+fn gutter_columns_span(columns: &[(Option<usize>, usize)], look: GutterLook) -> [Span<'static>; 2] {
+    let (number_fg, line_fg) = if look.classic_style {
+        (classic::LINE_NUMBER_FG, classic::LINE_NUMBER_LINE_FG)
+    } else {
+        (Color::Gray, Color::DarkGray)
+    };
+    let mut text = String::new();
+    if look.shaded {
+        text.push(' ');
+    }
+    for &(number, width) in columns.iter().filter(|&&(_, width)| width > 0) {
+        match number {
+            Some(number) => text.push_str(&format!("{number:>width$} ")),
+            None => text.push_str(&" ".repeat(width + 1)),
+        }
+    }
+    if look.shaded {
+        let style = Style::default()
+            .fg(number_fg)
+            .bg(gutter_shade(look.classic_style));
+        return [Span::styled(text, style), Span::styled("", style)];
+    }
+    [
+        Span::styled(text, Style::default().fg(number_fg)),
+        Span::styled("\u{2502}", Style::default().fg(line_fg)),
+    ]
+}
+
+/// The shade behind the line numbers' column, when it's shaded rather than
+/// lined: just off the text's background, and off the editor's cursor-line
+/// band too.
+fn gutter_shade(classic_style: bool) -> Color {
+    if classic_style {
+        classic::GUTTER_BG
+    } else {
+        GUTTER_BG
+    }
+}
+
+/// The editor's line numbers' style for the cursor's line: brighter than
+/// the rest, white and bold (on the classic blue, its own fixed white).
+fn current_line_number_style(classic_style: bool) -> Style {
+    let fg = if classic_style {
+        classic::CURRENT_LINE_NUMBER_FG
+    } else {
+        Color::White
+    };
+    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+}
+
+/// The faint band behind the editor's cursor line (with line numbers on).
+fn current_line_bg(classic_style: bool) -> Color {
+    if classic_style {
+        classic::CURRENT_LINE_BG
+    } else {
+        CURRENT_LINE_BG
     }
 }
 
@@ -4122,7 +4639,17 @@ fn syntax_style(category: crate::syntax::Category, classic_style: bool) -> Style
         Style::default().fg(if classic_style { classic } else { terminal })
     };
     match category {
-        Category::Comment => fg(Color::DarkGray, classic::SYNTAX_COMMENT_FG),
+        // Grey, a step back from the text but readable on a dark
+        // background (`DarkGray` is too faint there), and in italics, as
+        // many themes' grey is the text's own colour.
+        Category::Comment => {
+            let style = fg(Color::Gray, classic::SYNTAX_COMMENT_FG);
+            if classic_style {
+                style
+            } else {
+                style.add_modifier(Modifier::ITALIC)
+            }
+        }
         Category::String => fg(Color::Green, classic::SYNTAX_STRING_FG),
         Category::Constant => fg(Color::Magenta, classic::SYNTAX_CONSTANT_FG),
         Category::Keyword => fg(Color::Yellow, classic::SYNTAX_KEYWORD_FG),
@@ -4169,6 +4696,16 @@ fn draw_preview_image(
 /// selected — in both palettes: the marked-files yellow, under dark text.
 const SELECTION_BG: Color = MARKED_FG;
 
+/// The band behind the editor's cursor line, with the terminal's colours: a
+/// dark grey, just off a dark background (fixed, as `DarkGray` is far too
+/// strong in many themes).
+const CURRENT_LINE_BG: Color = Color::Rgb(0x30, 0x30, 0x30);
+
+/// The shaded line numbers' column, with the terminal's colours: a step
+/// darker than the cursor-line band, so text, numbers and band read as
+/// three tones on a dark background.
+const GUTTER_BG: Color = Color::Rgb(0x24, 0x24, 0x24);
+
 /// The find bar's other matches: turquoise, under dark text, so they can't
 /// be taken for the selection.
 const FIND_MATCH_BG: Color = Color::Rgb(0x55, 0xdd, 0xdd);
@@ -4204,16 +4741,17 @@ impl EditorLook {
 /// The built-in editor in `area`: a framed text area titled with the file's
 /// path, the find bar while it's open, and a status line. The cursor is the
 /// terminal's own (unless `show_cursor` is off because something covers
-/// the editor). With `syntax`, code is coloured as in the quick view.
-/// Returns the text area, for the mouse.
+/// the editor). With `syntax`, code is coloured as in the quick view; with
+/// `line_numbers`, they're down the left of the text. Returns the text area
+/// (right of the numbers), for the mouse.
 fn draw_editor(
     frame: &mut Frame,
     area: Rect,
     editor: &mut Editor,
-    (classic_style, syntax): (bool, bool),
+    (classic_style, syntax, line_numbers, shaded_gutter): (bool, bool, bool, bool),
     (focused, show_cursor): (bool, bool),
     standalone: bool,
-) -> Rect {
+) -> (Rect, Rect) {
     // Without the keyboard (Tab gave it to the file list), framed like an
     // inactive pane, the selection still there but dimmed.
     let border_style = match (classic_style, focused) {
@@ -4233,22 +4771,30 @@ fn draw_editor(
         look.selected = Style::default().fg(Color::White).bg(Color::DarkGray);
     }
 
+    let title = if editor.untitled {
+        editor.file_name()
+    } else {
+        editor.path.display().to_string()
+    };
+    // Marked as Notepad marks its title, on the border where the eye goes
+    // first.
+    let label = if editor.is_modified() {
+        "Editing*"
+    } else {
+        "Editing"
+    };
+    // An untitled text has no path to copy.
+    let title_hit = if editor.untitled {
+        Rect::default()
+    } else {
+        labelled_title_rect(area, &title, label)
+    };
     let mut block = titled_with_label(
         Block::default()
             .borders(Borders::ALL)
             .border_style(border_style),
-        &if editor.untitled {
-            editor.file_name()
-        } else {
-            editor.path.display().to_string()
-        },
-        // Marked as Notepad marks its title, on the border where the eye
-        // goes first.
-        if editor.is_modified() {
-            "Editing*"
-        } else {
-            "Editing"
-        },
+        &title,
+        label,
         area.width,
     );
     if classic_style {
@@ -4281,9 +4827,52 @@ fn draw_editor(
     } else {
         None
     };
+    // Line numbers, if on, take the text area's left: the text (and the
+    // mouse's columns, measured from the area returned) start after them.
+    let gutter = if line_numbers {
+        editor::gutter_width(editor.line_count(), text_area.width as usize)
+    } else {
+        0
+    };
+    let gutter_area = Rect {
+        width: gutter as u16,
+        ..text_area
+    };
+    text_area.x += gutter as u16;
+    text_area.width -= gutter as u16;
 
     editor.scroll_into_view(text_area.height as usize, text_area.width as usize);
     let rows = editor.screen_rows(text_area.height as usize);
+    // With line numbers on, the cursor's line stands out: its number
+    // brighter, and a faint band behind all its rows.
+    let current_line = line_numbers.then(|| editor.cursor().line);
+    if gutter > 0 {
+        let gutter_look = GutterLook {
+            classic_style,
+            shaded: shaded_gutter,
+        };
+        // Past the end, blank numbers but the thin line (or the shade) on
+        // down to the bottom, a separator the whole height.
+        let numbers: Vec<Line> = rows
+            .iter()
+            .map(|row| {
+                let number = (row.start == 0).then_some(row.line + 1);
+                let mut spans = gutter_span(number, gutter, gutter_look);
+                if current_line == Some(row.line) {
+                    // On the shade, if any.
+                    spans[0].style = spans[0]
+                        .style
+                        .patch(current_line_number_style(classic_style));
+                }
+                Line::from(spans.to_vec())
+            })
+            .chain(std::iter::repeat_with(|| {
+                Line::from(gutter_span(None, gutter, gutter_look).to_vec())
+            }))
+            .take(gutter_area.height as usize)
+            .collect();
+        frame.render_widget(Paragraph::new(numbers).style(look.text), gutter_area);
+    }
     // Syntax colours for the lines on screen, as far as they've come (the
     // rest plain till then, or as they were before the last edit).
     let colours = match (rows.first(), rows.last()) {
@@ -4300,6 +4889,26 @@ fn draw_editor(
         .map(|row| editor_row_line(editor, row, text_area.width as usize, text_look))
         .collect();
     frame.render_widget(Paragraph::new(lines).style(look.text), text_area);
+    // The band goes only where the text's own background is, so the
+    // selection and find matches keep theirs.
+    if let Some(current) = current_line {
+        let text_bg = look.text.bg.unwrap_or(Color::Reset);
+        let band = current_line_bg(classic_style);
+        let buf = frame.buffer_mut();
+        for (y, _) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.line == current)
+        {
+            for x in text_area.x..text_area.x + text_area.width {
+                if let Some(cell) = buf.cell_mut((x, text_area.y + y as u16))
+                    && cell.bg == text_bg
+                {
+                    cell.set_bg(band);
+                }
+            }
+        }
+    }
 
     if let Some(divider) = divider_area {
         frame.render_widget(
@@ -4336,7 +4945,7 @@ fn draw_editor(
     if show_cursor && let Some(position) = cursor {
         frame.set_cursor_position(position);
     }
-    text_area
+    (text_area, title_hit)
 }
 
 /// Cells of path a pane keeps before its label gives way to it.
@@ -4348,15 +4957,29 @@ const MIN_TITLE_PATH: usize = 8;
 /// never run into each other. Where there isn't room for the label and a
 /// useful bit of the path, the label goes.
 fn titled_with_label<'a>(block: Block<'a>, path: &str, label: &'a str, width: u16) -> Block<'a> {
+    match fitted_path_title(path, label, width) {
+        (title, true) => block
+            .title(title)
+            .title_top(Line::from(label).right_aligned()),
+        (title, false) => block.title(title),
+    }
+}
+
+/// The path as `titled_with_label` shows it, and whether the label fits
+/// beside it.
+fn fitted_path_title(path: &str, label: &str, width: u16) -> (String, bool) {
     let inside = width.saturating_sub(2) as usize;
     let label_width = label.chars().count();
     if inside >= label_width + 1 + MIN_TITLE_PATH {
-        block
-            .title(fit_path_title(path, inside - label_width - 1))
-            .title_top(Line::from(label).right_aligned())
+        (fit_path_title(path, inside - label_width - 1), true)
     } else {
-        block.title(fit_path_title(path, inside))
+        (fit_path_title(path, inside), false)
     }
+}
+
+/// Where `titled_with_label` puts the path on the top border of `area`.
+fn labelled_title_rect(area: Rect, path: &str, label: &str) -> Rect {
+    title_rect(area, &fitted_path_title(path, label, area.width).0)
 }
 
 /// `path` in at most `width` cells: cut from the left (`…/src/main.rs`) when
@@ -4632,7 +5255,7 @@ fn editor_status_line(editor: &Editor, width: usize, focused: bool, standalone: 
 /// (simple, and the file is small enough that this is cheap) and shows as
 /// many of the most recent lines as fit.
 /// Command > Show Logs: the tail of the log file in a big dialog box.
-fn draw_logs(frame: &mut Frame, classic_style: bool) {
+fn draw_logs(frame: &mut Frame, classic_style: bool) -> DialogTiles {
     let pal = dialog_palette(classic_style);
     // Outer padding, border, the divider and the footer row — plus the
     // menu bar and F-key bar, which stay visible around it.
@@ -4657,16 +5280,20 @@ fn draw_logs(frame: &mut Frame, classic_style: bool) {
             })
             .collect()
     };
-    let footer = DialogLine::Centered(Line::from(Span::styled(
-        format!(
-            "Any key closes   (full log: {})",
-            logging::log_path().display()
-        ),
-        Style::default().fg(pal.fg),
-    )));
+    // The whole footer closes the box, clicked.
+    let footer = DialogLine::Clickable(
+        Box::new(DialogLine::Centered(Line::from(Span::styled(
+            format!(
+                "Any key closes   (full log: {})",
+                logging::log_path().display()
+            ),
+            Style::default().fg(pal.fg),
+        )))),
+        vec![(Some(0), DialogHit::Close)],
+    );
     let title = format!("Logs \u{2014} last {} lines", shown.len());
     let min_width = frame.area().width.saturating_sub(4);
-    draw_dialog_box(frame, &pal, &title, vec![body, vec![footer]], min_width);
+    draw_dialog_box(frame, &pal, &title, vec![body, vec![footer]], min_width)
 }
 
 const PROGRAM_NAME: &str = "Peter Commander";
@@ -4790,7 +5417,7 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             if app.editor_has_focus() {
                 app.editor_fn_key(fn_key)
             } else if let Some(tile) = app.preview_fn_key(fn_key) {
-                // F4 Hex/Text, and F5 Goto in hex, with the quick view's
+                // F3 Hex/Text, and F5 Goto in hex, with the quick view's
                 // keyboard.
                 tile
             } else if fn_key
@@ -4801,7 +5428,7 @@ fn draw_fn_key_bar(frame: &mut Frame, area: Rect, app: &mut App) {
                 // that rules out (Copy and Move, whose target is the other
                 // pane, covered) is dimmed as in the menu.
                 (fn_key.label, false)
-            } else if fn_key.action == Some(Action::View) && app.preview_next_mode() {
+            } else if fn_key.action == Some(Action::View) && app.preview_f3_finds_next() {
                 // F3 is Find Next in a quick view being searched.
                 ("Next", true)
             } else {
@@ -5311,6 +5938,24 @@ mod tests {
         (app, dir)
     }
 
+    /// Without the F-key bar, a flash message takes the bottom row all the
+    /// same — the command line's, for its while — and gives it back.
+    #[test]
+    fn a_flash_message_on_a_short_screen_covers_the_command_line_for_its_while() {
+        let (mut app, dir) = short_screen_app("flash_short");
+        app.command_line = "echo".to_string();
+        app.flash("Copied: /tmp/x".to_string());
+        let rows = short_screen(&mut app, 10);
+        assert!(rows[9].starts_with(" Copied: /tmp/x"), "{rows:#?}");
+        app.expire_flash(std::time::Instant::now() + crate::app::FLASH_FOR);
+        let rows = short_screen(&mut app, 10);
+        assert!(
+            is_command_line(&rows[9]) && rows[9].contains("echo"),
+            "{rows:#?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_short_screen_gives_up_the_key_bar_then_the_menu_bar_then_the_status_row() {
         let (mut app, dir) = short_screen_app("short_tiers");
@@ -5350,8 +5995,11 @@ mod tests {
         assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 8));
         assert_eq!(app.pane_visible_lines, 5);
 
-        // The quick view's text gets the same rows as the listing beside it.
+        // The quick view's text gets the same rows as the listing beside it
+        // (and its header row): its status bar comes and goes with theirs.
         app.quick_view = true;
+        short_screen(&mut app, 10);
+        assert_eq!(app.preview_visible_lines, 5);
         short_screen(&mut app, 9);
         assert_eq!(app.preview_visible_lines, 6);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -5520,8 +6168,12 @@ mod tests {
     #[test]
     fn a_menu_taller_than_the_screen_scrolls_to_the_selection() {
         let (mut app, dir) = short_screen_app("menu_scroll");
-        // On a file, for more of File to be enabled than 10 rows show.
-        app.left.select_name("a.txt");
+        // On a binary file (Open greyed: Enter does nothing there), for
+        // more of File to be enabled than 10 rows show.
+        std::fs::write(dir.join("b.dat"), b"\0\x01\x02\0").unwrap();
+        app.left = Pane::new(dir.clone(), false).unwrap();
+        app.left.select_name("b.dat");
+        assert!(!app.action_enabled(Action::Open));
         let file_items = app.menu_bar()[0].items.len();
 
         // A full screen shows the whole File menu, as it always has.
@@ -6258,6 +6910,202 @@ mod tests {
         (app, dir)
     }
 
+    /// The right pane's bottom border (the quick view's) as drawn `width`
+    /// columns wide.
+    fn preview_bottom(app: &mut App, width: u16) -> String {
+        let text = buffer_text(draw_sized(app, width).backend().buffer());
+        let row: Vec<char> = text.lines().nth(21).unwrap().chars().collect();
+        row[(width / 2) as usize..].iter().collect()
+    }
+
+    #[test]
+    fn the_quick_view_says_on_its_bottom_border_what_the_text_is() {
+        let (mut app, dir) = previewing_app("preview_status", "one two\nthree\n");
+        // Plain panes: no status bar, the border says it.
+        app.pane_totals = false;
+        assert_eq!(
+            preview_bottom(&mut app, 80),
+            format!(
+                "\u{2514}{}2 lines \u{b7} 3 words \u{b7} 14 B \u{b7} UTF-8\u{2518}",
+                "\u{2500}".repeat(6)
+            )
+        );
+        // Narrower, whole parts go from the right; the corners stay.
+        let bottom = preview_bottom(&mut app, 50);
+        assert!(bottom.starts_with("\u{2514}\u{2500}"), "{bottom}");
+        assert!(
+            bottom.ends_with("\u{2500}2 lines \u{b7} 3 words\u{2518}"),
+            "{bottom}"
+        );
+        assert!(!bottom.contains("14"), "{bottom}");
+        let bottom = preview_bottom(&mut app, 30);
+        assert_eq!(
+            bottom,
+            format!("\u{2514}{}2 lines\u{2518}", "\u{2500}".repeat(6))
+        );
+        // With the find bar open it's still on the border, below the bar.
+        app.preview_focus = true;
+        assert!(app.open_preview_find());
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.lines().nth(20).unwrap().contains("Find:"), "{text}");
+        assert!(text.lines().nth(21).unwrap().contains("2 lines"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_status_bars_the_quick_view_has_one_as_the_panes_do() {
+        let (mut app, dir) = previewing_app("preview_status_bar", "one two\nthree\n");
+        app.pane_totals = true;
+        app.column_headers = true;
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        let rows: Vec<Vec<char>> = text.lines().map(|row| row.chars().collect()).collect();
+        let right = |y: usize| rows[y][40..].iter().collect::<String>();
+        // The line across, joined to the frame, as under the listing on
+        // the left; the summary centred on the row below it.
+        assert_eq!(
+            right(19),
+            format!("\u{251c}{}\u{2524}", "\u{2500}".repeat(38))
+        );
+        assert!(
+            rows[19][..40]
+                .iter()
+                .collect::<String>()
+                .starts_with('\u{251c}')
+        );
+        let summary = "2 lines \u{b7} 3 words \u{b7} 14 B \u{b7} UTF-8";
+        let pad = (38 - summary.chars().count()) / 2;
+        assert!(
+            right(20).starts_with(&format!("\u{2502}{}{summary}", " ".repeat(pad))),
+            "{text}"
+        );
+        assert_eq!(
+            right(21),
+            format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(38)),
+            "nothing on the border"
+        );
+        // Its two rows aren't the text's: scrolling goes by the rest, the
+        // listing's own count of rows.
+        assert_eq!(app.preview_visible_lines, 17);
+        assert_eq!(
+            app.preview_visible_lines,
+            app.pane_visible_lines + 1,
+            "the listing's, and its header row"
+        );
+        // With the find bar open, the bar goes above the line.
+        app.preview_focus = true;
+        assert!(app.open_preview_find());
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.lines().nth(18).unwrap().contains("Find:"), "{text}");
+        assert!(text.lines().nth(20).unwrap().contains("2 lines"), "{text}");
+
+        // Plain panes: the rows go back to the text.
+        app.pane_totals = false;
+        draw_app(&mut app);
+        assert_eq!(app.preview_visible_lines, 19);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On `..` the pane's totals sit centred in the text's colour, as the
+    /// quick view's summary does, not in the border's at the left.
+    #[test]
+    fn the_totals_on_dot_dot_are_centred_in_plain_text() {
+        let (mut app, dir) = short_screen_app("totals_centred");
+        app.git_status = false;
+        for classic_style in [false, true] {
+            app.classic_style = classic_style;
+            app.left.select_name("..");
+            let terminal = draw_app(&mut app);
+            let buf = terminal.backend().buffer();
+            let totals = "1 files, 0 dirs";
+            let (line, y) = row_with(buf, totals);
+            let left: String = line.chars().take(40).collect();
+            let inside = left.trim_matches('\u{2502}');
+            let before = inside.find(totals).unwrap();
+            let after = inside.len() - before - totals.len();
+            assert!(before.abs_diff(after) <= 1 && before > 1, "{line}");
+            let fg = if classic_style {
+                classic::FILE_FG
+            } else {
+                Color::Reset
+            };
+            assert_eq!(buf[(1 + before as u16, y)].fg, fg, "{line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_quick_view_of_a_listing_counts_it_on_its_status_bar() {
+        let (mut app, dir) = previewing_app("preview_status_dir", "x");
+        app.pane_totals = true;
+        std::fs::create_dir(dir.join("inner")).unwrap();
+        std::fs::write(dir.join("inner/a"), "a").unwrap();
+        app.left.reload().unwrap();
+        app.left.select_name("inner");
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(
+            text.lines().nth(20).unwrap().contains("1 files, 0 dirs"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_status_line_keeps_whole_parts_that_fit() {
+        let parts = ["12 lines".to_string(), "3 words".into(), "1.0 KB".into()];
+        assert_eq!(
+            fit_status(&parts, 40).as_deref(),
+            Some("12 lines \u{b7} 3 words \u{b7} 1.0 KB")
+        );
+        assert_eq!(
+            fit_status(&parts, 26).as_deref(),
+            Some("12 lines \u{b7} 3 words")
+        );
+        assert_eq!(fit_status(&parts, 8).as_deref(), Some("12 lines"));
+        assert_eq!(fit_status(&parts, 7), None);
+        assert_eq!(fit_status(&[], 40), None);
+    }
+
+    #[test]
+    fn the_status_of_a_diff_a_cut_text_and_a_listing() {
+        use crate::git_diff::DiffText;
+        use crate::preview::{DirEntryPreview, TextPreview, TextStats};
+        let diff = |added, removed, cut| {
+            PreviewContent::Diff(std::rc::Rc::new(DiffText {
+                added,
+                removed,
+                cut,
+                ..DiffText::default()
+            }))
+        };
+        assert_eq!(preview_status(&diff(12, 3, false)), ["+12 \u{2212}3"]);
+        assert_eq!(
+            preview_status(&diff(1200, 0, true)),
+            ["+1,200 \u{2212}0 (first 1 MB)"]
+        );
+        assert!(
+            preview_status(&diff(0, 0, false)).is_empty(),
+            "a note says it"
+        );
+        let text = PreviewContent::Text(std::sync::Arc::new(TextPreview {
+            lines: std::sync::Arc::new(Vec::new()),
+            stats: TextStats {
+                lines: 20_971,
+                words: 1,
+                size: None,
+                cut: true,
+                encoding: None,
+            },
+        }));
+        assert_eq!(preview_status(&text), ["20,971+ lines", "1+ words"]);
+        let entry = |name: &str, is_dir| DirEntryPreview {
+            name: name.to_string(),
+            is_dir,
+        };
+        let listing = PreviewContent::Directory(vec![entry("src", true), entry("a", false)]);
+        assert_eq!(preview_status(&listing), ["1 files, 1 dirs"]);
+        assert!(preview_status(&PreviewContent::Binary(10)).is_empty());
+    }
+
     const LONG_TEXT: &str =
         "slowo slowo slowo slowo slowo slowo slowo slowo slowo slowo\n\tx\u{1b}\n";
 
@@ -6285,8 +7133,8 @@ mod tests {
         assert!(text.contains("Find: kot"), "{text}");
         assert!(text.contains("1/2 (first 1 MB)"), "{text}");
         assert!(text.contains("F3Next"), "F3 is Next on the bar: {text}");
-        // Esc: the bar and every highlight go; F3 is View again only once
-        // there's nothing to look for — here there still is.
+        // Esc: the bar and every highlight go, and with no match on
+        // screen F3 is Hex again (Shift+F3 still knows the query).
         app.preview_find_key(
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
@@ -6297,7 +7145,7 @@ mod tests {
         assert!(!text.contains("Find:"), "{text}");
         assert_eq!(buf[(x, y)].bg, Color::Reset);
         assert_eq!(buf[(x + 6, y)].bg, Color::Reset);
-        assert!(text.contains("F3Next"), "{text}");
+        assert!(text.contains("F3Hex"), "{text}");
         app.preview_focus = false;
         let text = buffer_text(draw_app(&mut app).backend().buffer());
         assert!(text.contains("F3View"), "the listing has the keys: {text}");
@@ -6346,6 +7194,525 @@ mod tests {
         let editor = rows_in(&mut app, RIGHT_INSIDE);
         assert_eq!(preview[..4], editor[..4]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn line_numbers_go_down_the_left_of_the_preview_and_the_editor() {
+        let mut text: String = (1..=9).map(|n| format!("t{n}\n")).collect();
+        text.push_str(&"word ".repeat(12));
+        let (mut app, dir) = previewing_app("line_numbers", &text);
+        app.wrap_lines = true;
+        assert_eq!(rows_in(&mut app, RIGHT_INSIDE)[0], "t1", "off by default");
+        app.line_numbers = true;
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[0], " 1 \u{2502}t1");
+        assert_eq!(app.preview_visible_width, 38 - 4);
+        assert_eq!(app.preview_gutter, 4);
+        // A wrapped line: its number on its first row only (the line down
+        // the gutter on every row), the text wrapped to the narrower width.
+        app.preview_scroll = 5;
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[3], " 9 \u{2502}t9");
+        assert!(rows[4].starts_with("10 \u{2502}word"), "{rows:?}");
+        assert!(rows[5].starts_with("   \u{2502}word"), "{rows:?}");
+
+        // The editor: the same numbers, and its text area (where the mouse
+        // measures from) right of them.
+        app.run_action(Action::Edit).unwrap();
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[..2], [" 1 \u{2502}t1", " 2 \u{2502}t2"]);
+        let area = app.editor_text_area;
+        assert_eq!(area.x, RIGHT_INSIDE.x + 4);
+        assert_eq!(area.width, RIGHT_INSIDE.width - 4);
+        // A click on the `1` of `t1` (the box's column 5) puts the cursor
+        // before it, and the terminal's cursor is drawn there.
+        let editor = app.editor.as_mut().unwrap();
+        editor.click(0, (RIGHT_INSIDE.x + 5 - area.x) as usize, false);
+        assert_eq!(editor.cursor(), Pos::new(0, 1));
+        let mut terminal = draw_app(&mut app);
+        assert_eq!(
+            cursor_of(&mut terminal),
+            (RIGHT_INSIDE.x + 5, RIGHT_INSIDE.y)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_short_file_numbers_two_digits_wide_with_the_line_down_to_the_bottom() {
+        let (mut app, dir) = previewing_app("line_numbers_short", "a\nb\nc\n");
+        app.line_numbers = true;
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[..3], [" 1 \u{2502}a", " 2 \u{2502}b", " 3 \u{2502}c"]);
+        assert_eq!(app.preview_gutter, 4);
+        // Below the last line: blank numbers, the line on to the bottom.
+        assert_eq!(rows.len(), RIGHT_INSIDE.height as usize);
+        for row in &rows[3..] {
+            assert_eq!(row, "   \u{2502}", "{rows:?}");
+        }
+
+        // The editor alike, down to its divider.
+        app.run_action(Action::Edit).unwrap();
+        draw_app(&mut app);
+        let area = app.editor_text_area;
+        assert_eq!(area.x, RIGHT_INSIDE.x + 4);
+        let rows = rows_in(
+            &mut app,
+            Rect {
+                x: RIGHT_INSIDE.x,
+                ..area
+            },
+        );
+        assert_eq!(rows.len(), area.height as usize);
+        assert_eq!(rows[1], " 2 \u{2502}b");
+        for row in &rows[4..] {
+            assert_eq!(row, "   \u{2502}", "{rows:?}");
+        }
+        // A click on `c` still lands on it.
+        let editor = app.editor.as_mut().unwrap();
+        editor.click(2, (RIGHT_INSIDE.x + 4 - area.x) as usize, false);
+        assert_eq!(editor.cursor(), Pos::new(2, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_editor_marks_the_cursor_line_with_line_numbers_on() {
+        let long = "word ".repeat(12);
+        let (mut app, dir) = editing_app("current_line", &format!("t1\n{long}\nt3\n"));
+        app.wrap_lines = true;
+        app.editor.as_mut().unwrap().set_wrap(true);
+        let band = |app: &mut App, row: u16| {
+            let terminal = draw_app(app);
+            let area = app.editor_text_area;
+            let buf = terminal.backend().buffer();
+            let y = area.y + row;
+            (
+                buf[(area.x, y)].bg,
+                buf[(area.right() - 1, y)].bg,
+                buf[(RIGHT_INSIDE.x + 1, y)].style(),
+            )
+        };
+        // Off: as ever, no band, no bright number.
+        assert_eq!(band(&mut app, 0).0, Color::Reset);
+        app.line_numbers = true;
+        let (left, right, number) = band(&mut app, 0);
+        assert_eq!((left, right), (CURRENT_LINE_BG, CURRENT_LINE_BG));
+        assert_eq!(number.fg, Some(Color::White));
+        assert!(number.add_modifier.contains(Modifier::BOLD));
+        // Other lines plain.
+        let (left, _, number) = band(&mut app, 1);
+        assert_eq!(left, Color::Reset);
+        assert_eq!(number.fg, Some(Color::Gray));
+        // A wrapped line: the band on all its rows.
+        let editor = app.editor.as_mut().unwrap();
+        editor.click(1, 0, false);
+        assert_eq!(band(&mut app, 0).0, Color::Reset);
+        assert_eq!(band(&mut app, 1).0, CURRENT_LINE_BG);
+        assert_eq!(band(&mut app, 2).0, CURRENT_LINE_BG);
+        assert_eq!(band(&mut app, 3).0, Color::Reset);
+        let area = app.editor_text_area;
+        let rows = rows_in(
+            &mut app,
+            Rect {
+                x: RIGHT_INSIDE.x,
+                ..area
+            },
+        );
+        assert!(rows[1].starts_with(" 2 \u{2502}word"), "{rows:?}");
+        assert!(rows[2].starts_with("   \u{2502}word"), "{rows:?}");
+        // The selection keeps its own colour over the band.
+        let editor = app.editor.as_mut().unwrap();
+        editor.click(0, 0, false);
+        editor.click(0, 1, true);
+        let terminal = draw_app(&mut app);
+        let area = app.editor_text_area;
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(area.x, area.y)].bg, SELECTION_BG);
+        assert_eq!(buf[(area.x + 1, area.y)].bg, CURRENT_LINE_BG);
+        // Classic: a lighter blue band, the number in its white.
+        app.classic_style = true;
+        let (_, right, number) = band(&mut app, 0);
+        assert_eq!(right, classic::CURRENT_LINE_BG);
+        assert_eq!(number.fg, Some(classic::CURRENT_LINE_NUMBER_FG));
+        assert_eq!(band(&mut app, 3).0, classic::BG);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shaded_line_numbers_have_a_shade_of_their_own_down_to_the_bottom() {
+        let (mut app, dir) = editing_app("shaded_gutter", "t1\nt2\nt3\n");
+        app.line_numbers = true;
+        app.shaded_gutter = true;
+        // Gutter, cursor-line band and text: three tones apart.
+        assert_ne!(GUTTER_BG, CURRENT_LINE_BG);
+        assert_ne!(classic::GUTTER_BG, classic::CURRENT_LINE_BG);
+        assert_ne!(classic::GUTTER_BG, classic::BG);
+        for classic_style in [false, true] {
+            app.classic_style = classic_style;
+            let (shade, band, text_bg) = if classic_style {
+                (classic::GUTTER_BG, classic::CURRENT_LINE_BG, classic::BG)
+            } else {
+                (GUTTER_BG, CURRENT_LINE_BG, Color::Reset)
+            };
+            let terminal = draw_app(&mut app);
+            let area = app.editor_text_area;
+            let buf = terminal.backend().buffer();
+            let gutter_x = RIGHT_INSIDE.x..area.x;
+            assert_eq!(gutter_x.len(), 4, "as wide as with the line");
+            // Every gutter cell shaded, past the end too, and no line.
+            for y in area.y..area.bottom() {
+                for x in gutter_x.clone() {
+                    assert_eq!(buf[(x, y)].bg, shade, "{x},{y}");
+                    assert_ne!(buf[(x, y)].symbol(), "\u{2502}", "{x},{y}");
+                }
+            }
+            // The number one space before the text.
+            let row: String = (RIGHT_INSIDE.x..area.x + 2)
+                .map(|x| buf[(x, area.y + 1)].symbol().to_string())
+                .collect();
+            assert_eq!(row, "  2 t2");
+            // The cursor's line: its number bright on the shade, the band
+            // on the text only; other lines the text's own background.
+            let number = buf[(area.x - 2, area.y)].style();
+            assert_eq!(number.bg, Some(shade));
+            assert!(number.add_modifier.contains(Modifier::BOLD));
+            assert_ne!(number.fg, buf[(area.x - 2, area.y + 1)].style().fg);
+            assert_eq!(buf[(area.x, area.y)].bg, band);
+            assert_eq!(buf[(area.x, area.y + 1)].bg, text_bg);
+            assert_eq!(buf[(area.x, area.bottom() - 1)].bg, text_bg);
+        }
+        // The click on the text lands where it did with the line.
+        app.classic_style = false;
+        app.shaded_gutter = false;
+        draw_app(&mut app);
+        let lined = app.editor_text_area;
+        app.shaded_gutter = true;
+        draw_app(&mut app);
+        assert_eq!(app.editor_text_area, lined);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shaded_diff_gutter_keeps_the_readable_bands_off_it() {
+        let style = diff_line_style(
+            crate::git_diff::LineClass::Note,
+            false,
+            false,
+            Style::default(),
+        );
+        assert_eq!(style.fg, Some(Color::Gray), "notes readable");
+        let look = GutterLook {
+            classic_style: false,
+            shaded: true,
+        };
+        let spans = gutter_columns_span(&[(Some(9), 2), (Some(12), 2)], look);
+        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, "  9 12 ", "as wide as \" 9 12 \u{2502}\"");
+        assert!(spans.iter().all(|span| span.style.bg == Some(GUTTER_BG)));
+    }
+
+    #[test]
+    fn the_info_preset_marks_neither_side_when_its_group_is_mixed() {
+        let (mut app, dir) = editing_app("info_preset_mixed", "x\n");
+        app.git_available = true;
+        app.run_action(Action::Settings).unwrap();
+        let preset_row = |app: &mut App| {
+            let text = buffer_text(draw_app(app).backend().buffer());
+            let line = text.lines().find(|l| l.contains("Full info")).unwrap();
+            line.to_string()
+        };
+        app.settings_select_left();
+        assert!(preset_row(&mut app).contains("[x]----[ ] Minimum info"));
+        app.settings_select_right();
+        assert!(preset_row(&mut app).contains("[ ]----[x] Minimum info"));
+        // A member moved on its own: both marks empty, drawn as it changes.
+        app.settings_move_down();
+        while !matches!(
+            app.dialog,
+            Dialog::Settings { selected, .. }
+                if crate::app::SettingItem::ALL[selected] == crate::app::SettingItem::LineNumbers
+        ) {
+            app.settings_move_down();
+        }
+        app.settings_select_left();
+        assert!(app.line_numbers);
+        assert!(preset_row(&mut app).contains("[ ]----[ ] Minimum info"));
+        app.settings_select_right();
+        assert!(preset_row(&mut app).contains("[ ]----[x] Minimum info"));
+        app.settings_cancel();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_settings_get_blank_lines_where_the_screen_has_room() {
+        let (mut app, dir) = editing_app("settings_roomy", "x\n");
+        app.run_action(Action::Settings).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        let lines: Vec<&str> = text.lines().collect();
+        let preset = lines.iter().position(|l| l.contains("Full info")).unwrap();
+        let last = lines
+            .iter()
+            .position(|l| l.contains("Git diff (+/-)"))
+            .unwrap();
+        // Blank inside the box, whatever the panes show beside it.
+        let blank = |l: &str| {
+            l.trim_matches(['\u{2502}', ' '])
+                .trim_matches(['\u{2551}', ' '])
+                .is_empty()
+        };
+        // The preset's group right under it, with no blank between.
+        assert_eq!(last, preset + 5, "{text}");
+        assert!(blank(lines[preset - 1]) && blank(lines[last + 1]), "{text}");
+        assert!(lines[last + 2].contains("\u{2500}\u{2500}"), "{text}");
+        assert!(blank(lines[last + 3]), "{text}");
+        assert!(lines[last + 4].contains("Numbers by a line"), "{text}");
+        assert!(lines[last + 5].contains("Return immediately"), "{text}");
+        app.settings_cancel();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_new_settings_and_go_to_line_fit_on_the_screen() {
+        let (mut app, dir) = editing_app("settings_fit", "x\n");
+        app.run_action(Action::Settings).unwrap();
+        for _ in 0..crate::app::SettingItem::ALL.len() - 1 {
+            app.settings_move_down();
+        }
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.contains("Line numbers"), "{text}");
+        assert!(text.contains("Readable diff"), "{text}");
+        // Every switch, the preset on top, the hint and the buttons.
+        for item in crate::app::SettingItem::ALL {
+            assert!(text.contains(item.sides()[0].0), "{item:?}\n{text}");
+        }
+        assert!(text.contains("Full info") && text.contains("Minimum info"));
+        assert!(
+            text.contains("Esc cancel") && text.contains("Save"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let row = |name: &str| lines.iter().position(|l| l.contains(name)).unwrap();
+        let preset = row("Full info");
+        // The group under the preset, labels indented by two, switches
+        // in line with the preset's.
+        let group = [
+            "Show column headers",
+            "Show status bars",
+            "Show git status",
+            "Line numbers",
+            "Git diff (+/-)",
+        ];
+        let column = |line: &str| line.find("----").unwrap();
+        for (n, name) in group.iter().enumerate() {
+            let line = lines[preset + 1 + n];
+            assert!(line.contains(name), "{name}\n{text}");
+            assert_eq!(
+                line.find(name).unwrap(),
+                lines[preset].find("Full info").unwrap() + 2,
+                "{text}"
+            );
+            assert_eq!(column(line), column(lines[preset]), "{text}");
+        }
+        // A divider teeing into the frame, then shading first.
+        let divider = preset + 1 + group.len();
+        assert!(
+            lines[divider].contains("\u{2500}\u{2500}\u{2500}"),
+            "{text}"
+        );
+        assert_eq!(row("Numbers by a line"), divider + 1, "{text}");
+        assert_eq!(row("Return immediately"), divider + 2, "{text}");
+        assert_eq!(
+            column(lines[row("Return immediately")]),
+            column(lines[preset]),
+            "{text}"
+        );
+        app.settings_cancel();
+        assert!(app.request_goto_line());
+        let text = buffer_text(draw_app(&mut app).backend().buffer());
+        assert!(text.contains("Go to line"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_readable_diff_has_bands_of_colour_and_no_marks() {
+        use crate::git_diff::LineClass;
+        let (mut app, dir) = editing_app("readable_diff", "");
+        app.editor = None;
+        let long = "word ".repeat(12);
+        std::fs::write(dir.join("new.txt"), format!("one\n\ntwo\n{long}\n")).unwrap();
+        let mut status = crate::git::parse_status(b"# branch.oid abc\0? new.txt\0");
+        status.root = dir.clone();
+        app.left.git.set_view(&dir, status, "");
+        app.run_action(Action::GitChanges).unwrap();
+        app.quick_view = true;
+        app.left.readable_diff = true;
+        let changes = app.left.changes.as_mut().unwrap();
+        changes.selected = changes
+            .rows
+            .iter()
+            .position(|row| row.path == "new.txt")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(
+            crate::preview::build_preview(&app.left),
+            PreviewContent::Loading
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(
+            rows[..4],
+            ["\u{2500}\u{2500} line 1 \u{2500}\u{2500}", "one", "", "two"]
+        );
+        // Added lines, the empty one too, green right across.
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer();
+        for row in 1..4 {
+            let y = RIGHT_INSIDE.y + row;
+            for x in [RIGHT_INSIDE.x, RIGHT_INSIDE.right() - 1] {
+                assert_eq!(buf[(x, y)].bg, Color::Green, "{x},{y}");
+            }
+        }
+        // Line numbers: the new file's only (an untracked file has no old
+        // lines), blank by the separator and a wrapped line's further rows,
+        // the band on the text only.
+        app.line_numbers = true;
+        app.wrap_lines = true;
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(
+            rows[..4],
+            [
+                "   \u{2502}\u{2500}\u{2500} line 1 \u{2500}\u{2500}",
+                " 1 \u{2502}one",
+                " 2 \u{2502}",
+                " 3 \u{2502}two"
+            ]
+        );
+        assert!(rows[4].starts_with(" 4 \u{2502}word"), "{rows:?}");
+        assert!(rows[5].starts_with("   \u{2502}word"), "{rows:?}");
+        // At least two digits wide, even for a handful of lines.
+        assert_eq!(app.preview_gutter, 4);
+        assert_eq!(app.preview_visible_width, 38 - 4);
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer();
+        let y = RIGHT_INSIDE.y + 1;
+        assert_ne!(buf[(RIGHT_INSIDE.x, y)].bg, Color::Green);
+        assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].bg, Color::Green);
+        assert_eq!(buf[(RIGHT_INSIDE.right() - 1, y)].bg, Color::Green);
+        // Shaded: the shade down the gutter to the bottom, the bands still
+        // off it, the text where it was.
+        app.shaded_gutter = true;
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[1], "  1 one");
+        assert_eq!(app.preview_gutter, 4);
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer();
+        for y in RIGHT_INSIDE.y..RIGHT_INSIDE.bottom() {
+            for x in RIGHT_INSIDE.x..RIGHT_INSIDE.x + 4 {
+                assert_eq!(buf[(x, y)].bg, GUTTER_BG, "{x},{y}");
+            }
+        }
+        assert_eq!(buf[(RIGHT_INSIDE.x + 4, y)].bg, Color::Green);
+        let below = RIGHT_INSIDE.bottom() - 1;
+        assert_eq!(buf[(RIGHT_INSIDE.x + 4, below)].bg, Color::Reset);
+        app.shaded_gutter = false;
+        // Git's own view (Ctrl+D): blank by its headers too.
+        assert!(app.toggle_diff_view());
+        let rows = rows_in(&mut app, RIGHT_INSIDE);
+        assert_eq!(rows[0], "   \u{2502}new file: new.txt");
+        assert!(rows[1].starts_with("   \u{2502}@@ -0,0"), "{rows:?}");
+        assert_eq!(rows[2], " 1 \u{2502}+one");
+        // The thin line runs on below the last line, the numbers blank.
+        assert_eq!(rows.last().unwrap(), "   \u{2502}", "{rows:?}");
+        assert_eq!(rows.len(), RIGHT_INSIDE.height as usize);
+        app.line_numbers = false;
+        assert_eq!(rows_in(&mut app, RIGHT_INSIDE)[2], "+one", "off: none");
+        assert_eq!(app.preview_gutter, 0);
+        // Git's own view: coloured text, no band.
+        let style = |class, readable| diff_line_style(class, readable, false, Style::default());
+        assert_eq!(style(LineClass::Added, false).bg, None);
+        assert_eq!(style(LineClass::Added, false).fg, Some(Color::Green));
+        assert_eq!(style(LineClass::Removed, true).bg, Some(Color::Red));
+        assert_eq!(style(LineClass::Separator, true).fg, Some(Color::Cyan));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_diff_numbers_its_lines_in_an_old_and_a_new_column() {
+        use crate::git_diff::{gutter_cells, number_widths, numbered, parse_diff, readable};
+        let text = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n\
+                    @@ -9,3 +9,4 @@ fn x\n nine\n-ten\n+TEN\n+TEN2\n eleven\n";
+        let git = numbered(parse_diff(text.as_bytes(), false));
+        let view = readable(&git);
+        let gutters = |diff: &crate::git_diff::DiffText| -> Vec<String> {
+            let widths = number_widths(diff);
+            diff.numbers
+                .iter()
+                .map(|&(old, new)| {
+                    let columns = [(old, widths.0), (new, widths.1)];
+                    gutter_columns_span(&columns, GutterLook::default())
+                        .map(|span| span.content.into_owned())
+                        .concat()
+                })
+                .collect()
+        };
+        // Old up to 11, new up to 12: two digits each.
+        assert_eq!(number_widths(&git), (2, 2));
+        assert_eq!(gutter_cells((2, 2)), 7);
+        assert_eq!(gutter_cells((0, 1)), 3, "a side with none has no column");
+        assert_eq!(gutter_cells((0, 0)), 0);
+        let blank = "      \u{2502}";
+        let lines = [
+            " 9  9 \u{2502}",
+            "10    \u{2502}",
+            "   10 \u{2502}",
+            "   11 \u{2502}",
+            "11 12 \u{2502}",
+        ];
+        let mut expected = vec![blank; 5];
+        expected.extend(lines);
+        assert_eq!(gutters(&git), expected, "headers and the hunk blank");
+        let mut expected = vec![blank];
+        expected.extend(lines);
+        assert_eq!(gutters(&view), expected, "the separator blank");
+        assert_eq!(number_widths(&view), (2, 2), "the same in both views");
+        // The editor's single column is the same span.
+        let one = |number| {
+            gutter_span(number, 4, GutterLook::default())
+                .map(|span| span.content.into_owned())
+                .concat()
+        };
+        assert_eq!([one(Some(7)), one(None)], [" 7 \u{2502}", "   \u{2502}"]);
+    }
+
+    /// The line numbers read clearly, a step back from the text; the thin
+    /// line after them a step further.
+    #[test]
+    fn line_numbers_are_readable_and_their_line_dimmer() {
+        let fgs = |classic_style| {
+            let look = GutterLook {
+                classic_style,
+                shaded: false,
+            };
+            gutter_span(Some(7), 4, look).map(|span| span.style.fg)
+        };
+        assert_eq!(fgs(false), [Some(Color::Gray), Some(Color::DarkGray)]);
+        assert_eq!(
+            fgs(true),
+            [
+                Some(classic::LINE_NUMBER_FG),
+                Some(classic::LINE_NUMBER_LINE_FG)
+            ]
+        );
+        assert_ne!(classic::LINE_NUMBER_FG, classic::FILE_FG);
+        assert_ne!(classic::LINE_NUMBER_FG, classic::INACTIVE_BORDER_FG);
+        // A diff's columns alike.
+        let diff = gutter_columns_span(&[(Some(1), 1), (None, 1)], GutterLook::default())
+            .map(|span| span.style.fg);
+        assert_eq!(diff, [Some(Color::Gray), Some(Color::DarkGray)]);
     }
 
     #[test]
@@ -6935,7 +8302,9 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 10)).unwrap();
         let mut state = ListState::default();
         terminal
-            .draw(|frame| draw_pane(frame, frame.area(), &pane, true, &mut state, look))
+            .draw(|frame| {
+                draw_pane(frame, frame.area(), &pane, true, &mut state, look);
+            })
             .unwrap();
         (terminal.backend().buffer().clone(), dir)
     }
@@ -6973,7 +8342,9 @@ mod tests {
             let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 14)).unwrap();
             let mut state = ListState::default();
             terminal
-                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .draw(|frame| {
+                    draw_pane(frame, frame.area(), pane, true, &mut state, look);
+                })
                 .unwrap();
             buffer_text(terminal.backend().buffer())
         };
@@ -7058,7 +8429,9 @@ mod tests {
             let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 10)).unwrap();
             let mut state = ListState::default();
             terminal
-                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .draw(|frame| {
+                    draw_pane(frame, frame.area(), pane, true, &mut state, look);
+                })
                 .unwrap();
             buffer_text(terminal.backend().buffer())
         };
@@ -7108,6 +8481,28 @@ mod tests {
         let changes = pane.changes.as_ref().unwrap();
         assert_eq!(changes.selected_commit_file().unwrap().1.path, "new.rs");
         assert!(changes.selected_row().is_none() && changes.selected_commit().is_none());
+
+        // Git's failure is said in a colour to be read; "Reading…" stays dim.
+        let note_fg = |pane: &Pane| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 10)).unwrap();
+            let mut state = ListState::default();
+            terminal
+                .draw(|frame| {
+                    draw_pane(frame, frame.area(), pane, true, &mut state, look);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            // Under `..`: the note's first letter, after the space.
+            buf[(2, 3)].fg
+        };
+        let view = pane.changes.as_mut().unwrap().commit.as_mut().unwrap();
+        view.files = Some(Err("cannot run git: boom".into()));
+        assert!(draw(&pane).contains("cannot run git: boom"));
+        assert_eq!(note_fg(&pane), Color::Red);
+        let view = pane.changes.as_mut().unwrap().commit.as_mut().unwrap();
+        view.files = None;
+        assert!(draw(&pane).contains("Reading\u{2026}"));
+        assert_eq!(note_fg(&pane), Color::DarkGray);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7147,7 +8542,9 @@ mod tests {
             let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 10)).unwrap();
             let mut state = ListState::default();
             terminal
-                .draw(|frame| draw_pane(frame, frame.area(), pane, true, &mut state, look))
+                .draw(|frame| {
+                    draw_pane(frame, frame.area(), pane, true, &mut state, look);
+                })
                 .unwrap();
             buffer_text(terminal.backend().buffer())
         };
@@ -7238,6 +8635,12 @@ mod tests {
                 assert_eq!(buf[(x, y)].fg == dim, !git_available, "{text}");
             }
         }
+        // Shading greyed for want of line numbers doesn't blame git.
+        app.line_numbers = false;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let (line, _) = row_with(terminal.backend().buffer(), "Numbers on a shade");
+        assert!(!line.contains("(git not found)"), "{line}");
     }
 
     fn row_text_with(text: &str, name: &str) -> String {
@@ -7352,7 +8755,9 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 8)).unwrap();
         let mut state = ListState::default();
         terminal
-            .draw(|frame| draw_pane(frame, frame.area(), &pane, true, &mut state, look))
+            .draw(|frame| {
+                draw_pane(frame, frame.area(), &pane, true, &mut state, look);
+            })
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
         let entry = &pane.entries[1];
@@ -7486,10 +8891,34 @@ mod tests {
     }
 
     #[test]
+    fn the_hex_view_says_where_it_is_on_the_status_bar() {
+        let bytes: Vec<u8> = (0u8..=255).cycle().take(316).collect();
+        let (mut app, dir) = hex_previewing_app("hex_status_bar", &bytes);
+        app.pane_totals = true;
+        let readout = |app: &mut App| {
+            let text = buffer_text(draw_app(app).backend().buffer());
+            let row: String = text.lines().nth(20).unwrap().chars().skip(41).collect();
+            let border: String = text.lines().nth(21).unwrap().chars().skip(40).collect();
+            assert!(!border.contains("0x"), "nothing on the border: {text}");
+            row.trim_end_matches('\u{2502}').trim().to_string()
+        };
+        // 17 rows of 8 bytes above the bar: 136 of the 316.
+        assert_eq!(readout(&mut app), "0x0 / 316 B  43%");
+        assert_eq!(app.preview_visible_lines, 17);
+        // A page is the 17 rows shown.
+        app.scroll_preview_page_down();
+        assert_eq!(app.preview_hex_top, 136);
+        assert_eq!(readout(&mut app), "0x88 / 316 B  86%");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_binary_file_is_drawn_as_hex_in_the_classic_palette() {
         let mut bytes = b"Hello World\n\0\0\0\0".to_vec();
         bytes.extend((0u8..=255).cycle().take(300));
         let (mut app, dir) = hex_previewing_app("hex_draw", &bytes);
+        // Plain panes: where it is goes on the bottom border.
+        app.pane_totals = false;
         // 80 columns: 38 cells inside, 8 bytes a row and no characters.
         assert_eq!(
             &rows_in(&mut app, RIGHT_INSIDE)[..3],
@@ -7513,7 +8942,10 @@ mod tests {
         let bottom = text.lines().nth(21).unwrap();
         assert!(bottom.ends_with("0x0 / 316 B  48%\u{2518}"), "{text}");
         let bar = text.lines().last().unwrap();
-        assert!(bar.contains("4Text") && bar.contains("5Goto"), "{bar}");
+        assert!(
+            bar.contains("3Text") && bar.contains("4Edit") && bar.contains("5Goto"),
+            "{bar}"
+        );
 
         // Down a row: the position follows.
         app.scroll_preview_down();
@@ -7540,13 +8972,15 @@ mod tests {
             "\\n's glyph"
         );
 
-        // F4: as it usually shows; F4 again, hex.
-        assert!(app.press_preview_fn_key(Some(Action::Edit)));
+        // F3: a binary file has no text to show, so it stays hex. F4
+        // stays Edit.
+        assert!(app.press_preview_fn_key(Some(Action::View)));
         let text = buffer_text(draw_app(&mut app).backend().buffer());
-        assert!(text.contains("<Binary file> (316 bytes)"), "{text}");
-        assert!(text.lines().last().unwrap().contains("4Hex"));
-        assert!(app.press_preview_fn_key(Some(Action::Edit)));
-        assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("00000000  48"));
+        assert!(!text.contains("<Binary file>"), "{text}");
+        let bar = text.lines().last().unwrap();
+        assert!(bar.contains("3Text") && bar.contains("4Edit"), "{bar}");
+        // Where it was (a row down), not back at the top.
+        assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("00000008  72"));
 
         // F5: Goto's window, framed as the others are.
         assert!(app.press_preview_fn_key(Some(Action::Copy)));
@@ -7622,8 +9056,35 @@ mod tests {
         assert_eq!(buf[(x + 4, y + 1)].fg, Color::Yellow, "let");
         assert_eq!(buf[(x + 8, y + 1)].fg, Color::Reset, "s");
         assert_eq!(buf[(x + 12, y + 1)].fg, Color::Green, "the string");
-        assert_eq!(buf[(x + 19, y + 1)].fg, Color::DarkGray, "the comment");
+        assert_eq!(buf[(x + 19, y + 1)].fg, Color::Gray, "the comment");
+        assert!(buf[(x + 19, y + 1)].modifier.contains(Modifier::ITALIC));
         assert!(!crate::syntax::is_pending());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file just opened shows coloured from its very first frame — F3,
+    /// F4 from the quick view, and back to the quick view on closing the
+    /// editor — never plain for a moment while the worker gets going.
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_first_frame_already_has_syntax_colours() {
+        let (mut app, dir) = previewing_file("syntax_first_frame", "main.rs", RUST_TEXT);
+        let (x, y) = (RIGHT_INSIDE.x, RIGHT_INSIDE.y);
+        let first_frame = |app: &mut App| draw_app(app).backend().buffer()[(x, y)].clone();
+        let cell = first_frame(&mut app);
+        assert_eq!((cell.symbol(), cell.fg), ("f", Color::Yellow), "F3");
+
+        app.run_action(Action::Edit).unwrap();
+        app.sync_preview_scroll();
+        assert!(app.editor.is_some());
+        let cell = first_frame(&mut app);
+        assert_eq!((cell.symbol(), cell.fg), ("f", Color::Yellow), "F4");
+
+        app.run_action(Action::Close).unwrap();
+        app.sync_preview_scroll();
+        assert!(app.editor.is_none() && app.quick_view);
+        let cell = first_frame(&mut app);
+        assert_eq!((cell.symbol(), cell.fg), ("f", Color::Yellow), "back to F3");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7710,7 +9171,7 @@ mod tests {
         assert_eq!(buf[(x + 4, y + 1)].fg, Color::Yellow, "let");
         assert_eq!(buf[(x + 8, y + 1)].fg, Color::Reset, "s");
         assert_eq!(buf[(x + 12, y + 1)].fg, Color::Green, "the string");
-        assert_eq!(buf[(x + 19, y + 1)].fg, Color::DarkGray, "the comment");
+        assert_eq!(buf[(x + 19, y + 1)].fg, Color::Gray, "the comment");
 
         // "/*" typed at the start: all of it a comment now.
         let editor = app.editor.as_mut().unwrap();
@@ -7718,8 +9179,8 @@ mod tests {
         editor.apply(crate::editor::Command::Insert('*'));
         let buf = settled_colours(&mut app);
         assert_eq!(buf[(x + 4, y + 1)].symbol(), "l");
-        assert_eq!(buf[(x + 4, y + 1)].fg, Color::DarkGray, "let, commented");
-        assert_eq!(buf[(x, y + 2)].fg, Color::DarkGray, "the brace");
+        assert_eq!(buf[(x + 4, y + 1)].fg, Color::Gray, "let, commented");
+        assert_eq!(buf[(x, y + 2)].fg, Color::Gray, "the brace");
 
         // The cursor's selection wins over the colours.
         let editor = app.editor.as_mut().unwrap();

@@ -57,15 +57,48 @@ pub struct ArchiveLoad {
 /// archive…": a small one is there by then, and opens without a flash.
 const INDEX_GRACE: Duration = Duration::from_millis(30);
 
+/// How long a flash message (`App::flash`) stays on the screen.
+pub const FLASH_FOR: Duration = Duration::from_secs(2);
+
 /// What a click lands on in a dialog: one of its buttons (by position in
 /// the button row, left to right), its text field, a choice of a radio row
-/// (Pack's format, by position) or one side of a settings switch.
+/// (Pack's format, by position) or one side of a settings switch; in the
+/// help and logs boxes, a page to turn to or the words that close them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogHit {
     Button(usize),
     Field,
     Choice(usize),
     Setting { row: usize, side: usize },
+    Page(usize),
+    Close,
+}
+
+/// Where a pane's list went in the last drawn frame, for clicks: the rows'
+/// area, what each of its rows, top to bottom, puts the cursor on (`None`
+/// for a group header or a note in the Changes view, and past the end), the
+/// column headers with the sort each picks and the path in its title. Empty
+/// for a pane showing the quick view or the editor instead.
+#[derive(Debug, Clone, Default)]
+pub struct PaneHits {
+    pub rows: Rect,
+    pub targets: Vec<Option<usize>>,
+    pub headers: Vec<(Rect, SortKey)>,
+    /// The path in the top border, where a click copies it.
+    pub title: Rect,
+}
+
+impl PaneHits {
+    /// What a click at `pos` lands on among the rows.
+    pub fn row_at(&self, pos: ratatui::layout::Position) -> Option<usize> {
+        if !self.rows.contains(pos) {
+            return None;
+        }
+        self.targets
+            .get(usize::from(pos.y - self.rows.y))
+            .copied()
+            .flatten()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +159,8 @@ pub enum TextInputKind {
     SaveAs,
     /// F5 in the quick view's hex view: an offset to go to.
     Goto,
+    /// Ctrl+G in the editor or the quick view of text: a line to go to.
+    GotoLine,
 }
 
 impl TextInputKind {
@@ -137,6 +172,7 @@ impl TextInputKind {
             TextInputKind::UnselectFiles => "Unselect",
             TextInputKind::SaveAs => "Save as",
             TextInputKind::Goto => "Goto",
+            TextInputKind::GotoLine => "Go to line",
         }
     }
 
@@ -148,6 +184,7 @@ impl TextInputKind {
             TextInputKind::UnselectFiles => "Unselect files matching (e.g. *.jpg *.png):",
             TextInputKind::SaveAs => "Save as (a name is next to the file):",
             TextInputKind::Goto => "Offset: 0x1A40, 1A40h, 6720 or 50%",
+            TextInputKind::GotoLine => "Line number (or line:column in the editor):",
         }
     }
 }
@@ -230,6 +267,9 @@ pub enum Dialog {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
+    /// Not a setting of its own: switches `INFO_PRESET_GROUP` together,
+    /// and shows which end they all stand at (neither when mixed).
+    InfoPreset,
     WaitAfterShellCommand,
     HideHiddenFiles,
     InternalPreview,
@@ -243,10 +283,22 @@ pub enum SettingItem {
     PaneTotals,
     GitStatus,
     SyntaxHighlight,
+    LineNumbers,
+    ShadedGutter,
+    ReadableDiffs,
 }
 
 impl SettingItem {
     pub const ALL: &'static [SettingItem] = &[
+        // The preset, then its group (`INFO_PRESET_GROUP`, in its order)
+        // drawn indented under it, then the rest below a divider.
+        SettingItem::InfoPreset,
+        SettingItem::ColumnHeaders,
+        SettingItem::PaneTotals,
+        SettingItem::GitStatus,
+        SettingItem::LineNumbers,
+        SettingItem::ReadableDiffs,
+        SettingItem::ShadedGutter,
         SettingItem::WaitAfterShellCommand,
         SettingItem::HideHiddenFiles,
         SettingItem::InternalPreview,
@@ -256,14 +308,16 @@ impl SettingItem {
         SettingItem::ClassicStyle,
         SettingItem::StartLeftInCwd,
         SettingItem::UseTrash,
-        SettingItem::ColumnHeaders,
-        SettingItem::PaneTotals,
-        SettingItem::GitStatus,
         // Not offered in a build without the colours (the `syntax`
         // feature); what was saved is kept as it was.
         #[cfg(feature = "syntax")]
         SettingItem::SyntaxHighlight,
     ];
+
+    /// One of the switches "Full info / Minimum info" moves together.
+    pub fn in_info_preset_group(&self) -> bool {
+        INFO_PRESET_GROUP.iter().any(|(member, _)| member == self)
+    }
 
     /// The two sides of this setting's switch, left then right: each
     /// side's label and the value choosing it sets. Which side holds
@@ -271,6 +325,7 @@ impl SettingItem {
     /// touching the stored flag's name or meaning.
     pub fn sides(&self) -> [(&'static str, bool); 2] {
         match self {
+            SettingItem::InfoPreset => [("Full info", true), ("Minimum info", false)],
             SettingItem::WaitAfterShellCommand => {
                 [("Return immediately", false), ("Wait for Enter", true)]
             }
@@ -300,9 +355,14 @@ impl SettingItem {
                 ("F8 moves to trash", true),
             ],
             SettingItem::ColumnHeaders => [("Show column headers", true), ("No headers", false)],
-            SettingItem::PaneTotals => [("Show status bar", true), ("Plain panes", false)],
+            SettingItem::PaneTotals => [("Show status bars", true), ("Plain panes", false)],
             SettingItem::GitStatus => [("Show git status", true), ("No git status", false)],
             SettingItem::SyntaxHighlight => [("Syntax highlighting", true), ("Plain text", false)],
+            SettingItem::LineNumbers => [("Line numbers", true), ("No line numbers", false)],
+            SettingItem::ShadedGutter => {
+                [("Numbers by a line", false), ("Numbers on a shade", true)]
+            }
+            SettingItem::ReadableDiffs => [("Git diff (+/-)", false), ("Readable diff", true)],
         }
     }
 
@@ -310,6 +370,8 @@ impl SettingItem {
     /// of the display label so relabeling doesn't break saved settings.
     pub fn key(&self) -> &'static str {
         match self {
+            // Never written: it's read off its group.
+            SettingItem::InfoPreset => "info_preset",
             SettingItem::WaitAfterShellCommand => "wait_after_shell_command",
             SettingItem::HideHiddenFiles => "hide_hidden_files",
             SettingItem::InternalPreview => "internal_preview",
@@ -323,9 +385,22 @@ impl SettingItem {
             SettingItem::ColumnHeaders => "column_headers",
             SettingItem::GitStatus => "git_status",
             SettingItem::SyntaxHighlight => "syntax_highlight",
+            SettingItem::LineNumbers => "line_numbers",
+            SettingItem::ShadedGutter => "shaded_line_numbers",
+            SettingItem::ReadableDiffs => "readable_diffs",
         }
     }
 }
+
+/// What "Full info / Minimum info" switches, each with its Full value
+/// (Minimum is the other one). Nothing else follows it.
+pub const INFO_PRESET_GROUP: [(SettingItem, bool); 5] = [
+    (SettingItem::ColumnHeaders, true),
+    (SettingItem::PaneTotals, true),
+    (SettingItem::GitStatus, true),
+    (SettingItem::LineNumbers, true),
+    (SettingItem::ReadableDiffs, false),
+];
 
 /// Wrap Lines, for the editor and the quick view alike: kept with the
 /// settings but not in the Settings dialog, since it's switched from the
@@ -362,6 +437,23 @@ struct EditedFileWatch {
     /// program saving it by deleting and writing anew leaves a moment
     /// without it.
     missing_once: bool,
+}
+
+/// Go to line's field: `12`, or `12:5` for a column too (both counted from
+/// 1; 0 is taken as 1). `None` with nothing typed.
+fn parse_goto_line(typed: &str) -> Result<Option<(usize, Option<usize>)>, String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok(None);
+    }
+    let number = |text: &str| text.trim().parse::<usize>().ok().map(|n| n.max(1));
+    let parsed = match typed.split_once(':') {
+        Some((line, col)) => number(line).zip(number(col)).map(|(l, c)| (l, Some(c))),
+        None => number(typed).map(|line| (line, None)),
+    };
+    parsed
+        .map(Some)
+        .ok_or_else(|| format!("Not a line number: {typed}"))
 }
 
 /// `path` with its `.` and `..` taken out by name, as the user means them
@@ -539,15 +631,20 @@ pub struct App {
     /// How far the quick view is scrolled sideways, in cells — only while
     /// Wrap Lines is off.
     pub preview_scroll_x: usize,
-    /// F4 (or Options > Hex View) with the quick view's keyboard: the file
-    /// shown as hex (`Some(true)`) or as it usually is (`Some(false)`),
-    /// whatever it is. `None`: as it comes — hex for a binary file. Back to
+    /// F3 (or Options > Hex View) with the quick view's keyboard: the file
+    /// shown as hex (`Some(true)`) or as it usually is (`Some(false)`).
+    /// A binary file is hex all the same. `None`: as it comes. Back to
     /// `None` on another file.
     pub preview_hex: Option<bool>,
     /// The byte at the hex view's top: kept as a byte, not a row, so a
     /// pane of another width (another count of bytes a row) starts at the
     /// same place. Drawn from the start of its row.
     pub preview_hex_top: u64,
+    /// Whether a file reads as text the editor takes, as last checked for
+    /// File > Open: its path, modification time and size, and the answer.
+    /// The menu asks on every draw; the file is read again only once it's
+    /// another or has changed.
+    reads_as_text: std::cell::RefCell<Option<TextCheck>>,
     /// The path the preview was last built for, so a change in selection
     /// (arrow keys, entering a directory, cd, ...) can reset the scroll
     /// position for the newly previewed entry.
@@ -611,9 +708,9 @@ pub struct App {
     /// (the right pane always restores its last session directory either
     /// way). Only takes effect on the next launch, not live.
     pub start_left_in_cwd: bool,
-    /// Whether each pane's bottom border shows a totals line — file/dir
-    /// counts normally, or a byte-count summary of the marked files while
-    /// any are tagged.
+    /// Whether the panes have a status bar at the bottom — the cursor's
+    /// entry, the repo's changes or the marked files' summary — and the
+    /// quick view one with its summary (else on its bottom border).
     pub pane_totals: bool,
     /// Whether F8 sends items to the desktop trash (recoverable) instead of
     /// deleting them for good. Shift+F8 always deletes permanently.
@@ -628,6 +725,19 @@ pub struct App {
     /// Whether the quick view and the editor colour text by its syntax
     /// (built with the `syntax` feature only; see `crate::syntax`).
     pub syntax_highlight: bool,
+    /// Whether the quick view and the editor number the lines of a text
+    /// file down their left.
+    pub line_numbers: bool,
+    /// How the line numbers' column is set off from the text: a thin line
+    /// down its right (off), or a shade of its own behind it (on).
+    pub shaded_gutter: bool,
+    /// The readable diff view as the setting has it: what F3 starts with.
+    /// Ctrl+D switches the view (the panes' `readable_diff`) for the
+    /// session only, leaving this — and so what's saved — as it is.
+    pub readable_diffs: bool,
+    /// Cells the quick view's line numbers took in the last drawn frame
+    /// (0 for none), left of `preview_visible_width`.
+    pub preview_gutter: usize,
     /// Whether `git` can be run here, found once at startup: without it
     /// git is off for the session (no status, no Changes view, the setting
     /// greyed out) while the saved `git_status` stays as it was.
@@ -672,6 +782,13 @@ pub struct App {
     /// `DialogHit`), recorded by the shared dialog frame as it draws them.
     /// Empty with no dialog open.
     pub dialog_tiles: Vec<(Rect, DialogHit)>,
+    /// The panes' rows and column headers in the last drawn frame (see
+    /// `PaneHits`), recorded as they're drawn.
+    pub left_pane_hits: PaneHits,
+    pub right_pane_hits: PaneHits,
+    /// The last click on a pane's row: when, and which row of which pane,
+    /// for a second one there soon after to open it (see `main.rs`).
+    pub last_click: Option<(Instant, Side, usize)>,
     /// When the last scroll-wheel event was processed, to debounce
     /// duplicate events some terminals/compositors emit for a single
     /// physical wheel click (see `debounced_scroll`).
@@ -680,6 +797,13 @@ pub struct App {
     last_refresh_check: Option<Instant>,
     /// A note from that check, waiting for whatever's open to close.
     pending_notice: Option<String>,
+    /// A short message on the screen's bottom row (`flash`), and until
+    /// when: it goes by itself, or with the next key or click.
+    pub flash: Option<(String, Instant)>,
+    /// Where the path in the quick view's and the editor's titles was
+    /// drawn, for a click to copy it (empty while they aren't shown).
+    pub preview_title: Rect,
+    pub editor_title: Rect,
     /// `pce`: the editor is all there is (see `App::editor_only`). The
     /// one mark of that mode; what differs in it asks this.
     pub editor_only: bool,
@@ -797,6 +921,18 @@ impl App {
             .get(SettingItem::SyntaxHighlight.key())
             .copied()
             .unwrap_or(true);
+        let line_numbers = saved_settings
+            .get(SettingItem::LineNumbers.key())
+            .copied()
+            .unwrap_or(false);
+        let shaded_gutter = saved_settings
+            .get(SettingItem::ShadedGutter.key())
+            .copied()
+            .unwrap_or(false);
+        let readable_diffs = saved_settings
+            .get(SettingItem::ReadableDiffs.key())
+            .copied()
+            .unwrap_or(true);
         let mut app = App {
             left: if editor_only {
                 Pane::unlisted(left_dir)
@@ -843,6 +979,7 @@ impl App {
             preview_scroll_x: 0,
             preview_hex: None,
             preview_hex_top: 0,
+            reads_as_text: std::cell::RefCell::new(None),
             last_preview_target: None,
             image_preview: ImagePreview::default(),
             internal_preview,
@@ -869,6 +1006,10 @@ impl App {
             column_headers,
             git_status,
             syntax_highlight,
+            line_numbers,
+            shaded_gutter,
+            readable_diffs,
+            preview_gutter: 0,
             // Tests choose for themselves, whatever the host has.
             git_available: cfg!(test) || crate::git::available(),
             preview_visible_lines: 0,
@@ -883,12 +1024,19 @@ impl App {
             menu_bar_tiles: Vec::new(),
             menu_item_tiles: Vec::new(),
             dialog_tiles: Vec::new(),
+            left_pane_hits: PaneHits::default(),
+            right_pane_hits: PaneHits::default(),
+            last_click: None,
             last_scroll_at: None,
             last_refresh_check: None,
             pending_notice: None,
+            flash: None,
+            preview_title: Rect::default(),
+            editor_title: Rect::default(),
             editor_only,
             damaged_file: None,
         };
+        app.set_readable_diff(readable_diffs);
         if !editor_only {
             app.restore_sorts();
         }
@@ -968,6 +1116,30 @@ impl App {
         self.error_dialog_is_notice = true;
     }
 
+    /// A short confirmation ("Copied: …") that needs no answer: shown on
+    /// the screen's bottom row for `FLASH_FOR`, gone by itself (or with the
+    /// next key or click), no popup to close.
+    pub fn flash(&mut self, message: String) {
+        logging::log_info(&message);
+        self.status_message = message.clone();
+        self.flash = Some((message, Instant::now() + FLASH_FOR));
+    }
+
+    /// The flash message gone once its time is up at `now`.
+    pub fn expire_flash(&mut self, now: Instant) {
+        if self.flash.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.flash = None;
+        }
+    }
+
+    /// How long from `now` till the flash message goes, if there is one:
+    /// the event loop waits no longer, to redraw without it then.
+    pub fn flash_left(&self, now: Instant) -> Option<Duration> {
+        self.flash
+            .as_ref()
+            .map(|(_, until)| until.saturating_duration_since(now))
+    }
+
     /// Records a routine status confirmation (e.g. "Deleted x.txt") to the
     /// log — there's no dedicated on-screen status line any more; Command >
     /// Show Logs is where these are actually read.
@@ -1016,6 +1188,14 @@ impl App {
         match side {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
+        }
+    }
+
+    /// Where `side`'s rows and headers went in the last drawn frame.
+    pub fn pane_hits(&self, side: Side) -> &PaneHits {
+        match side {
+            Side::Left => &self.left_pane_hits,
+            Side::Right => &self.right_pane_hits,
         }
     }
 
@@ -1109,12 +1289,20 @@ impl App {
         }
 
         match action {
-            // Also enabled for executables: Open runs `open_selected`,
-            // which already runs them directly (same as pressing Enter),
-            // and archive files, which it opens like a directory.
+            // Wherever Enter (`open_selected`) does something: goes into a
+            // directory or an archive, runs a program, opens a medium in
+            // the desktop's viewer or a text file in the editor. Not on a
+            // file in an archive or a single compressed one (a note only).
             Action::Open => {
-                entry.is_some_and(|e| e.is_dir || e.is_executable)
-                    || self.active_pane_ref().selected_archive_file().is_some()
+                let pane = self.active_pane_ref();
+                entry.is_some_and(|e| e.is_dir)
+                    || pane.selected_archive_file().is_some()
+                    || (!pane.in_archive()
+                        && preview::compressed_kind(pane).is_none()
+                        && entry.is_some_and(|e| e.is_executable || is_media_file(&e.name)))
+                    || self
+                        .edit_candidate(false)
+                        .is_some_and(|path| self.reads_as_text(&path))
             }
             Action::Extract => {
                 self.active_pane_ref().selected_archive_file().is_some()
@@ -1134,7 +1322,7 @@ impl App {
             // One item is plain F2 Rename; bulk needs at least two marked.
             Action::RenameSelected => self.active_pane_ref().marked.len() >= 2,
             Action::ShowProgress => self.job.is_some(),
-            Action::HexView => self.preview_can_hex(),
+            Action::HexView => self.preview_hex_switchable(),
             Action::Separator => false,
             Action::Save
             | Action::SaveAs
@@ -1229,7 +1417,7 @@ impl App {
         content.first_row_of(line, width, self.wrap_lines).min(max)
     }
 
-    /// Whether F4 can switch the quick view between hex and what it usually
+    /// Whether F3 can switch the quick view between hex and what it usually
     /// shows: for a file (on disk, in an archive, a compressed one), not a
     /// listing or a diff.
     pub fn preview_can_hex(&self) -> bool {
@@ -1241,21 +1429,32 @@ impl App {
             && pane.selected_entry().is_some_and(|entry| !entry.is_dir)
     }
 
-    /// Whether the quick view shows the file as hex: as F4 last set it for
-    /// this file, or else when it's binary (a NUL in its start) and not a
-    /// picture being shown.
+    /// Whether the quick view shows the file as hex: always when it's
+    /// binary (a NUL in its start) and not a picture being shown, else as
+    /// F3 last set it for this file.
     pub fn preview_shows_hex(&self) -> bool {
         if !self.preview_can_hex() {
             return false;
         }
-        if let Some(hex) = self.preview_hex {
-            return hex;
-        }
+        // A binary file has nothing else to show: hex, whatever F3 set.
+        self.preview_is_binary() || self.preview_hex.unwrap_or(false)
+    }
+
+    /// Whether the quick view's file is binary (a NUL in its start) and
+    /// not a picture being shown: hex is all it has, nothing to switch to.
+    fn preview_is_binary(&self) -> bool {
         let pane = self.active_pane_ref();
         matches!(
             preview::build_preview(pane),
             preview::PreviewContent::Binary(_)
         ) && preview::picture_target(pane, self.image_preview.is_detected()).is_none()
+    }
+
+    /// Whether F3 (or Options > Hex View) switches the quick view between
+    /// hex and text: a file that has hex (`preview_can_hex`) but isn't
+    /// binary, whose text would be garbage.
+    pub fn preview_hex_switchable(&self) -> bool {
+        self.preview_can_hex() && !self.preview_is_binary()
     }
 
     /// The hex view's bytes and their rows as drawn now, while there's one.
@@ -1268,10 +1467,10 @@ impl App {
         Some((data, layout))
     }
 
-    /// F4 / Options > Hex View: hex for this file, or back to how it
+    /// F3 / Options > Hex View: hex for this file, or back to how it
     /// usually shows — from its top, either way.
     pub fn toggle_preview_hex(&mut self) {
-        if !self.preview_can_hex() {
+        if !self.preview_hex_switchable() {
             return;
         }
         self.preview_hex = Some(!self.preview_shows_hex());
@@ -1329,28 +1528,30 @@ impl App {
     }
 
     /// The F-key tile for `key` with the quick view's keyboard, where it
-    /// does something of its own there: F4 switches to hex and back, F5 in
-    /// hex goes to an offset.
+    /// does something of its own there: F3 switches a file to hex and back
+    /// ("another view"; dimmed for a diff or a listing, which have no hex,
+    /// and as "Text" for a binary file, which has no text),
+    /// F5 in hex goes to an offset. F3 is Find Next instead while a search
+    /// is going on (see `preview_f3_finds_next`); F4 edits, as in the panel.
     pub fn preview_fn_key(&self, key: &menu::FnKey) -> Option<(&'static str, bool)> {
         if !self.quick_view || !self.preview_focus || self.editor.is_some() {
             return None;
         }
         match key.action {
-            Some(Action::Edit) if self.preview_can_hex() => Some((
-                if self.preview_shows_hex() {
-                    "Text"
-                } else {
-                    "Hex"
-                },
-                true,
-            )),
+            Some(Action::View) if self.preview_f3_finds_next() => None,
+            // Dimmed on a binary file: no text to switch to.
+            Some(Action::View) if self.preview_shows_hex() => {
+                Some(("Text", self.preview_hex_switchable()))
+            }
+            Some(Action::View) => Some(("Hex", self.preview_can_hex())),
             Some(Action::Copy) if self.preview_shows_hex() => Some(("Goto", true)),
             _ => None,
         }
     }
 
-    /// F4/F5 (pressed or clicked) with the quick view's keyboard, where
-    /// `preview_fn_key` gives them a job there. Returns whether it did.
+    /// F3/F5 (pressed or clicked) with the quick view's keyboard, where
+    /// `preview_fn_key` gives them a job there. Returns whether it took the
+    /// key — F3 on a diff or a listing too, which then does nothing.
     pub fn press_preview_fn_key(&mut self, action: Option<Action>) -> bool {
         let Some(key) = menu::FN_KEYS.iter().find(|key| key.action == action) else {
             return false;
@@ -1359,11 +1560,24 @@ impl App {
             return false;
         }
         match action {
-            Some(Action::Edit) => self.toggle_preview_hex(),
+            Some(Action::View) => self.toggle_preview_hex(),
             Some(Action::Copy) => self.request_goto(),
             _ => return false,
         }
         true
+    }
+
+    /// Whether plain F3 with the quick view's keyboard is Find Next: while
+    /// its find bar is open or a match is highlighted (Esc lets go of it).
+    /// Otherwise F3 is Hex/Text there; Shift+F3 goes back through a search
+    /// whenever there was one (`preview_next_mode`).
+    pub fn preview_f3_finds_next(&self) -> bool {
+        self.preview_next_mode()
+            && (self.preview_find_bar_open()
+                || self
+                    .preview_find
+                    .as_ref()
+                    .is_some_and(|find| find.text.selection().is_some()))
     }
 
     pub fn scroll_preview_up(&mut self) {
@@ -1420,6 +1634,149 @@ impl App {
         self.preview_scroll = (self.preview_scroll + page).min(max);
     }
 
+    /// The furthest the quick view's text scrolls: its last row at the
+    /// bottom.
+    fn max_preview_scroll(&self, content: &preview::PreviewContent) -> usize {
+        content
+            .screen_row_count(self.preview_visible_width, self.wrap_lines)
+            .saturating_sub(self.preview_visible_lines)
+    }
+
+    /// Cells the quick view's line numbers take, `width` cells wide inside
+    /// its frame: none unless the setting's on and it shows a text file (not
+    /// as hex) or a diff — whose old and new numbers take a column each.
+    pub fn preview_line_gutter(&self, width: usize) -> usize {
+        if !self.line_numbers || self.preview_shows_hex() {
+            return 0;
+        }
+        match preview::build_preview(self.active_pane_ref()) {
+            preview::PreviewContent::Text(lines) => editor::gutter_width(lines.len(), width),
+            preview::PreviewContent::Diff(diff) => {
+                let widths = crate::git_diff::number_widths(&diff);
+                editor::gutter_if_room(crate::git_diff::gutter_cells(widths), width)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Shows diffs in the readable view, or git's own, in both panes.
+    fn set_readable_diff(&mut self, readable: bool) {
+        self.left.readable_diff = readable;
+        self.right.readable_diff = readable;
+    }
+
+    /// Ctrl+D while the quick view shows a diff: its other view (readable
+    /// or git's own) for the rest of the session, the setting left as
+    /// saved. The line at the top stays there, or the nearest one there is
+    /// in the other view. Returns whether there was a diff to switch.
+    pub fn toggle_diff_view(&mut self) -> bool {
+        if !self.quick_view || self.editor.is_some() {
+            return false;
+        }
+        let before = preview::build_preview(self.active_pane_ref());
+        let preview::PreviewContent::Diff(diff) = &before else {
+            return false;
+        };
+        let width = self.preview_visible_width;
+        let top = before.line_at_row(self.preview_scroll, width, self.wrap_lines);
+        // A header or separator at the top: the first line under it.
+        let numbers = diff
+            .numbers
+            .iter()
+            .skip(top)
+            .find(|numbers| **numbers != (None, None))
+            .copied();
+        let readable = !self.active_pane_ref().readable_diff;
+        self.set_readable_diff(readable);
+        let after = preview::build_preview(self.active_pane_ref());
+        let row = match (&after, numbers) {
+            (preview::PreviewContent::Diff(diff), Some(numbers)) => {
+                crate::git_diff::row_matching(diff, numbers).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        self.preview_scroll = after
+            .first_row_of(row, width, self.wrap_lines)
+            .min(self.max_preview_scroll(&after));
+        self.preview_scroll_x = 0;
+        true
+    }
+
+    /// Whether Ctrl+G is Go to line (see `request_goto_line`) rather than
+    /// the Changes view: with the keyboard on the editor, or on the quick
+    /// view of a file's text, a diff or hex.
+    fn ctrl_g_goes_to_line(&self) -> bool {
+        if self.editor_has_focus() {
+            return true;
+        }
+        if !self.quick_view || !self.preview_focus || self.editor.is_some() {
+            return false;
+        }
+        self.preview_shows_hex()
+            || matches!(
+                preview::build_preview(self.active_pane_ref()),
+                preview::PreviewContent::Text(_) | preview::PreviewContent::Diff(_)
+            )
+    }
+
+    /// Ctrl+G with the keyboard on the editor, or on the quick view of a
+    /// text file or a diff: asks for a line to go to; in the hex view, for
+    /// an offset (as F5 does). Returns whether it asked — anywhere else,
+    /// Ctrl+G is the Changes view.
+    pub fn request_goto_line(&mut self) -> bool {
+        if !self.ctrl_g_goes_to_line() {
+            return false;
+        }
+        if !self.editor_has_focus() && self.preview_shows_hex() {
+            self.request_goto();
+            return true;
+        }
+        self.dialog = Dialog::TextInput {
+            kind: TextInputKind::GotoLine,
+            field: TextField::new(String::new()),
+            editing: true,
+        };
+        self.dialog_cancel_focused = false;
+        true
+    }
+
+    /// Go to line's answer, typed: the editor's cursor to that line (and
+    /// column, given as `12:5`), or the quick view scrolled to have it in
+    /// the middle — in a diff, the new file's line, or the nearest one the
+    /// diff shows. Past the end is the last line. A line already on screen
+    /// doesn't scroll the view.
+    fn goto_line(&mut self, typed: &str) {
+        let (line, col) = match parse_goto_line(typed) {
+            Ok(Some(at)) => at,
+            Ok(None) => return,
+            Err(message) => return self.set_error(message),
+        };
+        if self.editor_has_focus() {
+            if let Some(editor) = &mut self.editor {
+                editor.go_to(line, col.unwrap_or(1));
+            }
+            return;
+        }
+        let content = preview::build_preview(self.active_pane_ref());
+        let row = match &content {
+            preview::PreviewContent::Text(lines) => line.min(lines.len()).saturating_sub(1),
+            preview::PreviewContent::Diff(diff) => match crate::git_diff::row_of_line(diff, line) {
+                Some(row) => row,
+                None => return self.set_status("No lines to go to".to_string()),
+            },
+            _ => return,
+        };
+        let first = content.first_row_of(row, self.preview_visible_width, self.wrap_lines);
+        let rows = self.preview_visible_lines.max(1);
+        if (self.preview_scroll..self.preview_scroll + rows).contains(&first) {
+            return;
+        }
+        self.preview_scroll = first
+            .saturating_sub(rows / 2)
+            .min(self.max_preview_scroll(&content));
+        self.preview_scroll_x = 0;
+    }
+
     /// The quick view's find, for the file it shows now: made on first use
     /// (carrying the last search over), and only for text. `false` when
     /// there's nothing to search.
@@ -1458,14 +1815,14 @@ impl App {
             target,
             text,
             truncated,
-            source: lines,
+            source: std::sync::Arc::clone(&lines.lines),
         });
         true
     }
 
     /// Whether the quick view has the keyboard and something to find, so
-    /// that F3 is Find Next there rather than closing it (and its F-key
-    /// tile says so).
+    /// that Shift+F3 finds the previous match there (plain F3 only while
+    /// the search is on screen: `preview_f3_finds_next`).
     pub fn preview_next_mode(&self) -> bool {
         if self.editor.is_some()
             || !self.quick_view
@@ -1681,7 +2038,8 @@ impl App {
         if let Some(find) = &self.preview_find {
             let same = match preview::build_preview(self.active_pane_ref()) {
                 preview::PreviewContent::Text(lines) => {
-                    std::sync::Arc::ptr_eq(&lines, &find.source) || *lines == *find.source
+                    std::sync::Arc::ptr_eq(&lines.lines, &find.source)
+                        || *lines.lines == *find.source
                 }
                 // Being read again (the archive it's in changed): judged
                 // once it's there.
@@ -2410,8 +2768,8 @@ impl App {
     }
 
     /// The keybinding shown beside `action` in the pulldown. While editing,
-    /// Ctrl+S and Ctrl+F are the editor's (Save, Find), so the panes' own
-    /// uses of them aren't shown.
+    /// Ctrl+F is the editor's Find, so the panes' Quick Search doesn't show
+    /// it.
     /// Wrap Lines shows its on/off mark there instead, at the right edge
     /// like the keys.
     pub fn menu_shortcut(&self, action: Action) -> Option<&'static str> {
@@ -2425,7 +2783,11 @@ impl App {
                 "[ ]"
             });
         }
-        if self.editor_has_focus() && matches!(action, Action::Settings | Action::QuickSearch) {
+        if self.editor_has_focus() && action == Action::QuickSearch {
+            return None;
+        }
+        // There Ctrl+G is Go to line.
+        if action == Action::GitChanges && self.ctrl_g_goes_to_line() {
             return None;
         }
         action.shortcut()
@@ -2678,8 +3040,23 @@ impl App {
         matches!(self.dialog, Dialog::Settings { .. })
     }
 
+    /// Where "Full info / Minimum info" stands: `Some(true)` with the whole
+    /// group at Full, `Some(false)` at Minimum, `None` when mixed. A switch
+    /// that can't be changed now (git status without git) isn't counted.
+    pub fn info_preset(&self) -> Option<bool> {
+        let mut members = INFO_PRESET_GROUP
+            .iter()
+            .filter(|(item, _)| !self.setting_disabled(*item))
+            .map(|&(item, full)| self.setting_value(item) == full);
+        let first = members.next()?;
+        members.all(|full| full == first).then_some(first)
+    }
+
+    /// For the preset, whether it stands at Full (so Space from a mixed
+    /// group goes to Full).
     pub fn setting_value(&self, item: SettingItem) -> bool {
         match item {
+            SettingItem::InfoPreset => self.info_preset() == Some(true),
             SettingItem::WaitAfterShellCommand => self.wait_after_shell_command,
             // Both panes are always kept in sync, so either one reflects
             // the current value.
@@ -2695,11 +3072,21 @@ impl App {
             SettingItem::ColumnHeaders => self.column_headers,
             SettingItem::GitStatus => self.git_status,
             SettingItem::SyntaxHighlight => self.syntax_highlight,
+            SettingItem::LineNumbers => self.line_numbers,
+            SettingItem::ShadedGutter => self.shaded_gutter,
+            SettingItem::ReadableDiffs => self.readable_diffs,
         }
     }
 
     fn set_setting_value(&mut self, item: SettingItem, value: bool) {
         match item {
+            SettingItem::InfoPreset => {
+                for (member, full) in INFO_PRESET_GROUP {
+                    if !self.setting_disabled(member) {
+                        self.set_setting_value(member, if value { full } else { !full });
+                    }
+                }
+            }
             SettingItem::WaitAfterShellCommand => self.wait_after_shell_command = value,
             SettingItem::MouseCapture => self.mouse_capture = value,
             SettingItem::ClassicStyle => self.classic_style = value,
@@ -2710,6 +3097,16 @@ impl App {
             // `poll_git` drops or asks for the status from here on.
             SettingItem::GitStatus => self.git_status = value,
             SettingItem::SyntaxHighlight => self.syntax_highlight = value,
+            SettingItem::LineNumbers => self.line_numbers = value,
+            SettingItem::ShadedGutter => self.shaded_gutter = value,
+            // The view follows a change made here, not one merely kept as
+            // it was (Esc in Settings puts back every switch).
+            SettingItem::ReadableDiffs => {
+                if value != self.readable_diffs {
+                    self.readable_diffs = value;
+                    self.set_readable_diff(value);
+                }
+            }
             SettingItem::HideHiddenFiles => {
                 self.left.hide_hidden = value;
                 self.right.hide_hidden = value;
@@ -2729,6 +3126,7 @@ impl App {
     fn persist_settings(&self) {
         let mut pairs: Vec<(&str, bool)> = SettingItem::ALL
             .iter()
+            .filter(|item| **item != SettingItem::InfoPreset)
             .map(|item| (item.key(), self.setting_value(*item)))
             .collect();
         pairs.push((WRAP_LINES_KEY, self.wrap_lines));
@@ -2757,7 +3155,12 @@ impl App {
 
     /// Whether a switch can't be changed now: git status without git.
     pub fn setting_disabled(&self, item: SettingItem) -> bool {
-        item == SettingItem::GitStatus && !self.git_available
+        match item {
+            SettingItem::GitStatus => !self.git_available,
+            // Only a look for the numbers: nothing to choose without them.
+            SettingItem::ShadedGutter => !self.line_numbers,
+            _ => false,
+        }
     }
 
     /// Toggles the selected switch in memory only — not persisted until
@@ -2810,8 +3213,11 @@ impl App {
         };
         let original = original.clone();
         self.dialog = Dialog::None;
+        // The preset is put back by its group's own values.
         for (item, value) in SettingItem::ALL.iter().zip(original.iter()) {
-            self.set_setting_value(*item, *value);
+            if *item != SettingItem::InfoPreset {
+                self.set_setting_value(*item, *value);
+            }
         }
     }
 
@@ -2823,8 +3229,9 @@ impl App {
     /// permission bit set, runs it exactly as if its name had been typed on
     /// the command line (`./name`, or just `name` on Windows, which has no
     /// such convention). Media go first because some filesystems (vfat,
-    /// exFAT, NTFS mounts) mark every file executable. Anything else does
-    /// nothing, same as before.
+    /// exFAT, NTFS mounts) mark every file executable. Any other text file
+    /// opens in the editor, as F4 (see `opens_in_editor`); anything else
+    /// does nothing.
     pub fn open_selected(&mut self) -> Result<()> {
         if self.active_pane_ref().in_changes() {
             self.go_to_change();
@@ -2888,10 +3295,114 @@ impl App {
             return Ok(());
         }
 
+        // A text file: into the editor, as F4.
+        if self.opens_in_editor(false) {
+            return self.run_action(Action::Edit);
+        }
+
         if let Some(message) = self.active_pane().enter_selected()? {
             self.set_error(message);
         }
         Ok(())
+    }
+
+    /// A click on the path in `side`'s title: that path to the clipboard —
+    /// inside an archive as the title has it (`foo.zip/sub`), in the
+    /// Changes view the repository's root.
+    pub fn copy_title_path(&mut self, side: Side) {
+        let pane = self.pane_ref(side);
+        let path = if pane.in_changes() {
+            match pane.git.view.as_ref() {
+                Some(view) => view.status.root.clone(),
+                None => return,
+            }
+        } else {
+            pane.shown_path()
+        };
+        self.copy_path(&path);
+    }
+
+    /// `path` to the clipboard, and a flash saying so.
+    fn copy_path(&mut self, path: &Path) {
+        let text = path.to_string_lossy().into_owned();
+        self.flash(format!("Copied: {text}"));
+        self.clipboard.copy(text);
+    }
+
+    /// A click on the path in the quick view's title: the full path of the
+    /// file shown (the one a diff in the Changes view is of, too).
+    pub fn copy_preview_title_path(&mut self) {
+        let path = self.active_pane_ref().preview_title();
+        self.copy_path(&path);
+    }
+
+    /// A click on the path in the editor's title: the edited file's full
+    /// path. An untitled text has none yet: nothing to copy.
+    pub fn copy_editor_title_path(&mut self) {
+        let Some(editor) = self.editor.as_ref().filter(|editor| !editor.untitled) else {
+            return;
+        };
+        let path = std::path::absolute(&editor.path).unwrap_or_else(|_| editor.path.clone());
+        self.copy_path(&path);
+    }
+
+    /// Whether opening the entry under the cursor means editing it, as F4
+    /// does: a text file the editor takes, on disk, not in the Changes view
+    /// and not a directory, archive, compressed file or medium. A program
+    /// only with `scripts_too` (a double click; Enter runs it) — and then
+    /// only a text one (`build.sh`, or any file on a filesystem that marks
+    /// all executable), a binary one being run.
+    pub fn opens_in_editor(&self, scripts_too: bool) -> bool {
+        self.edit_candidate(scripts_too)
+            .is_some_and(|path| Editor::read(&path).is_ok())
+    }
+
+    /// `opens_in_editor` but for reading the file: the path of the entry
+    /// under the cursor if it's the kind that opens for editing.
+    fn edit_candidate(&self, scripts_too: bool) -> Option<PathBuf> {
+        let pane = self.active_pane_ref();
+        let candidate = !pane.in_changes()
+            && !pane.in_archive()
+            && pane.selected_archive_file().is_none()
+            && preview::compressed_kind(pane).is_none()
+            && pane.selected_entry().is_some_and(|entry| {
+                entry.name != ".."
+                    && !entry.is_dir
+                    && (scripts_too || !entry.is_executable)
+                    && !is_media_file(&entry.name)
+            });
+        candidate.then(|| pane.selected_path()).flatten()
+    }
+
+    /// Whether the editor takes the file at `path` (`Editor::read`), as
+    /// remembered in `reads_as_text` while the file stays as it was.
+    fn reads_as_text(&self, path: &Path) -> bool {
+        let meta = std::fs::metadata(path).ok();
+        let key = (
+            path.to_path_buf(),
+            meta.as_ref().and_then(|meta| meta.modified().ok()),
+            meta.as_ref().map_or(0, std::fs::Metadata::len),
+        );
+        let mut cache = self.reads_as_text.borrow_mut();
+        if let Some((known, answer)) = cache.as_ref()
+            && *known == key
+        {
+            return *answer;
+        }
+        let answer = Editor::read(path).is_ok();
+        *cache = Some((key, answer));
+        answer
+    }
+
+    /// A double click on a row of the listing: a text file opens for
+    /// editing, as F4 does, a text script too; anything else (a directory,
+    /// an archive, a binary program, a picture, a binary file, a file in an
+    /// archive) is opened as Enter opens it.
+    pub fn open_clicked(&mut self) -> Result<()> {
+        if self.opens_in_editor(true) {
+            return self.run_action(Action::Edit);
+        }
+        self.open_selected()
     }
 
     /// Spawns the desktop's default viewer on `path` without waiting for it
@@ -3820,6 +4331,9 @@ impl App {
                 self.help_page = EDITOR_HELP_PAGE;
             }
             EditorCommand::Rename => self.request_rename_edited_file(),
+            EditorCommand::GotoLine => {
+                self.request_goto_line();
+            }
             EditorCommand::Quit => self.run_action(Action::Quit)?,
             EditorCommand::Menu(None) => self.open_menu(),
             EditorCommand::Menu(Some(letter)) => {
@@ -4063,8 +4577,9 @@ impl App {
         self.watch = EditedFileWatch::default();
         self.reset_menu();
         if let Some(view) = self.view_before_editor.take() {
-            let entry_there = self.active_pane_ref().selected_entry().is_some();
-            self.quick_view = view.quick_view && entry_there;
+            // A file entry, or a row of the Changes view (its diff).
+            let subject_there = self.has_preview_subject();
+            self.quick_view = view.quick_view && subject_there;
             self.preview_focus = view.preview_focus && self.quick_view;
             self.preview_scroll = if view.wrap_lines == self.wrap_lines {
                 view.preview_scroll
@@ -4459,6 +4974,15 @@ impl App {
                 self.dialog = Dialog::None;
                 self.goto_offset(&typed);
             }
+            Dialog::TextInput {
+                kind: TextInputKind::GotoLine,
+                field,
+                ..
+            } => {
+                let typed = field.text().to_string();
+                self.dialog = Dialog::None;
+                self.goto_line(&typed);
+            }
             Dialog::TextInput { kind, field, .. }
                 if matches!(
                     kind,
@@ -4540,7 +5064,8 @@ impl App {
                     TextInputKind::SelectFiles
                     | TextInputKind::UnselectFiles
                     | TextInputKind::SaveAs
-                    | TextInputKind::Goto => {}
+                    | TextInputKind::Goto
+                    | TextInputKind::GotoLine => {}
                 }
 
                 self.dialog = Dialog::None;
@@ -5061,6 +5586,10 @@ impl App {
 /// than doing nothing. Deliberately just images/PDF/audio/video/HTML —
 /// anything else (including plain text) stays as-is rather than risking
 /// guessing wrong about what the user wants to happen.
+/// A file as `App::reads_as_text` knows it — path, modification time and
+/// size — and whether the editor takes it.
+type TextCheck = ((PathBuf, Option<std::time::SystemTime>, u64), bool);
+
 const MEDIA_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "tiff", "tif", "ico", "pdf", "mp4", "mov",
     "mkv", "avi", "webm", "mp3", "wav", "flac", "ogg", "m4a", "html", "htm",
@@ -7282,7 +7811,7 @@ mod tests {
         let preview::PreviewContent::Text(lines) = settled_preview(&app) else {
             panic!("text");
         };
-        assert_eq!(*lines, ["{", "  \"name\": \"pc\"", "}"]);
+        assert_eq!(*lines.lines, ["{", "  \"name\": \"pc\"", "}"]);
         assert_eq!(
             preview::compressed_kind(&app.left),
             Some(crate::archive::Compressed::Xz)
@@ -7292,7 +7821,7 @@ mod tests {
         let preview::PreviewContent::Text(lines) = settled_preview(&app) else {
             panic!("text");
         };
-        assert_eq!(*lines, ["first member", "second member"]);
+        assert_eq!(*lines.lines, ["first member", "second member"]);
         // Find searches the text unpacked, all of it.
         assert!(app.ensure_preview_find());
         assert!(!app.preview_find.as_ref().unwrap().truncated);
@@ -7847,6 +8376,24 @@ mod tests {
             .unwrap();
     }
 
+    /// F4 from the quick view of a row's diff, then closing the editor:
+    /// the diff's quick view is back, as it is for a file entry.
+    #[test]
+    fn closing_the_editor_brings_back_the_quick_view_of_a_change() {
+        let (mut app, base) = app_in_repo("pc_test_changes_edit_back");
+        app.run_action(Action::GitChanges).unwrap();
+        select_change(&mut app, crate::git_diff::Group::Changes, "src/a.rs");
+        app.run_action(Action::View).unwrap();
+        assert!(app.quick_view);
+        app.run_action(Action::Edit).unwrap();
+        assert!(app.editor.is_some() && !app.quick_view);
+        app.run_action(Action::Close).unwrap();
+        assert!(app.editor.is_none());
+        assert!(app.left.in_changes());
+        assert!(app.quick_view, "back to the diff F4 replaced");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn ctrl_g_lists_the_changes_and_esc_goes_back_to_the_same_place() {
         let (mut app, base) = app_in_repo("pc_test_changes_toggle");
@@ -8097,6 +8644,8 @@ mod tests {
     fn f3_shows_the_diff_for_the_row_and_for_a_changed_file_in_the_listing() {
         use crate::git_diff::{DiffKind, Group};
         let (mut app, base) = app_in_repo("pc_test_changes_diff");
+        // Git's own view, its `+` lines what's checked here.
+        app.set_readable_diff(false);
         let request = |app: &App| {
             preview::diff_request(&app.left).map(|request| (request.kind, request.path))
         };
@@ -8125,6 +8674,7 @@ mod tests {
         match settled_preview(&app) {
             preview::PreviewContent::Diff(diff) => {
                 assert_eq!(diff.lines, ["new file: new.txt", "@@ -0,0 +1,1 @@", "+x"]);
+                assert_eq!((diff.added, diff.removed), (1, 0), "for the status line");
             }
             _ => panic!("not a diff"),
         }
@@ -8525,7 +9075,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The F-key tile with the quick view's keyboard for `key` ("F4").
+    /// The F-key tile with the quick view's keyboard for `key` ("F3").
     fn preview_tile(app: &App, key: &str) -> Option<(&'static str, bool)> {
         let fn_key = menu::FN_KEYS.iter().find(|k| k.key == key).unwrap();
         app.preview_fn_key(fn_key)
@@ -8544,46 +9094,93 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_file_shows_as_hex_and_f4_switches_it() {
+    fn file_open_is_enabled_where_enter_does_something() {
+        let (mut app, dir) = app_with_files(
+            "open_enabled",
+            &[
+                ("notes.txt", b"hello\n"),
+                ("a.bin", b"\0\x01\x02\0"),
+                ("photo.png", b"\x89PNG"),
+                ("data.json.xz", b"not really"),
+            ],
+        );
+        // A text file: Enter edits it.
+        select(&mut app, "notes.txt");
+        assert!(app.action_enabled(Action::Open));
+        // A binary file: Enter does nothing; neither does a single
+        // compressed file (a note only).
+        select(&mut app, "a.bin");
+        assert!(!app.action_enabled(Action::Open));
+        select(&mut app, "data.json.xz");
+        assert!(!app.action_enabled(Action::Open));
+        // A picture goes to the desktop's viewer; a directory is entered.
+        select(&mut app, "photo.png");
+        assert!(app.action_enabled(Action::Open));
+        select(&mut app, "sub");
+        assert!(app.action_enabled(Action::Open));
+
+        // The answer is remembered for the file as it was: once it's text
+        // (another size), Open follows.
+        select(&mut app, "a.bin");
+        assert!(!app.action_enabled(Action::Open));
+        std::fs::write(dir.join("a.bin"), "now text\n").unwrap();
+        assert!(app.action_enabled(Action::Open));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_binary_file_shows_as_hex_and_f3_switches_only_text() {
         let binary: Vec<u8> = (0..=255).cycle().take(1000).collect();
         let (mut app, dir) = hex_app("hex_auto", &[("a.bin", &binary), ("b.txt", b"hello\n")]);
         assert!(app.preview_shows_hex(), "binary: hex by itself");
-        assert_eq!(preview_tile(&app, "F4"), Some(("Text", true)));
+        // Its text would be garbage: F3 "Text" dimmed, and idle.
+        assert_eq!(preview_tile(&app, "F3"), Some(("Text", false)));
+        assert_eq!(preview_tile(&app, "F4"), None, "F4 edits, as ever");
         assert_eq!(preview_tile(&app, "F5"), Some(("Goto", true)));
         assert_eq!(app.menu_shortcut(Action::HexView), Some("[x]"));
+        assert!(!app.action_enabled(Action::HexView), "greyed for a binary");
         assert!(!app.preview_next_mode());
 
-        assert!(app.press_preview_fn_key(Some(Action::Edit)));
-        assert!(!app.preview_shows_hex());
-        assert_eq!(preview_tile(&app, "F4"), Some(("Hex", true)));
-        assert_eq!(preview_tile(&app, "F5"), None, "F5 is Copy again, dimmed");
-        assert!(!app.press_preview_fn_key(Some(Action::Copy)));
+        assert!(!app.press_preview_fn_key(Some(Action::Edit)));
+        assert!(app.press_preview_fn_key(Some(Action::View)), "taken, idle");
+        assert!(app.preview_shows_hex());
+        app.run_action(Action::HexView).unwrap();
+        assert!(app.preview_shows_hex());
+        assert_eq!(preview_tile(&app, "F3"), Some(("Text", false)));
+        assert_eq!(preview_tile(&app, "F5"), Some(("Goto", true)));
 
-        // Another file: as it comes again — a text file as text, and F4
+        // Another file: as it comes again — a text file as text, and F3
         // shows it as hex too.
         select(&mut app, "b.txt");
         app.sync_preview_scroll();
         assert!(!app.preview_shows_hex());
+        assert_eq!(preview_tile(&app, "F3"), Some(("Hex", true)));
+        assert_eq!(preview_tile(&app, "F5"), None, "F5 is Copy, dimmed");
+        assert!(!app.press_preview_fn_key(Some(Action::Copy)));
+        assert!(app.action_enabled(Action::HexView));
         app.run_action(Action::HexView).unwrap();
         assert!(app.preview_shows_hex());
         assert_eq!(app.menu_shortcut(Action::HexView), Some("[x]"));
+        assert_eq!(preview_tile(&app, "F3"), Some(("Text", true)));
         let data = preview::hex_source(app.active_pane_ref()).unwrap();
         assert_eq!(&data.bytes(0, 16).unwrap()[..], b"hello\n");
         select(&mut app, "a.bin");
         app.sync_preview_scroll();
         assert!(app.preview_shows_hex(), "back to automatic");
 
-        // Without the keyboard, F4 is Edit and F5 Copy as ever.
+        // Without the keyboard, F3 is View and F5 Copy as ever.
         app.preview_focus = false;
-        assert_eq!(preview_tile(&app, "F4"), None);
-        assert!(!app.press_preview_fn_key(Some(Action::Edit)));
+        assert_eq!(preview_tile(&app, "F3"), None);
+        assert!(!app.press_preview_fn_key(Some(Action::View)));
         assert!(app.preview_shows_hex());
         // A directory has no hex.
         app.preview_focus = true;
         select(&mut app, "sub");
         app.sync_preview_scroll();
         assert!(!app.preview_can_hex());
-        assert_eq!(preview_tile(&app, "F4"), None);
+        assert_eq!(preview_tile(&app, "F3"), Some(("Hex", false)), "dimmed");
+        assert!(app.press_preview_fn_key(Some(Action::View)), "taken, idle");
+        assert!(app.quick_view);
         assert!(!app.action_enabled(Action::HexView));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -8661,6 +9258,309 @@ mod tests {
         assert_eq!(app.preview_hex_top, 0x4000 - 10 * 8, "stays where it was");
         goto(&mut app, "zzz");
         assert!(app.error_dialog.take().unwrap().contains("not an offset"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opens Go to line with Ctrl+G's `request_goto_line` and answers it.
+    fn goto_line(app: &mut App, typed: &str) {
+        assert!(app.request_goto_line(), "no Go to line here");
+        let Dialog::TextInput {
+            kind: TextInputKind::GotoLine,
+            field,
+            ..
+        } = &mut app.dialog
+        else {
+            panic!("no Go to line dialog");
+        };
+        *field = TextField::new(typed.to_string());
+        app.confirm_dialog().unwrap();
+        assert!(matches!(app.dialog, Dialog::None));
+    }
+
+    #[test]
+    fn go_to_line_takes_a_line_and_a_column() {
+        assert_eq!(parse_goto_line(" 12 "), Ok(Some((12, None))));
+        assert_eq!(parse_goto_line("12:5"), Ok(Some((12, Some(5)))));
+        assert_eq!(parse_goto_line("0"), Ok(Some((1, None))));
+        assert_eq!(parse_goto_line(""), Ok(None));
+        assert!(parse_goto_line("x").is_err());
+        assert!(parse_goto_line("3:").is_err());
+    }
+
+    #[test]
+    fn go_to_line_in_the_quick_view_centres_a_line_off_screen() {
+        let text: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let (mut app, dir) = hex_app("goto_line_view", &[("a.txt", text.as_bytes())]);
+        assert!(!app.preview_shows_hex());
+        assert_eq!(
+            app.menu_shortcut(Action::GitChanges),
+            None,
+            "Ctrl+G is Go to line"
+        );
+        // On screen (ten rows): the view stays.
+        goto_line(&mut app, "5");
+        assert_eq!(app.preview_scroll, 0);
+        // Off it: in the middle; then on screen again, no move.
+        goto_line(&mut app, "20");
+        assert_eq!(app.preview_scroll, 14);
+        goto_line(&mut app, "23");
+        assert_eq!(app.preview_scroll, 14);
+        // Near the end: the last line at the bottom; past it, the same.
+        goto_line(&mut app, "48");
+        assert_eq!(app.preview_scroll, 40);
+        goto_line(&mut app, "999");
+        assert_eq!(app.preview_scroll, 40);
+        // Near the start: the first line at the top.
+        goto_line(&mut app, "3");
+        assert_eq!(app.preview_scroll, 0);
+        goto_line(&mut app, "x");
+        assert!(
+            app.error_dialog
+                .take()
+                .unwrap()
+                .contains("Not a line number")
+        );
+        // With the keys on the list, Ctrl+G is the Changes view's again.
+        app.preview_focus = false;
+        assert!(!app.request_goto_line());
+        assert_eq!(app.menu_shortcut(Action::GitChanges), Some("Ctrl+G"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn go_to_line_in_hex_asks_for_an_offset() {
+        let (mut app, dir) = hex_app("goto_line_hex", &[("a.bin", &[0u8; 64])]);
+        assert!(app.request_goto_line());
+        assert!(matches!(
+            app.dialog,
+            Dialog::TextInput {
+                kind: TextInputKind::Goto,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn go_to_line_in_the_editor_moves_its_cursor() {
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let (mut app, dir) = app_with_files("goto_line_editor", &[("a.txt", text.as_bytes())]);
+        select(&mut app, "a.txt");
+        app.run_action(Action::Edit).unwrap();
+        app.editor_key(KeyCode::Char('g'), KeyModifiers::CONTROL)
+            .unwrap();
+        assert!(matches!(
+            app.dialog,
+            Dialog::TextInput {
+                kind: TextInputKind::GotoLine,
+                ..
+            }
+        ));
+        app.dialog = Dialog::None;
+        goto_line(&mut app, "12:4");
+        assert_eq!(
+            app.editor.as_ref().unwrap().cursor(),
+            crate::editor::Pos::new(11, 3)
+        );
+        // Past a line's end, its end; past the text's, its last line.
+        goto_line(&mut app, "2:99");
+        assert_eq!(
+            app.editor.as_ref().unwrap().cursor(),
+            crate::editor::Pos::new(1, 6)
+        );
+        goto_line(&mut app, "999");
+        assert_eq!(
+            app.editor.as_ref().unwrap().cursor(),
+            crate::editor::Pos::new(29, 0)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ctrl_d_switches_a_diff_to_readable_for_the_session_only() {
+        use crate::git_diff::Group;
+        let config = own_settings_dir("readable_diff");
+        let (mut app, base) = app_in_repo("pc_test_readable_diff");
+        let text: String = (1..=10).map(|n| format!("l{n}\n")).collect();
+        std::fs::write(base.join("new.txt"), text).unwrap();
+        app.run_action(Action::GitChanges).unwrap();
+        app.quick_view = true;
+        app.preview_focus = true;
+        app.preview_visible_lines = 3;
+        app.preview_visible_width = 40;
+        // Set to git's own, the readable view being the default.
+        app.set_setting_value(SettingItem::ReadableDiffs, false);
+        select_change(&mut app, Group::Untracked, "new.txt");
+        app.sync_preview_scroll();
+        let shown = |app: &App| match settled_preview(app) {
+            preview::PreviewContent::Diff(diff) => diff.lines.clone(),
+            _ => panic!("not a diff"),
+        };
+        assert_eq!(
+            shown(&app)[..3],
+            ["new file: new.txt", "@@ -0,0 +1,10 @@", "+l1"]
+        );
+        // `+l4` at the top stays at the top.
+        app.preview_scroll = 5;
+        assert!(app.toggle_diff_view());
+        assert_eq!(
+            shown(&app)[..3],
+            ["\u{2500}\u{2500} line 1 \u{2500}\u{2500}", "l1", "l2"]
+        );
+        assert_eq!(shown(&app)[app.preview_scroll], "l4");
+        // Go to line there: the new file's line, off screen so in the
+        // middle of the three rows.
+        goto_line(&mut app, "7");
+        assert_eq!(shown(&app)[app.preview_scroll + 1], "l7");
+        // The setting, and what's saved, are as they were.
+        assert!(!app.readable_diffs);
+        app.persist_settings();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        assert!(saved.contains("readable_diffs=false"), "{saved}");
+        // Esc in Settings puts the switches back, but not the view.
+        app.run_action(Action::Settings).unwrap();
+        app.settings_cancel();
+        assert!(app.left.readable_diff);
+        assert!(app.toggle_diff_view());
+        assert_eq!(shown(&app)[0], "new file: new.txt");
+        // No diff shown: Ctrl+D does nothing.
+        app.quick_view = false;
+        assert!(!app.toggle_diff_view());
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The values of every setting but the preset and its group.
+    fn others(app: &App) -> Vec<bool> {
+        SettingItem::ALL
+            .iter()
+            .filter(|item| **item != SettingItem::InfoPreset && !item.in_info_preset_group())
+            .map(|item| app.setting_value(*item))
+            .collect()
+    }
+
+    #[test]
+    fn the_info_preset_switches_its_group_and_nothing_else() {
+        let config = own_settings_dir("info_preset");
+        let mut app = App::new().unwrap();
+        app.git_available = true;
+        let others_before = others(&app);
+        app.run_action(Action::Settings).unwrap();
+        // On top, selected first.
+        assert_eq!(SettingItem::ALL[0], SettingItem::InfoPreset);
+        assert!(matches!(app.dialog, Dialog::Settings { selected: 0, .. }));
+        let group = |app: &App| INFO_PRESET_GROUP.map(|(item, _)| app.setting_value(item));
+
+        app.settings_select_right();
+        assert_eq!(group(&app), [false, false, false, false, true]);
+        assert_eq!(app.info_preset(), Some(false));
+        assert!(app.left.readable_diff, "the view follows");
+        assert!(app.setting_disabled(SettingItem::ShadedGutter), "greyed");
+        app.settings_select_left();
+        assert_eq!(group(&app), [true, true, true, true, false]);
+        assert_eq!(app.info_preset(), Some(true));
+        assert!(!app.left.readable_diff);
+        assert!(!app.setting_disabled(SettingItem::ShadedGutter));
+        assert_eq!(others(&app), others_before, "nothing else moved");
+
+        // One member changed: neither end; Space from there goes to Full.
+        app.set_setting_value(SettingItem::PaneTotals, false);
+        assert_eq!(app.info_preset(), None);
+        assert!(!app.setting_value(SettingItem::InfoPreset));
+        app.settings_toggle_selected();
+        assert_eq!(app.info_preset(), Some(true));
+        app.settings_toggle_selected();
+        assert_eq!(app.info_preset(), Some(false));
+
+        // Saved: the group's own values, never the preset.
+        app.settings_save();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        for line in [
+            "column_headers=false",
+            "pane_totals=false",
+            "git_status=false",
+            "line_numbers=false",
+            "readable_diffs=true",
+        ] {
+            assert!(saved.lines().any(|l| l == line), "{line}\n{saved}");
+        }
+        assert!(!saved.contains("info_preset"), "{saved}");
+        let again = App::new().unwrap();
+        assert!(!again.column_headers && !again.pane_totals && again.readable_diffs);
+
+        // Esc puts the group back as it was when the dialog opened.
+        app.run_action(Action::Settings).unwrap();
+        app.settings_select_left();
+        assert_eq!(app.info_preset(), Some(true));
+        app.settings_cancel();
+        assert_eq!(group(&app), [false, false, false, false, true]);
+        assert!(app.left.readable_diff);
+        assert_eq!(others(&app), others_before);
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[test]
+    fn without_git_the_preset_leaves_git_status_alone() {
+        let mut app = App::new().unwrap();
+        app.git_available = false;
+        app.git_status = true;
+        app.run_action(Action::Settings).unwrap();
+        app.settings_select_right();
+        assert!(app.git_status, "can't be switched here");
+        assert_eq!(app.info_preset(), Some(false), "counted without it");
+        app.settings_cancel();
+    }
+
+    #[test]
+    fn line_numbers_and_the_diff_view_are_settings_kept() {
+        let config = own_settings_dir("line_numbers");
+        let mut app = App::new().unwrap();
+        // Off, and readable, by default.
+        assert!(!app.line_numbers);
+        assert!(app.readable_diffs);
+        assert!(app.left.readable_diff && app.right.readable_diff);
+        app.set_setting_value(SettingItem::LineNumbers, true);
+        app.set_setting_value(SettingItem::ReadableDiffs, false);
+        assert!(!app.left.readable_diff && !app.right.readable_diff);
+        // The thin line by default; shaded only with numbers to shade.
+        assert!(!app.shaded_gutter);
+        assert!(!app.setting_disabled(SettingItem::ShadedGutter));
+        app.set_setting_value(SettingItem::ShadedGutter, true);
+        app.persist_settings();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        assert!(saved.contains("line_numbers=true"), "{saved}");
+        assert!(saved.contains("shaded_line_numbers=true"), "{saved}");
+        assert!(saved.contains("readable_diffs=false"), "{saved}");
+        let mut again = App::new().unwrap();
+        assert!(again.line_numbers);
+        assert!(again.shaded_gutter);
+        again.line_numbers = false;
+        assert!(again.setting_disabled(SettingItem::ShadedGutter));
+        assert!(!again.readable_diffs);
+        assert!(!again.left.readable_diff && !again.right.readable_diff);
+        state::test_dir::set(None);
+        std::fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[test]
+    fn the_quick_view_numbers_text_only_with_the_setting() {
+        let text: String = (1..=120).map(|n| format!("{n}\n")).collect();
+        let (mut app, dir) = hex_app(
+            "gutter_view",
+            &[("a.txt", text.as_bytes()), ("b.bin", &[0u8; 8])],
+        );
+        assert_eq!(app.preview_line_gutter(40), 0, "off by default");
+        app.line_numbers = true;
+        assert_eq!(
+            app.preview_line_gutter(40),
+            5,
+            "three digits, a space, a line"
+        );
+        assert_eq!(app.preview_line_gutter(12), 0, "too narrow to bother");
+        select(&mut app, "b.bin");
+        assert_eq!(app.preview_line_gutter(40), 0, "hex has its offsets");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

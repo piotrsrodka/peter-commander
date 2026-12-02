@@ -456,19 +456,46 @@ pub enum LineClass {
     /// Ours ("Binary file differs", "No differences", a cut) or git's
     /// (`\ No newline at end of file`).
     Note,
+    /// In the readable view, where a hunk's header was: a thin line saying
+    /// where it starts, `── line 12 ── fn main() {`.
+    Separator,
 }
+
+/// Where a diff's line is in the file before and after: its line number on
+/// the old side (context and removed lines) and on the new side (context
+/// and added lines), counted from 1. Headers, notes and separators have
+/// neither.
+pub type LineNumbers = (Option<usize>, Option<usize>);
 
 /// A diff ready to show: its lines and what each one is.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiffText {
     pub lines: Vec<String>,
     pub classes: Vec<LineClass>,
+    /// Each line's numbers in the file, for Go to line: filled in by
+    /// `numbered` (and `readable`), empty till then.
+    pub numbers: Vec<LineNumbers>,
+    /// The readable view (see `readable`): no `+`/`-` column, no headers,
+    /// a separator for each hunk, coloured by background.
+    pub readable: bool,
+    /// Lines added and removed, for the quick view's status line: counted
+    /// by `numbered` (and kept by `readable`).
+    pub added: usize,
+    pub removed: usize,
+    /// Only the start of a bigger diff (see `DIFF_LIMIT`): the counts are
+    /// of that start.
+    pub cut: bool,
 }
 
 impl DiffText {
     fn push(&mut self, line: impl Into<String>, class: LineClass) {
         self.lines.push(line.into());
         self.classes.push(class);
+    }
+
+    fn push_numbered(&mut self, line: impl Into<String>, class: LineClass, numbers: LineNumbers) {
+        self.push(line, class);
+        self.numbers.push(numbers);
     }
 
     fn note(text: &str) -> Self {
@@ -545,9 +572,14 @@ pub fn parse_diff(bytes: &[u8], truncated: bool) -> DiffText {
             *class = LineClass::Note;
         }
     }
-    let mut diff = DiffText { lines, classes };
+    let mut diff = DiffText {
+        lines,
+        classes,
+        ..DiffText::default()
+    };
     if truncated {
         diff.push(CUT_NOTE, LineClass::Note);
+        diff.cut = true;
     }
     diff
 }
@@ -577,8 +609,211 @@ pub fn untracked_diff(path: &str, bytes: &[u8], truncated: bool) -> DiffText {
     }
     if truncated {
         diff.push(CUT_NOTE, LineClass::Note);
+        diff.cut = true;
     }
     diff
+}
+
+/// A hunk's header, `@@ -a,b +c,d @@ label`: where its old and new sides
+/// start, how many lines the new one has, and what follows (the function
+/// it's in, as git sees it). A count left out is 1; in a combined diff
+/// (`@@@ -a,b -c,d +e,f @@@`) the first parent's side is the old one.
+#[derive(Debug, PartialEq, Eq)]
+struct HunkHeader<'a> {
+    old_start: usize,
+    new_start: usize,
+    new_count: usize,
+    label: &'a str,
+}
+
+fn parse_hunk(line: &str) -> Option<HunkHeader<'_>> {
+    let ats = line.len() - line.trim_start_matches('@').len();
+    if ats < 2 {
+        return None;
+    }
+    let (ranges, label) = line[ats..].split_once(&line[..ats])?;
+    let range = |text: &str| -> Option<(usize, usize)> {
+        Some(match text.split_once(',') {
+            Some((start, count)) => (start.parse().ok()?, count.parse().ok()?),
+            None => (text.parse().ok()?, 1),
+        })
+    };
+    let (mut old, mut new) = (None, None);
+    for part in ranges.split_whitespace() {
+        if let Some(text) = part.strip_prefix('-') {
+            old = old.or(Some(range(text)?.0));
+        } else if let Some(text) = part.strip_prefix('+') {
+            new = Some(range(text)?);
+        }
+    }
+    let (new_start, new_count) = new?;
+    Some(HunkHeader {
+        old_start: old?,
+        new_start,
+        new_count,
+        label: label.trim(),
+    })
+}
+
+/// `diff` with each line's numbers in the file (see `LineNumbers`),
+/// counted on from its hunk's header.
+pub fn numbered(mut diff: DiffText) -> DiffText {
+    diff.added = diff
+        .classes
+        .iter()
+        .filter(|&&c| c == LineClass::Added)
+        .count();
+    diff.removed = diff
+        .classes
+        .iter()
+        .filter(|&&c| c == LineClass::Removed)
+        .count();
+    let (mut old, mut new) = (0, 0);
+    diff.numbers = diff
+        .lines
+        .iter()
+        .zip(&diff.classes)
+        .map(|(line, class)| match class {
+            LineClass::Hunk => {
+                if let Some(hunk) = parse_hunk(line) {
+                    (old, new) = (hunk.old_start, hunk.new_start);
+                }
+                (None, None)
+            }
+            LineClass::Context => {
+                (old, new) = (old + 1, new + 1);
+                (Some(old - 1), Some(new - 1))
+            }
+            LineClass::Added => {
+                new += 1;
+                (None, Some(new - 1))
+            }
+            LineClass::Removed => {
+                old += 1;
+                (Some(old - 1), None)
+            }
+            LineClass::FileHeader | LineClass::Note | LineClass::Separator => (None, None),
+        })
+        .collect();
+    diff
+}
+
+/// The thin line the readable view puts for a hunk starting at `line`.
+fn separator(line: usize, label: &str) -> String {
+    let rule = "\u{2500}\u{2500}";
+    if label.is_empty() {
+        format!("{rule} line {line} {rule}")
+    } else {
+        format!("{rule} line {line} {rule} {label}")
+    }
+}
+
+/// The readable view of `diff` (numbered first): each line without its
+/// `+`/`-` column (two in a combined diff), the file headers gone, and each
+/// hunk's header a separator, `── line 12 ── fn main() {`, at the new
+/// side's start (a deleted file's: the old side's). A file with no hunk
+/// and no note (a rename, a mode change) keeps its header's lines but
+/// `diff` and `index`, as notes, so it never shows as nothing.
+pub fn readable(diff: &DiffText) -> DiffText {
+    let mut out = DiffText {
+        readable: true,
+        added: diff.added,
+        removed: diff.removed,
+        cut: diff.cut,
+        ..DiffText::default()
+    };
+    // The current file's header, shown only if nothing else of it is.
+    let mut header: Vec<&str> = Vec::new();
+    let flush = |out: &mut DiffText, header: &mut Vec<&str>| {
+        for line in header.drain(..) {
+            if !line.starts_with("diff --") && !line.starts_with("index ") {
+                out.push_numbered(line, LineClass::Note, (None, None));
+            }
+        }
+    };
+    let mut columns = 1;
+    for (idx, (line, &class)) in diff.lines.iter().zip(&diff.classes).enumerate() {
+        let numbers = diff.numbers.get(idx).copied().unwrap_or_default();
+        match class {
+            LineClass::FileHeader => {
+                if line.starts_with("diff --") {
+                    flush(&mut out, &mut header);
+                    columns = if line.starts_with("diff --cc ") { 2 } else { 1 };
+                }
+                header.push(line);
+            }
+            LineClass::Hunk => {
+                header.clear();
+                let text = match parse_hunk(line) {
+                    Some(hunk) if hunk.new_count == 0 => separator(hunk.old_start, hunk.label),
+                    Some(hunk) => separator(hunk.new_start, hunk.label),
+                    None => line.clone(),
+                };
+                out.push_numbered(text, LineClass::Separator, (None, None));
+            }
+            LineClass::Added | LineClass::Removed | LineClass::Context => {
+                let cut = line
+                    .char_indices()
+                    .nth(columns)
+                    .map_or(line.len(), |(at, _)| at);
+                out.push_numbered(&line[cut..], class, numbers);
+            }
+            LineClass::Note | LineClass::Separator => {
+                header.clear();
+                out.push_numbered(line.as_str(), class, numbers);
+            }
+        }
+    }
+    flush(&mut out, &mut header);
+    out
+}
+
+/// How wide the line numbers' columns of `diff` (numbered) are: the digits
+/// of its largest old and new line number (at least two), 0 for a side it
+/// has none of.
+pub fn number_widths(diff: &DiffText) -> (usize, usize) {
+    let digits = |number: Option<usize>| number.map_or(0, crate::editor::number_digits);
+    let old = diff.numbers.iter().filter_map(|numbers| numbers.0).max();
+    let new = diff.numbers.iter().filter_map(|numbers| numbers.1).max();
+    (digits(old), digits(new))
+}
+
+/// Cells the line numbers' columns `widths` (see `number_widths`) take
+/// beside a diff: each column and a space after it, then a thin line —
+/// none with no numbers at all.
+pub fn gutter_cells(widths: (usize, usize)) -> usize {
+    let columns: usize = [widths.0, widths.1]
+        .iter()
+        .filter(|&&width| width > 0)
+        .map(|width| width + 1)
+        .sum();
+    if columns == 0 { 0 } else { columns + 1 }
+}
+
+/// The row Go to line `line` (from 1) lands on in `diff` (numbered): the
+/// one with that line of the new file, or else the nearest there is — in a
+/// deleted file's diff, of the old file. `None` with no numbered line.
+pub fn row_of_line(diff: &DiffText, line: usize) -> Option<usize> {
+    let has_new = diff.numbers.iter().any(|numbers| numbers.1.is_some());
+    diff.numbers
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &(old, new))| if has_new { new } else { old }.map(|at| (row, at)))
+        .min_by_key(|&(_, at)| at.abs_diff(line))
+        .map(|(row, _)| row)
+}
+
+/// The row of `diff` showing the line `numbers` stand for (from the other
+/// view of the same diff): the same line if it's there, or else the
+/// nearest one by line number.
+pub fn row_matching(diff: &DiffText, numbers: LineNumbers) -> Option<usize> {
+    if numbers == (None, None) {
+        return None;
+    }
+    if let Some(row) = diff.numbers.iter().position(|&at| at == numbers) {
+        return Some(row);
+    }
+    row_of_line(diff, numbers.1.or(numbers.0)?)
 }
 
 /// `file` (its first `DIFF_LIMIT` bytes) still has a line a merge
@@ -826,6 +1061,127 @@ index 1,2..0
                 Context
             ]
         );
+    }
+
+    #[test]
+    fn hunk_headers_give_their_starts_counts_and_label() {
+        let hunk =
+            |line| parse_hunk(line).map(|h| (h.old_start, h.new_start, h.new_count, h.label));
+        assert_eq!(
+            hunk("@@ -1,4 +2,5 @@ fn main() {"),
+            Some((1, 2, 5, "fn main() {"))
+        );
+        assert_eq!(hunk("@@ -3 +3 @@"), Some((3, 3, 1, "")));
+        assert_eq!(hunk("@@ -1,5 +0,0 @@"), Some((1, 0, 0, "")));
+        assert_eq!(hunk("@@@ -1,1 -4,1 +7,5 @@@ x"), Some((1, 7, 5, "x")));
+        assert_eq!(hunk("@@ nonsense @@"), None);
+        assert_eq!(hunk("@ -1 +1 @"), None);
+    }
+
+    /// The quick view's `+N −M`: counted once, the same in both views, and
+    /// a cut diff's marked as such.
+    #[test]
+    fn added_and_removed_lines_are_counted_in_both_views() {
+        let git = numbered(parse_diff(DIFF.as_bytes(), false));
+        assert_eq!((git.added, git.removed, git.cut), (2, 2, false));
+        let diff = readable(&git);
+        assert_eq!((diff.added, diff.removed, diff.cut), (2, 2, false));
+        let cut = numbered(parse_diff(DIFF.as_bytes(), true));
+        assert!(cut.cut && readable(&cut).cut);
+        let new = numbered(untracked_diff("a.txt", b"one\ntwo\nthree\n", false));
+        assert_eq!((new.added, new.removed, new.cut), (3, 0, false));
+        assert!(numbered(untracked_diff("a.txt", b"one\ntw", true)).cut);
+    }
+
+    #[test]
+    fn readable_drops_headers_and_columns_and_marks_hunks() {
+        let git = numbered(parse_diff(DIFF.as_bytes(), false));
+        let diff = readable(&git);
+        assert!(diff.readable);
+        use LineClass::*;
+        assert_eq!(
+            diff.lines,
+            vec![
+                "\u{2500}\u{2500} line 1 \u{2500}\u{2500} fn main() {",
+                "keep",
+                "-- a removed line that was \"-- a removed line\"",
+                "++ an added line that was \"++ an added line\"",
+                "old",
+                "new",
+                "\\ No newline at end of file",
+                "Binary file differs",
+            ]
+        );
+        assert_eq!(
+            diff.classes,
+            vec![
+                Separator, Context, Removed, Added, Removed, Added, Note, Note
+            ]
+        );
+        assert_eq!(diff.numbers.len(), diff.lines.len());
+        assert_eq!(diff.numbers[1], (Some(1), Some(1)));
+        assert_eq!(diff.numbers[3], (None, Some(2)));
+        assert_eq!(diff.numbers[4], (Some(3), None));
+    }
+
+    #[test]
+    fn readable_separators_of_a_deleted_file_and_a_combined_diff() {
+        let deleted = "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n\
+                       @@ -1,2 +0,0 @@\n-one\n-two\n";
+        let diff = readable(&numbered(parse_diff(deleted.as_bytes(), false)));
+        assert_eq!(
+            diff.lines,
+            lines("\u{2500}\u{2500} line 1 \u{2500}\u{2500}\none\ntwo")
+        );
+        // Go to line in a deleted file goes by the old file's lines.
+        assert_eq!(row_of_line(&diff, 2), Some(2));
+
+        let combined = "diff --cc f.rs\nindex 1,2..0\n--- a/f.rs\n+++ b/f.rs\n\
+                        @@@ -1,1 -1,1 +4,3 @@@\n++<<<<<<< HEAD\n +ours\n- theirs\n  both\n";
+        let diff = readable(&numbered(parse_diff(combined.as_bytes(), false)));
+        assert_eq!(
+            diff.lines,
+            lines("\u{2500}\u{2500} line 4 \u{2500}\u{2500}\n<<<<<<< HEAD\nours\ntheirs\nboth")
+        );
+    }
+
+    #[test]
+    fn a_readable_rename_or_mode_change_keeps_its_header() {
+        let rename = "diff --git a/old.rs b/new.rs\nsimilarity index 100%\n\
+                      rename from old.rs\nrename to new.rs\n";
+        let diff = readable(&numbered(parse_diff(rename.as_bytes(), false)));
+        assert_eq!(
+            diff.lines,
+            lines("similarity index 100%\nrename from old.rs\nrename to new.rs")
+        );
+        assert!(diff.classes.iter().all(|class| *class == LineClass::Note));
+        // An untracked file's "new file:" header goes, as git's do.
+        let new = readable(&numbered(untracked_diff("n.txt", b"a\nb\n", false)));
+        assert_eq!(
+            new.lines,
+            lines("\u{2500}\u{2500} line 1 \u{2500}\u{2500}\na\nb")
+        );
+    }
+
+    #[test]
+    fn go_to_line_finds_the_new_files_line_or_the_nearest() {
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -10,3 +10,3 @@\n a\n-b\n+B\n c\n\
+                    @@ -40,1 +40,2 @@\n d\n+e\n";
+        let git = numbered(parse_diff(text.as_bytes(), false));
+        // Git's own view: the hunk header is row 3, `a` (line 10) row 4.
+        assert_eq!(row_of_line(&git, 10), Some(4));
+        assert_eq!(row_of_line(&git, 11), Some(6));
+        assert_eq!(row_of_line(&git, 1), Some(4));
+        assert_eq!(row_of_line(&git, 41), Some(10));
+        assert_eq!(row_of_line(&git, 9999), Some(10));
+        let view = readable(&git);
+        assert_eq!(row_of_line(&view, 10), Some(1));
+        assert_eq!(row_of_line(&view, 41), Some(7));
+        // The same line in the other view, for Ctrl+D keeping its place.
+        assert_eq!(row_matching(&view, git.numbers[5]), Some(2));
+        assert_eq!(row_matching(&git, view.numbers[6]), Some(9));
+        assert_eq!(row_matching(&git, (None, None)), None);
+        assert_eq!(row_of_line(&DiffText::note("No differences"), 3), None);
     }
 
     #[test]
