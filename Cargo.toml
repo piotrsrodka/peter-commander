@@ -54,3 +54,13 @@ libc = "0.2.190"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# For trying the app out while working on it: optimised like a release,
+# but without the fat LTO and single codegen unit that make release
+# builds slow. `cargo run --profile dev-fast`.
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
