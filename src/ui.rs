@@ -3514,7 +3514,17 @@ fn draw_pane(
     *list_state.offset_mut() = list_state.offset().min(max_offset);
 
     let count = list.len();
-    frame.render_stateful_widget(list, list_area, list_state);
+    if let Some(top) = pane.wheel_top {
+        // Scrolled by the wheel: drawn from there, without the selection
+        // that would scroll it back to the cursor (its highlight is in the
+        // items anyway). Kept in `list_state`, so the next key scrolls on
+        // from here.
+        *list_state.offset_mut() = top.min(max_offset);
+        let mut shown = ListState::default().with_offset(list_state.offset());
+        frame.render_stateful_widget(list, list_area, &mut shown);
+    } else {
+        frame.render_stateful_widget(list, list_area, list_state);
+    }
     // Read after drawing: `List` scrolls to keep the cursor in sight.
     let first = list_state.offset();
     let targets = (first..first + usize::from(list_area.height))
@@ -3575,6 +3585,8 @@ fn draw_pane(
         targets,
         headers,
         title: title_rect(area, &title),
+        offset: first,
+        max_offset,
     }
 }
 
@@ -3974,7 +3986,10 @@ fn draw_changes_pane(
     // sight above the group's first row.
     let height = usize::from(list_area.height);
     let mut offset = offset_cell.get();
-    if let Some(at) = cursor_line {
+    if let Some(top) = pane.wheel_top {
+        // Scrolled by the wheel: shown from there, cursor or not.
+        offset = top;
+    } else if let Some(at) = cursor_line {
         let top = if header_above_cursor { at - 1 } else { at };
         if top < offset {
             offset = top;
@@ -3982,7 +3997,8 @@ fn draw_changes_pane(
             offset = at + 1 - height;
         }
     }
-    offset = offset.min(lines.len().saturating_sub(height));
+    let max_offset = lines.len().saturating_sub(height);
+    offset = offset.min(max_offset);
     offset_cell.set(offset);
     let shown: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
     frame.render_widget(Paragraph::new(shown), list_area);
@@ -4003,6 +4019,8 @@ fn draw_changes_pane(
         targets,
         headers: Vec::new(),
         title: title_rect(area, &shown_title),
+        offset,
+        max_offset,
     }
 }
 

@@ -875,8 +875,8 @@ fn side_at(app: &App, column: u16, row: u16) -> Option<app::Side> {
     }
 }
 
-/// Mouse support: wheel scrolls a pane (or the quick-view preview, if that's
-/// what's showing under the pointer) by exactly one row per notch,
+/// Mouse support: the wheel scrolls the list under it (or the quick-view
+/// preview, if that's what's showing there) without moving its cursor,
 /// clicking an F-key bar tile does whatever pressing that key would do and
 /// clicking a pane works its rows and headers (see `click_pane`).
 /// With a dialog or help open, only a click on the dialog does something
@@ -888,6 +888,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
     // the click may well bring the next.
     if matches!(mouse.kind, MouseEventKind::Down(_)) {
         app.flash = None;
+    }
+    // A left click brings scrolled lists back to following their cursors
+    // (a right one only marks, in the view as it is).
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        app.end_wheel_scroll();
     }
     if app.error_dialog.is_some()
         || app.job_visible
@@ -921,37 +926,27 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
                 app.menu_wheel(mouse.kind == MouseEventKind::ScrollDown);
             }
         }
-        // Only the active pane has a visible highlight, so scrolling the
-        // inactive one would move its selection with no visible feedback.
+        // The wheel scrolls what's under it — the quick view, or a list
+        // (either pane's) without its cursor — and leaves the keyboard and
+        // the active pane as they are.
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             if app.debounced_scroll() {
                 return Ok(());
             }
             if let Some(side) = side_at(app, mouse.column, mouse.row) {
-                // The active side always shows the file list (whether or
-                // not quick_view is on); when quick_view is on, the other
-                // side shows the preview instead of a second list.
-                let is_preview_side = app.quick_view && side != app.active;
-                let is_list_side = side == app.active;
-                let scroll_up = mouse.kind == MouseEventKind::ScrollUp;
-                // Text scrolls faster per notch than the file list — 1 row
-                // per click feels sluggish for reading, matching the usual
-                // "a few lines per wheel click" convention.
-                const WHEEL_PREVIEW_LINES: usize = 3;
-                match (is_preview_side, is_list_side, scroll_up) {
-                    (true, _, true) => {
-                        for _ in 0..WHEEL_PREVIEW_LINES {
+                // With the quick view on, the side other than the active
+                // one shows it instead of a second list.
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if app.quick_view && side != app.active {
+                    for _ in 0..app::WHEEL_LINES {
+                        if down {
+                            app.scroll_preview_down();
+                        } else {
                             app.scroll_preview_up();
                         }
                     }
-                    (true, _, false) => {
-                        for _ in 0..WHEEL_PREVIEW_LINES {
-                            app.scroll_preview_down();
-                        }
-                    }
-                    (false, true, true) => app.pane_mut(side).move_up(),
-                    (false, true, false) => app.pane_mut(side).move_down(),
-                    (false, false, _) => {}
+                } else {
+                    app.wheel_pane(side, down);
                 }
             }
         }
@@ -1134,11 +1129,11 @@ fn handle_editor_mouse(app: &mut App, mouse: MouseEvent) -> Result<bool> {
             if app.debounced_scroll() {
                 return Ok(true);
             }
-            const WHEEL_EDITOR_ROWS: isize = 3;
+            let rows = app::WHEEL_LINES as isize;
             let rows = if mouse.kind == MouseEventKind::ScrollUp {
-                -WHEEL_EDITOR_ROWS
+                -rows
             } else {
-                WHEEL_EDITOR_ROWS
+                rows
             };
             if let Some(editor) = &mut app.editor {
                 editor.scroll_view(rows);
@@ -1398,6 +1393,8 @@ fn first_pasted_line(text: &str) -> (String, usize) {
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
     // A flash message goes with the next key, as it does with a click.
     app.flash = None;
+    // Lists scrolled by the wheel go back to following their cursors.
+    app.end_wheel_scroll();
     if app.error_dialog.is_some() {
         app.error_dialog = None;
         return Ok(());

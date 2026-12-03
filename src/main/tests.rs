@@ -1585,7 +1585,7 @@ fn the_mouse_gives_the_keyboard_to_what_it_clicks() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     mouse(&mut app, MouseEventKind::ScrollDown, 5, 5);
     assert!(app.list_focus);
-    assert_eq!(app.left.selected, before + 1);
+    assert_eq!(app.left.selected, before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2649,6 +2649,185 @@ fn a_click_on_the_quick_view_gives_it_the_keyboard_and_nothing_else() {
     click_row(&mut app, app::Side::Left, f01, MouseButton::Left);
     assert!(!app.preview_focus);
     assert_eq!(app.left.selected, f01);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One notch of the wheel over `side`'s rows (past the debounce), then a
+/// fresh frame; says where the rows start now and how far they can go.
+fn wheel_pane(app: &mut App, side: app::Side, down: bool) -> (usize, usize) {
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let rows = app.pane_hits(side).rows;
+    let kind = if down {
+        MouseEventKind::ScrollDown
+    } else {
+        MouseEventKind::ScrollUp
+    };
+    mouse(app, kind, rows.x + 2, rows.y + rows.height / 2);
+    draw_screen(app);
+    let hits = app.pane_hits(side);
+    (hits.offset, hits.max_offset)
+}
+
+/// Whether the last frame shows entry `idx` of `side`'s list.
+fn shows(app: &App, side: app::Side, idx: usize) -> bool {
+    app.pane_hits(side).targets.contains(&Some(idx))
+}
+
+/// The wheel scrolls the list under it, the active one or the other,
+/// `WHEEL_LINES` a notch and no further than its ends, leaving the cursor,
+/// the active pane and the keyboard alone; a click picks what's shown, and
+/// the next key brings the cursor back into sight.
+#[test]
+fn the_wheel_scrolls_a_list_and_leaves_the_cursor_and_the_keyboard() {
+    let (mut app, dir) = app_on_a_long_list("wheel_list");
+    let (left, right) = (app::Side::Left, app::Side::Right);
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).offset, 0);
+
+    let (offset, max) = wheel_pane(&mut app, left, true);
+    assert_eq!(offset, app::WHEEL_LINES);
+    assert_eq!(app.left.selected, 0);
+    assert!(!shows(&app, left, 0));
+    assert_eq!(app.active, left);
+    // The other pane: scrolled too, still not the active one.
+    let right_selected = app.right.selected;
+    assert_eq!(wheel_pane(&mut app, right, true).0, app::WHEEL_LINES);
+    assert_eq!(app.active, left);
+    assert_eq!(app.right.selected, right_selected);
+    assert_eq!(app.pane_hits(left).offset, app::WHEEL_LINES);
+
+    // Held to the ends.
+    assert!(max > app::WHEEL_LINES);
+    for _ in 0..max {
+        wheel_pane(&mut app, left, true);
+    }
+    assert_eq!(app.pane_hits(left).offset, max);
+    for _ in 0..max {
+        wheel_pane(&mut app, left, false);
+    }
+    assert_eq!(app.pane_hits(left).offset, 0);
+
+    // A key: Home on a cursor already there brings it back into sight.
+    for _ in 0..3 {
+        wheel_pane(&mut app, left, true);
+    }
+    assert!(!shows(&app, left, 0));
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    assert!(shows(&app, left, 0));
+    assert_eq!(app.pane_hits(left).offset, 0);
+    // So does Down, the view moving only as far as it needs.
+    wheel_pane(&mut app, left, true);
+    wheel_pane(&mut app, left, true);
+    press(&mut app, KeyCode::Down);
+    draw_screen(&mut app);
+    assert_eq!(app.left.selected, 1);
+    assert_eq!(app.pane_hits(left).offset, 1);
+
+    // A click after the wheel picks the row it lands on, and the view
+    // stays where it is.
+    let (offset, _) = wheel_pane(&mut app, left, true);
+    let lowest = app.pane_hits(left).targets.iter().flatten().max().copied();
+    let lowest = lowest.unwrap();
+    assert!(lowest >= offset + app::WHEEL_LINES);
+    let name = app.left.entries[lowest].name.clone();
+    assert!(click_row(&mut app, left, lowest, MouseButton::Left).contains(&name));
+    assert_eq!(app.left.selected, lowest);
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).offset, offset);
+    // On the other pane's: that pane is the active one then.
+    let (_, max) = wheel_pane(&mut app, right, true);
+    let last = app.right.entries.len() - 1;
+    for _ in 0..max {
+        wheel_pane(&mut app, right, true);
+    }
+    let name = app.right.entries[last].name.clone();
+    assert!(click_row(&mut app, right, last, MouseButton::Left).contains(&name));
+    assert_eq!((app.active, app.right.selected), (right, last));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In the tree, beside the editor and over the quick view: the wheel
+/// scrolls the list under it without the cursor, the quick view as before.
+#[test]
+fn the_wheel_scrolls_the_tree_the_list_beside_the_editor_and_the_quick_view() {
+    let (mut app, dir) = app_on_a_long_list("wheel_tree");
+    let left = app::Side::Left;
+    app.left.set_tree(true).unwrap();
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    assert_eq!(wheel_pane(&mut app, left, true).0, app::WHEEL_LINES);
+    assert_eq!(app.left.selected, 0);
+    press(&mut app, KeyCode::Up);
+    draw_screen(&mut app);
+    assert!(shows(&app, left, 0));
+
+    // The quick view on the right scrolls; the list stays as it is.
+    press(&mut app, KeyCode::F(3));
+    draw_screen(&mut app);
+    wheel_pane(&mut app, app::Side::Right, true);
+    assert_eq!(app.pane_hits(left).offset, 0);
+    assert_eq!(app.active, left);
+    assert!(!app.preview_focus);
+    press(&mut app, KeyCode::F(3));
+    assert!(!app.quick_view);
+
+    // Beside the editor, with the editor's keyboard.
+    app.left.select_name("a.txt");
+    app.run_action(Action::Edit).unwrap();
+    assert!(app.editor.is_some() && !app.list_focus);
+    draw_screen(&mut app);
+    let selected = app.left.selected;
+    assert_eq!(wheel_pane(&mut app, left, true).0, app::WHEEL_LINES);
+    assert_eq!(app.left.selected, selected);
+    assert!(app.editor.is_some() && !app.list_focus);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The Changes view scrolls under the wheel as a listing does, headers
+/// and all, the cursor staying on its row until a key or a click.
+#[test]
+fn the_wheel_scrolls_the_changes_view() {
+    let (mut app, dir) = app_on_a_file("wheel_changes", "x\n", false);
+    let mut raw = b"# branch.oid abc\0# branch.head master\0".to_vec();
+    for n in 0..30 {
+        raw.extend_from_slice(format!("? n{n:02}.txt\0").as_bytes());
+    }
+    let mut status = crate::git::parse_status(&raw);
+    status.root = dir.clone();
+    app.left.git.set_view(&dir, status, "");
+    app.left.open_changes();
+    let left = app::Side::Left;
+    let selected = |app: &App| app.left.changes.as_ref().unwrap().selected;
+    draw_screen(&mut app);
+    assert_eq!(selected(&app), 0);
+    assert!(shows(&app, left, 0));
+
+    let (offset, max) = wheel_pane(&mut app, left, true);
+    assert_eq!(offset, app::WHEEL_LINES);
+    assert_eq!(selected(&app), 0);
+    assert!(!shows(&app, left, 0));
+    for _ in 0..max {
+        wheel_pane(&mut app, left, true);
+    }
+    assert_eq!(app.pane_hits(left).offset, max);
+    assert!(shows(&app, left, 29));
+    assert_eq!(selected(&app), 0);
+
+    // A click picks the row shown.
+    assert!(click_row(&mut app, left, 25, MouseButton::Left).contains("n25.txt"));
+    assert_eq!(selected(&app), 25);
+    // A key brings the cursor back, its header with it.
+    wheel_pane(&mut app, left, false);
+    for _ in 0..max {
+        wheel_pane(&mut app, left, false);
+    }
+    assert!(!shows(&app, left, 25));
+    press(&mut app, KeyCode::Down);
+    draw_screen(&mut app);
+    assert_eq!(selected(&app), 26);
+    assert!(shows(&app, left, 26));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

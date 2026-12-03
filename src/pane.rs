@@ -638,6 +638,12 @@ pub struct Pane {
     /// diff to the file itself (Text or Hex): see `preview::diff_request`.
     /// Back to the diff on another file; kept the same in both panes.
     pub show_file: bool,
+    /// The first row shown while the wheel has scrolled the list (or the
+    /// Changes view) away from its cursor, which may be out of sight then;
+    /// `None` for following the cursor as usual. The next key or click
+    /// clears it (see `App::end_wheel_scroll`), and the view goes on from
+    /// where the wheel left it to bring the cursor back.
+    pub wheel_top: Option<usize>,
 }
 
 /// What changes when a directory's contents do — its modification time —
@@ -690,6 +696,7 @@ impl Pane {
             left_changes: None,
             readable_diff: true,
             show_file: false,
+            wheel_top: None,
         };
         pane.reload()?;
         Ok(pane)
@@ -717,6 +724,7 @@ impl Pane {
             left_changes: None,
             readable_diff: true,
             show_file: false,
+            wheel_top: None,
         }
     }
 

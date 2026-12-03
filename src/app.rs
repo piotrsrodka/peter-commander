@@ -82,6 +82,10 @@ pub enum DialogHit {
 /// for a group header or a note in the Changes view, and past the end), the
 /// column headers with the sort each picks and the path in its title. Empty
 /// for a pane showing the quick view or the editor instead.
+/// Rows (or lines) one notch of the mouse wheel scrolls a list, the quick
+/// view or the editor by.
+pub const WHEEL_LINES: usize = 3;
+
 #[derive(Debug, Clone, Default)]
 pub struct PaneHits {
     pub rows: Rect,
@@ -91,6 +95,10 @@ pub struct PaneHits {
     pub headers: Vec<(Rect, SortKey)>,
     /// The path in the top border, where a click copies it.
     pub title: Rect,
+    /// The first row shown, and the furthest down that can be: where the
+    /// wheel scrolls from and how far (see `App::wheel_pane`).
+    pub offset: usize,
+    pub max_offset: usize,
 }
 
 impl PaneHits {
@@ -1228,6 +1236,32 @@ impl App {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
         }
+    }
+
+    /// The wheel over `side`'s list (or Changes view): scrolls it
+    /// `WHEEL_LINES` rows, held to its ends, leaving the cursor, the active
+    /// pane and the keyboard where they are — the cursor may go out of
+    /// sight until the next key brings it back (see `Pane::wheel_top`).
+    pub fn wheel_pane(&mut self, side: Side, down: bool) {
+        let hits = self.pane_hits(side);
+        if hits.rows.height == 0 {
+            return;
+        }
+        let (offset, max_offset) = (hits.offset, hits.max_offset);
+        let pane = self.pane_mut(side);
+        let top = pane.wheel_top.unwrap_or(offset).min(max_offset);
+        pane.wheel_top = Some(if down {
+            (top + WHEEL_LINES).min(max_offset)
+        } else {
+            top.saturating_sub(WHEEL_LINES)
+        });
+    }
+
+    /// A key or a click: both lists follow their cursors again, from where
+    /// the wheel left them.
+    pub fn end_wheel_scroll(&mut self) {
+        self.left.wheel_top = None;
+        self.right.wheel_top = None;
     }
 
     /// Where `side`'s rows and headers went in the last drawn frame.
