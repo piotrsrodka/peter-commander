@@ -30,7 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -56,12 +56,70 @@ use editor::Editor;
 use menu::{Action, FN_KEYS};
 
 fn restore_terminal() {
+    reset_pointer();
     let _ = io::stdout().execute(DisableBracketedPaste);
     let _ = disable_raw_mode();
     let _ = io::stdout().execute(DisableMouseCapture);
     let _ = io::stdout().execute(LeaveAlternateScreen);
     // Hidden while drawing; on a panic nothing else would show it again.
     let _ = io::stdout().execute(crossterm::cursor::Show);
+}
+
+/// The mouse pointer's shape over what's under it (see `pointer_shape`),
+/// as the terminal is asked for it by OSC 22 with the CSS cursor names;
+/// a terminal that doesn't know it ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pointer {
+    /// The arrow: nothing to click, or a file row.
+    Default,
+    /// The hand: a button, a menu, a header, a path that copies.
+    Hand,
+    /// The divider between the panes, to drag.
+    ColResize,
+    /// Text a click places the cursor in: the editor's, the command line's.
+    Text,
+}
+
+impl Pointer {
+    fn name(self) -> &'static str {
+        match self {
+            Pointer::Default => "default",
+            Pointer::Hand => "pointer",
+            Pointer::ColResize => "ew-resize",
+            Pointer::Text => "text",
+        }
+    }
+}
+
+/// The shape last asked of the terminal, as `Pointer as u8 + 1`; 0 while
+/// it's the terminal's own (never asked, or given back). Global, so that
+/// `restore_terminal` — the panic hook's too — gives it back only if it
+/// was ever taken.
+static POINTER_SHOWN: AtomicU8 = AtomicU8::new(0);
+
+/// Asks the terminal for `shape`, unless that's what it shows already.
+/// Best-effort, as the terminal may not even know the sequence.
+fn show_pointer(shape: Pointer) {
+    let code = shape as u8 + 1;
+    if POINTER_SHOWN.swap(code, Ordering::Relaxed) != code {
+        write_pointer(shape.name());
+    }
+}
+
+/// Gives the pointer back to the terminal (an empty name: its own shape,
+/// which isn't always the arrow — over a shell, the text one), if it was
+/// ever asked for another.
+fn reset_pointer() {
+    if POINTER_SHOWN.swap(0, Ordering::Relaxed) != 0 {
+        write_pointer("");
+    }
+}
+
+fn write_pointer(name: &str) {
+    use io::Write as _;
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]22;{name}\x1b\\");
+    let _ = stdout.flush();
 }
 
 /// What the command line asks for, before any terminal setup.
@@ -405,6 +463,12 @@ fn run(
     // applied the moment it happens, not just at the next TUI suspend.
     let mut mouse_capture_applied = mouse_capture_enabled;
     let console = linux_console::Console::detect();
+    // Where the mouse was last reported, to shape the pointer by what's
+    // under it after each frame — a dialog may open under a still mouse.
+    let mut mouse_at: Option<Position> = None;
+    // The Linux console would print OSC 22 rather than ignore it, and the
+    // Windows console has no use for it.
+    let shapes_pointer = cfg!(unix) && console.is_none();
 
     while !app.should_quit && !should_exit.load(Ordering::Relaxed) {
         if app.mouse_capture != mouse_capture_applied {
@@ -455,6 +519,11 @@ fn run(
         }
         drawn?;
 
+        match mouse_at.filter(|_| shapes_pointer && app.mouse_capture) {
+            Some(pos) => show_pointer(pointer_shape(&app, pos)),
+            None => reset_pointer(),
+        }
+
         // Redraw more often while a Copy/Move is running, so its progress
         // bar moves smoothly,
         // and a picture being prepared shows up as soon as it's ready.
@@ -479,7 +548,10 @@ fn run(
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut app, key.code, key.modifiers)?;
                 }
-                Event::Mouse(mouse) => handle_mouse(&mut app, mouse)?,
+                Event::Mouse(mouse) => {
+                    mouse_at = Some(Position::new(mouse.column, mouse.row));
+                    handle_mouse(&mut app, mouse)?;
+                }
                 Event::Paste(text) => handle_paste(&mut app, &text),
                 _ => {}
             }
@@ -493,6 +565,9 @@ fn run(
 
         if let Some(request) = app.external_request.take() {
             run_external(terminal, request, &mut app, should_exit)?;
+            // The pointer went back to the terminal's; where the mouse is
+            // now is anyone's guess until it moves.
+            mouse_at = None;
             // The suspend/resume path below re-applies mouse capture to
             // match `app.mouse_capture` on its own; keep this in sync so
             // the check above doesn't redundantly re-toggle it.
@@ -532,6 +607,7 @@ fn set_mouse_capture(enabled: bool) -> Result<()> {
             .execute(EnableMouseCapture)
             .context("EnableMouseCapture")?;
     } else {
+        reset_pointer();
         // Best-effort, like restore_terminal()'s disable: on Windows,
         // crossterm errors ("Initial console modes not set") disabling
         // mouse capture that was never enabled in this session (e.g.
@@ -837,6 +913,7 @@ fn reveal_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &
     // Best-effort, like set_mouse_capture()'s disable branch: on Windows,
     // crossterm errors disabling mouse capture that was never enabled in
     // this session, which isn't fatal — it's already off either way.
+    reset_pointer();
     let _ = io::stdout().execute(DisableMouseCapture);
     io::stdout()
         .execute(LeaveAlternateScreen)
@@ -959,6 +1036,77 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// The pointer's shape at `pos`, by what a click there would do — in the
+/// same order `handle_mouse` looks: the divider while it's dragged; with a
+/// dialog open only its buttons, fields and switches; the menu bar and the
+/// open menu's enabled items; the divider; the editor's text and the
+/// command line's (text), the editor's title path; the F-key bar; a pane's
+/// column headers and title path, or the quick view's. File rows keep the
+/// arrow: they're the list, not buttons.
+fn pointer_shape(app: &App, pos: Position) -> Pointer {
+    let on = |rect: &ratatui::layout::Rect| rect.contains(pos);
+    let hand_if = |hit: bool| if hit { Pointer::Hand } else { Pointer::Default };
+    if app.split_drag.is_some() {
+        return Pointer::ColResize;
+    }
+    if app.error_dialog.is_some()
+        || app.job_visible
+        || app.archive_load.is_some()
+        || app.help_open
+        || app.logs_open
+        || app.about_open
+        || app.dialog_is_settings()
+        || !matches!(app.dialog, Dialog::None)
+    {
+        return match app.dialog_tiles.iter().find(|(rect, _)| on(rect)) {
+            // Typed into, like the editor.
+            Some((_, DialogHit::Field)) => Pointer::Text,
+            Some(_) => Pointer::Hand,
+            None => Pointer::Default,
+        };
+    }
+    if app.menu_bar_tiles.iter().any(|(rect, _)| on(rect)) {
+        return Pointer::Hand;
+    }
+    if app.menu_open {
+        let items = app.menu_bar()[app.menu_category].items;
+        return hand_if(app.menu_item_tiles.iter().any(|&(rect, idx)| {
+            on(&rect)
+                && items
+                    .get(idx)
+                    .is_some_and(|&action| app.action_enabled(action))
+        }));
+    }
+    if on(&app.split_handle) {
+        return Pointer::ColResize;
+    }
+    if app.editor.is_some() {
+        if on(&app.editor_text_area) {
+            return Pointer::Text;
+        }
+        if on(&app.editor_title) {
+            return Pointer::Hand;
+        }
+    }
+    if app.fn_key_tiles.iter().any(|(rect, _)| on(rect)) {
+        return Pointer::Hand;
+    }
+    if let Some((area, _)) = app.command_line_hit
+        && on(&area)
+        && app.command_line_has_keyboard()
+    {
+        return Pointer::Text;
+    }
+    let Some(side) = side_at(app, pos.x, pos.y) else {
+        return Pointer::Default;
+    };
+    if app.quick_view && side != app.active {
+        return hand_if(on(&app.preview_title));
+    }
+    let hits = app.pane_hits(side);
+    hand_if(on(&hits.title) || hits.headers.iter().any(|(rect, _)| on(rect)))
 }
 
 /// The divider between the two sides (see `App::split_handle`): a press on

@@ -3550,3 +3550,121 @@ fn nested_rows_in_the_tree_get_their_git_markers() {
     assert!(row("Cargo.t").contains("\u{2026}  \u{2502}"), "{screen:#?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The pointer by what's under it, on a drawn screen: the hand on what
+/// works like a button, the arrow on file rows and the rest, the divider's
+/// shape on the divider (and anywhere while it's dragged), the text one on
+/// the command line's typed text and the editor's.
+#[test]
+fn the_pointer_takes_the_shape_of_what_is_under_it() {
+    let (mut app, dir) = app_on_a_file("pointer_shape", "x\n", false);
+    app.column_headers = true;
+    type_text(&mut app, "echo");
+    draw_screen(&mut app);
+    let at =
+        |app: &App, rect: ratatui::layout::Rect| pointer_shape(app, Position::new(rect.x, rect.y));
+    let hits = app.pane_hits(app::Side::Left).clone();
+    assert!(!hits.headers.is_empty());
+    for (rect, _) in &hits.headers {
+        assert_eq!(at(&app, *rect), Pointer::Hand);
+    }
+    assert_eq!(at(&app, hits.title), Pointer::Hand);
+    assert_eq!(at(&app, hits.rows), Pointer::Default);
+    let (tile, _) = app.fn_key_tiles[0];
+    assert_eq!(at(&app, tile), Pointer::Hand);
+    let (bar, _) = app.menu_bar_tiles[0];
+    assert_eq!(at(&app, bar), Pointer::Hand);
+    assert_eq!(at(&app, app.split_handle), Pointer::ColResize);
+    let (line, _) = app.command_line_hit.expect("typed text drawn");
+    assert_eq!(at(&app, line), Pointer::Text);
+    // Held, the divider keeps its shape wherever the mouse goes.
+    app.split_drag = Some(0);
+    assert_eq!(at(&app, hits.rows), Pointer::ColResize);
+    app.split_drag = None;
+
+    // A dialog: its buttons take the hand, nothing else anything.
+    app.run_action(Action::Quit).unwrap();
+    let terminal = draw_screen(&mut app);
+    let (quit, _) = dialog_tile(&app, &terminal, DialogHit::Button(0));
+    assert_eq!(at(&app, quit), Pointer::Hand);
+    assert_eq!(at(&app, hits.title), Pointer::Default);
+    assert_eq!(at(&app, tile), Pointer::Default);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_pointer_over_the_editor_is_the_text_one_and_its_path_a_hand() {
+    let (mut app, dir) = app_on_a_file("pointer_editor", "hello\n", true);
+    draw_screen(&mut app);
+    let text = app.editor_text_area;
+    assert_eq!(
+        pointer_shape(&app, Position::new(text.x + 1, text.y + 1)),
+        Pointer::Text
+    );
+    let title = app.editor_title;
+    assert!(title.width > 0);
+    assert_eq!(
+        pointer_shape(&app, Position::new(title.x, title.y)),
+        Pointer::Hand
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An open menu: its enabled items take the hand, the rest of the screen
+/// (which a click only closes it from) the arrow.
+#[test]
+fn the_pointer_over_an_open_menu() {
+    let (mut app, dir) = app_on_a_file("pointer_menu", "x\n", false);
+    app.open_menu();
+    draw_screen(&mut app);
+    let items = app.menu_bar()[app.menu_category].items;
+    let (enabled, _) = *app
+        .menu_item_tiles
+        .iter()
+        .find(|&&(_, idx)| app.action_enabled(items[idx]))
+        .expect("an enabled item");
+    assert_eq!(
+        pointer_shape(&app, Position::new(enabled.x, enabled.y)),
+        Pointer::Hand
+    );
+    let (tile, _) = app.fn_key_tiles[0];
+    assert_eq!(
+        pointer_shape(&app, Position::new(tile.x, tile.y)),
+        Pointer::Default
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pointer_names_are_the_css_ones() {
+    assert_eq!(Pointer::Default.name(), "default");
+    assert_eq!(Pointer::Hand.name(), "pointer");
+    assert_eq!(Pointer::ColResize.name(), "ew-resize");
+    assert_eq!(Pointer::Text.name(), "text");
+}
+
+/// A dialog's text field is typed into: the text pointer, like the editor;
+/// its buttons take the hand.
+#[test]
+fn the_pointer_over_a_dialog_field_is_the_text_one() {
+    let (mut app, dir) = app_on_a_file("pointer_field", "x\n", false);
+    app.run_action(Action::MkDir).unwrap();
+    draw_screen(&mut app);
+    let shape_of = |app: &App, wanted: fn(&DialogHit) -> bool| {
+        let (rect, _) = app
+            .dialog_tiles
+            .iter()
+            .find(|(_, hit)| wanted(hit))
+            .expect("a tile");
+        pointer_shape(app, Position::new(rect.x, rect.y))
+    };
+    assert_eq!(
+        shape_of(&app, |hit| matches!(hit, DialogHit::Field)),
+        Pointer::Text
+    );
+    assert_eq!(
+        shape_of(&app, |hit| matches!(hit, DialogHit::Button(_))),
+        Pointer::Hand
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
