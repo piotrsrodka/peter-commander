@@ -440,8 +440,8 @@ pub const INFO_PRESET_GROUP: [(SettingItem, bool); 8] = [
 ];
 
 /// Wrap Lines, for the editor and the quick view alike: kept with the
-/// settings but not in the Settings dialog, since it's switched from the
-/// menus (Options, and the editor's Edit).
+/// settings but not in the Settings dialog, since it's switched from
+/// Options > Wrap Lines.
 const WRAP_LINES_KEY: &str = "wrap_lines";
 
 /// What the unsaved-changes prompt was opened for, done once it's answered

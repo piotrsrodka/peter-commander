@@ -1,0 +1,85 @@
+# Editor
+
+[← Documentation](README.md)
+
+The built-in text editor (F4), and `pce`, the same editor on its own.
+
+## Opening
+
+- F4 (or Enter on a text file) edits the file in the other pane; F4 again
+  makes it full screen.
+- Tab switches the keyboard between the editor and the file list beside it
+  (there F4 edits another file, F3 views one).
+- Command > Open Editor starts an untitled text.
+- Esc clears a selection, or else closes the editor and goes back to the
+  quick view you came from.
+- Closing and quitting ask first about unsaved changes.
+- Full screen can hide the menu bar: focus mode (Settings: Focus mode
+  editor).
+- Or edit in your `$EDITOR` instead (Settings: External editor sends F4
+  there).
+
+## Keys
+
+Notepad keys:
+
+| Key | Does |
+|---|---|
+| Ctrl+S | Save (File > Save As... for a new name) |
+| F2 | Rename the file being edited |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+A | Select all |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Shift+arrows | Select |
+| Ctrl+←/→ | Move by word |
+| Home / End | Line start / end |
+| Ctrl+Home / Ctrl+End | File start / end |
+| Tab (full screen) | 4 spaces |
+| Shift+Tab | Remove 4 spaces |
+| Ctrl+Backspace / Ctrl+Delete | Delete a word |
+| Ctrl+F | Find |
+| F3 / Shift+F3 | Next / previous match |
+| Ctrl+G | Go to line: `12`, or `12:5` for line and column |
+| F9, Alt+E | Menu, Edit menu |
+
+- In Find, typing searches as you go (case doesn't matter); Enter keeps the
+  match selected, Esc clears it; F3 goes on.
+- The bracket at the cursor is marked with its partner: `()`, `[]`, `{}`,
+  and `<>` in HTML/XML-like files.
+- Mouse: a click places the cursor, Shift+click or a drag selects. A click
+  on the path in the title copies it.
+
+## What it shows
+
+- Code is coloured as in the quick view (Settings: Syntax highlighting; see
+  [Quick view](quick-view.md#syntax-highlighting)).
+- Settings: Line numbers shows them down the left, and lights up the
+  cursor's line.
+- Optional line wrap: Options > Wrap Lines, shared with the F3 quick view
+  (which scrolls sideways with ←/→ when unwrapped).
+- Line endings and tabs are kept as they are; a stray CR shows as `␍`.
+
+## pce: the editor alone
+
+`pce` is Peter Commander's built-in editor on its own, full screen, with the
+same keys (F1 shows them), theme and settings: for quick edits from the
+shell, and as `$EDITOR`.
+
+```sh
+pce notes.txt                      # edit a file (one not there yet is made on the first save)
+pce +12 src/main.rs                # starting at line 12
+pce                                # an untitled text; Save asks for a name
+git config --global core.editor pce
+export EDITOR=pce                  # crontab -e, and the rest
+pce .                              # a directory: Peter Commander itself, there
+```
+
+- Given a directory, as tools that run `$EDITOR .` do (expecting nvim's file
+  browser), it starts the whole file manager with its left pane there, just
+  like `peter-commander DIR`.
+- Esc, F10 or Ctrl+Q close it, asking first about unsaved changes.
+- `peter-commander --edit [+N] [FILE]` is the same thing.
+- It comes with `cargo install peter-commander` (a small launcher for the
+  main binary), the Arch and Debian packages, the Windows release
+  (`pce.exe`) and `scripts/install.sh`. See [Installing](install.md) for a
+  clash with another crate's `pce`.
