@@ -1,0 +1,67 @@
+name: APT Repository
+
+# Rebuilds the signed APT repository from the .deb assets of all published
+# releases and deploys it to GitHub Pages under /apt/:
+#   https://piotrsrodka.github.io/peter-commander/apt/
+# Nothing is stored in git: each run downloads every .deb again, so the repo
+# keeps all versions without growing the git history.
+#
+# Runs after "Release Assets" finishes (it builds the .debs), and by hand
+# (workflow_dispatch). workflow_run always runs on the default branch, which
+# the github-pages environment allows to deploy (a release tag may not be).
+# Setup: packaging/debian/README.md.
+
+on:
+  workflow_run:
+    workflows: ["Release Assets"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Download the .deb packages of all releases
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        mkdir -p debs
+        gh api --paginate "repos/${{ github.repository }}/releases" \
+          --jq '.[] | select(.draft or .prerelease | not) | .assets[]
+                | select(.name | endswith(".deb")) | .browser_download_url' \
+          > urls.txt
+        cat urls.txt
+        test -s urls.txt
+        (cd debs && xargs -n1 curl -fsSLO --retry 3 < ../urls.txt)
+        ls -l debs
+    - name: Install apt-ftparchive
+      run: command -v apt-ftparchive || (sudo apt-get update && sudo apt-get install -y apt-utils)
+    - name: Build and sign the repository
+      env:
+        APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+      run: packaging/debian/build-apt-repo.sh debs _site/apt
+    - uses: actions/upload-pages-artifact@v5
+      with:
+        path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}apt/
+    steps:
+    - id: deployment
+      uses: actions/deploy-pages@v5

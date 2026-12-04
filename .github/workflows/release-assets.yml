@@ -5,6 +5,7 @@ name: Release Assets
 # arm64), and attaches them to a GitHub Release —
 # triggered automatically when a release is published, or manually
 # (workflow_dispatch) to backfill an existing release.
+# apt-repo.yml runs after this workflow by its name: rename both together.
 
 on:
   release:

@@ -49,6 +49,24 @@ cd peter-commander/packaging/arch && makepkg -si
 [latest release](https://github.com/piotrsrodka/peter-commander/releases/latest), then
 `sudo apt install ./peter-commander_*.deb`.
 
+<!-- TODO: uncomment once the apt repo is live (packaging/debian/README.md)
+Or add the APT repository, so `apt upgrade` brings new versions:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://piotrsrodka.github.io/peter-commander/apt/peter-commander.gpg | sudo tee /etc/apt/keyrings/peter-commander.gpg > /dev/null
+sudo tee /etc/apt/sources.list.d/peter-commander.sources > /dev/null <<'EOF'
+Types: deb
+URIs: https://piotrsrodka.github.io/peter-commander/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/peter-commander.gpg
+EOF
+sudo apt update
+sudo apt install peter-commander
+```
+-->
+
 **Fedora** (43 and newer, `x86_64` and `aarch64`):
 
 ```sh
