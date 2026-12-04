@@ -2718,7 +2718,10 @@ fn a_copied_path_shows_on_the_menu_bar_right_of_its_titles() {
     let file = dir.join("a.txt").to_string_lossy().into_owned();
     let top = screen_row(&terminal, 0);
     assert!(top.contains(" Right   Copied: "), "{top:?}");
-    assert!(top.ends_with("/a.txt "), "{top:?}");
+    assert!(
+        top.ends_with(&format!("{}a.txt ", std::path::MAIN_SEPARATOR)),
+        "{top:?}"
+    );
     assert!(!screen_row(&terminal, 23).contains("Copied"));
 
     // Focus mode: no bar till the menu opens, so at the right end of the
@@ -2791,7 +2794,10 @@ fn pce_shows_a_copied_path_right_of_its_last_menu_title() {
     let terminal = draw_screen(&mut app);
     let top = screen_row(&terminal, 0);
     assert!(top.contains(" Command   Copied: "), "{top:?}");
-    assert!(top.ends_with("/a.txt "), "{top:?}");
+    assert!(
+        top.ends_with(&format!("{}a.txt ", std::path::MAIN_SEPARATOR)),
+        "{top:?}"
+    );
     assert!(!screen_row(&terminal, 23).contains("Copied"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

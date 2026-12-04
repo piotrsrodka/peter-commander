@@ -2263,11 +2263,9 @@ fn the_new_settings_and_go_to_line_fit_on_the_screen() {
     for (n, name) in group.iter().enumerate() {
         let line = lines[preset + 1 + n];
         assert!(line.contains(name), "{name}\n{text}");
-        assert_eq!(
-            line.find(name).unwrap(),
-            lines[preset].find("Full info").unwrap(),
-            "{text}"
-        );
+        // In cells, not bytes: the pane beside the box may hold a `…`.
+        let at = |line: &str, label: &str| line[..line.find(label).unwrap()].chars().count();
+        assert_eq!(at(line, name), at(lines[preset], "Full info"), "{text}");
         assert_eq!(column(line), column(lines[preset]), "{text}");
     }
     // Titled dividers teeing into the frame, each over its group, every
