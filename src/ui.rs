@@ -2789,7 +2789,7 @@ fn menu_hotkey_style(title: Style, classic_style: bool, selected: bool) -> Style
     match (selected, classic_style) {
         (true, _) => title.add_modifier(Modifier::UNDERLINED),
         (false, true) => title.fg(classic::MENU_BAR_HOTKEY_FG),
-        (false, false) => title.fg(Color::Red),
+        (false, false) => title.fg(Color::Yellow).add_modifier(Modifier::BOLD),
     }
 }
 

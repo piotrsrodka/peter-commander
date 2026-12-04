@@ -624,7 +624,7 @@ fn menu_bar_titles_pick_out_their_alt_letter() {
                 super::classic::MENU_BAR_FG,
             )
         } else {
-            (Color::Red, Color::Black)
+            (Color::Yellow, Color::Black)
         };
         for (x, letter) in letters {
             assert_eq!(buf[(x, 0)].symbol(), letter.to_string());
