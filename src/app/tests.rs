@@ -4346,6 +4346,14 @@ fn ctrl_g_after_enter_on_a_file_opens_the_changes_view_where_it_was_left() {
     assert!(changes.commit.is_none());
     assert_eq!(changes.selected, 0);
 
+    // On a commit F2 and F8 have no file to work on: dimmed.
+    let changes = app.left.changes.as_mut().unwrap();
+    changes.selected = changes.rows.len();
+    for action in [Action::Rename, Action::Delete, Action::DeletePermanently] {
+        assert!(app.ruled_out(action).is_some(), "{action:?}");
+    }
+    assert!(app.ruled_out(Action::View).is_none());
+
     // Pushed after Enter left the commit: back to the list once git
     // says so.
     onto_the_commits_file(&mut app);

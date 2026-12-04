@@ -3608,6 +3608,17 @@ impl App {
                 "{verb} works on the file list: Esc or Ctrl+G goes back to it"
             ));
         }
+        // F2 and F8 off a file's row (a group header, a commit, `..`):
+        // nothing there to stage or discard.
+        if self.active_pane_ref().in_changes()
+            && matches!(
+                action,
+                Action::Rename | Action::Delete | Action::DeletePermanently
+            )
+            && self.active_pane_ref().selected_change().is_none()
+        {
+            return Some("Put the cursor on a changed file first".to_string());
+        }
         if self.inactive_pane_ref().in_changes() && targets_other_pane {
             return Some(format!(
                 "{verb} needs the other pane, which shows Git Changes: close them there first (Ctrl+G)"
