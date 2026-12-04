@@ -49,14 +49,12 @@ cd peter-commander/packaging/arch && makepkg -si
 [latest release](https://github.com/piotrsrodka/peter-commander/releases/latest), then
 `sudo apt install ./peter-commander_*.deb`.
 
-<!-- TODO: uncomment once the COPR project exists (packaging/fedora/README.md).
 **Fedora** (43 and newer, `x86_64` and `aarch64`):
 
 ```sh
 sudo dnf copr enable piotrsrodka/peter-commander
 sudo dnf install peter-commander
 ```
--->
 
 **Cargo** (Linux, macOS, Windows): `cargo install peter-commander`
 

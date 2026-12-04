@@ -47,7 +47,6 @@ sudo apt install ./peter-commander_*.deb
 Installs `peter-commander` and `pce` system-wide in `/usr/bin`. Works on
 Debian 12, Ubuntu 22.04 and newer.
 
-<!-- TODO: uncomment once the COPR project exists (packaging/fedora/README.md).
 ## Fedora
 
 ```sh
@@ -57,7 +56,6 @@ sudo dnf install peter-commander
 
 Installs `peter-commander` and `pce` system-wide in `/usr/bin`. Fedora 43
 and newer, `x86_64` and `aarch64`.
--->
 
 ## Other Linux
 
