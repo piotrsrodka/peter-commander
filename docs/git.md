@@ -2,7 +2,8 @@
 
 [← Documentation](README.md)
 
-Git status in the listing, the Git Changes view (Ctrl+G), and diffs.
+Git status in the listing, the Git Changes view (Ctrl+G), Git Fetch, Pull,
+Commit and Push, and diffs.
 
 The git features need `git` in `PATH`; without it they are greyed out.
 
@@ -49,6 +50,50 @@ then **Unpushed**: the commits not on origin yet.
 - The view follows git by itself, and works with the Git status setting off
   too.
 - A click on the path in its title copies the repository's root.
+
+## Git Fetch, Pull, Commit and Push
+
+The Command menu's git section reads Git Changes, Git Fetch, Git Pull, Git
+Commit, Git Push. The last four work on the active pane's repository, from
+the listing or the Git Changes view. They're grey outside a repository
+(with the Git status setting off: where there's no `.git` here or above),
+while one of them is running, and without git.
+
+- **Git Fetch** asks nothing (it changes nothing in the work tree or the
+  branch): it runs `git fetch` from the branch's upstream's remote (else
+  `origin`, else the only remote). Done, it says
+  `Fetched: origin/master is 3 commits ahead`, `Fetched: up to date`, or,
+  with no upstream, `Fetched origin`; the status row's ↓ count follows.
+  With no remote at all, a note says `No remote to fetch from`. pc never
+  fetches on its own: only this does.
+- **Git Commit** commits what's staged (F2 in Git Changes stages a file).
+  With nothing staged, a note says
+  `Nothing staged to commit (F2 in Git Changes stages a file)`. Otherwise
+  the Git Commit dialog says `Commit 3 staged files on master` and asks for
+  the message (one line; Commit or Cancel; an empty one is refused:
+  `Type a commit message first`), then runs `git commit -m <message>`.
+  Done, it says `Committed abc1234: <the message's start>`, and Git Changes
+  shows the commit under Unpushed. Hooks run as usual; a failing one stops
+  the commit and its words are in the error box.
+- **Git Push** asks first: `Push 3 commits to origin/master?` (Push or
+  Cancel), then runs `git push`. With nothing ahead of the upstream it just
+  says `Nothing to push`. A branch with no upstream yet:
+  `master has no upstream yet. Push it and set upstream origin/master?`
+  runs `git push -u origin master` (with no `origin` remote, a note says
+  there's nowhere to push to). The count is as of the last fetch or push.
+- **Git Pull** asks `Pull origin/master (fast-forward only)?`, then runs
+  `git pull --ff-only --no-rebase`. Done, it says
+  `Pulled: fast-forward to abc1234` or `Already up to date`. If the branches
+  have diverged, git refuses, and its message is in the error box.
+- On a detached HEAD, or with no upstream to pull from, a note says so.
+- Git runs in the background: `Fetch…`, `Pull…`, `Commit…` or `Push…`
+  shows on the menu bar while it does, and the panes and git status are
+  read again once it's done. Its whole output goes to the log (Command > Show Logs, Ctrl+L).
+- Git never asks for anything here: no password or passphrase prompt
+  (`GIT_TERMINAL_PROMPT=0`, no askpass, ssh in batch mode unless you set
+  `GIT_SSH_COMMAND` or `GIT_SSH` yourself). Use an ssh agent or a
+  credential helper; without one, the fetch, push or pull fails with git's
+  message. No editor opens for a commit either (`GIT_EDITOR=true`).
 
 ## Diffs
 

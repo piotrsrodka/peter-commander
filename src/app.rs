@@ -16,6 +16,7 @@ use crate::clipboard::Clipboard;
 use crate::editor::{self, Command as EditorCommand, Editor};
 use crate::fs_ops;
 use crate::git_diff;
+use crate::git_remote;
 use crate::hex::{self, HexData, HexLayout};
 use crate::image_preview::ImagePreview;
 use crate::job::Job;
@@ -56,6 +57,47 @@ pub struct ArchiveLoad {
 /// How long Enter waits for an archive's index before showing "Reading
 /// archive…": a small one is there by then, and opens without a flash.
 const INDEX_GRACE: Duration = Duration::from_millis(30);
+
+/// Command > Git Fetch, Pull, Commit or Push under way (one at a time):
+/// the look at the branch, its answer waiting for the screen to be free
+/// (a fetch's doesn't wait: it runs), then git itself — each off the UI
+/// thread (see `App::poll_git_op`).
+pub struct GitOp {
+    pub op: git_remote::Op,
+    stage: GitStage,
+}
+
+enum GitStage {
+    Looking(Background<git_remote::Next>),
+    /// Looked: shown once nothing else is open.
+    Ready(git_remote::Next),
+    /// Confirmed and running.
+    Running(git_remote::Request, Background<git_remote::Outcome>),
+}
+
+impl GitOp {
+    /// Git itself is running (not just looking at the branch).
+    pub fn is_running(&self) -> bool {
+        matches!(self.stage, GitStage::Running(..))
+    }
+
+    /// For tests: `request` running, until dropped.
+    #[cfg(test)]
+    pub fn running(request: git_remote::Request) -> GitOp {
+        GitOp {
+            op: request.op,
+            stage: GitStage::Running(
+                request,
+                Background::spawn(|cancel| {
+                    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    anyhow::bail!("cancelled")
+                }),
+            ),
+        }
+    }
+}
 
 /// How long a flash message (`App::flash`) stays on the screen.
 pub const FLASH_FOR: Duration = Duration::from_secs(2);
@@ -270,6 +312,10 @@ pub enum Dialog {
     /// F8 in the Changes view: discard a change, or delete an untracked
     /// (or newly staged) file. Cancel is the default.
     ConfirmChange(ChangeConfirm),
+    /// Command > Git Push or Git Pull: what's about to run, asked first.
+    ConfirmGit(git_remote::Request),
+    /// Command > Git Commit: the message for what's staged.
+    GitCommit(GitCommitDialog),
     Settings {
         /// The switch with the cursor, kept while a button has the focus.
         selected: usize,
@@ -280,6 +326,16 @@ pub enum Dialog {
         /// toggles made during this session instead of just closing.
         original: Vec<bool>,
     },
+}
+
+/// Command > Git Commit's dialog: how many files are staged, and the
+/// message being typed.
+pub struct GitCommitDialog {
+    pub prep: git_remote::CommitPrep,
+    pub field: TextField,
+    /// The focus is on the field rather than the buttons; see
+    /// `Transfer::editing`.
+    pub editing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,6 +697,8 @@ pub struct App {
     /// The Copy/Move running on a worker thread, if any (only one at a
     /// time).
     pub job: Option<Job>,
+    /// Command > Git Push or Git Pull, while one is under way.
+    pub git_op: Option<GitOp>,
     /// Enter (or File > Extract) on an archive not in the cache: indexed in
     /// the background, the box over the panes saying so, Esc giving up.
     pub archive_load: Option<ArchiveLoad>,
@@ -1041,6 +1099,7 @@ impl App {
             command_line_hit: None,
             quick_search: None,
             job: None,
+            git_op: None,
             archive_load: None,
             archive_generation: 0,
             reindexing: Vec::new(),
@@ -1451,6 +1510,12 @@ impl App {
             // Works on the marks, one or more; with none it's plain F2.
             Action::RenameSelected => !self.active_pane_ref().marked.is_empty(),
             Action::ShowProgress => self.job.is_some(),
+            Action::GitFetch | Action::GitPull | Action::GitCommit | Action::GitPush => {
+                self.git_op.is_none() && self.active_pane_in_repo()
+            }
+            // Greyed outside a repo like Push and Pull; open, it's there to
+            // close the view. Ctrl+G still says why outside one.
+            Action::GitChanges => self.active_pane_ref().in_changes() || self.active_pane_in_repo(),
             Action::HexView => self.preview_hex_switchable(),
             // Only where there's something it wraps: the quick view or the
             // editor (the setting is kept for them either way).
@@ -1479,7 +1544,6 @@ impl App {
             | Action::ShowTerminal
             | Action::ShowLogs
             | Action::OpenEditor
-            | Action::GitChanges
             | Action::Quit => true,
         }
     }
@@ -2374,13 +2438,14 @@ impl App {
     /// Whether a `git status` is still running for either pane, or the
     /// files of a commit entered in its Changes view are being read.
     pub fn git_pending(&self) -> bool {
-        [&self.left, &self.right].into_iter().any(|pane| {
-            pane.git.is_pending()
-                || pane
-                    .changes
-                    .as_ref()
-                    .is_some_and(|changes| changes.is_reading_commit())
-        })
+        self.git_op.is_some()
+            || [&self.left, &self.right].into_iter().any(|pane| {
+                pane.git.is_pending()
+                    || pane
+                        .changes
+                        .as_ref()
+                        .is_some_and(|changes| changes.is_reading_commit())
+            })
     }
 
     /// Each pane in a repo asks git again when git's own files changed
@@ -2408,6 +2473,154 @@ impl App {
     pub fn refresh_git(&mut self) {
         self.left.git.mark_dirty();
         self.right.git.mark_dirty();
+    }
+
+    /// Whether the active pane's directory is in a git work tree, for Git
+    /// Push and Pull: its status says so — or, with the git status setting
+    /// off (no status kept outside the Changes view), a `.git` here or
+    /// above is taken as a yes, and the look at the branch tells.
+    fn active_pane_in_repo(&self) -> bool {
+        let pane = self.active_pane_ref();
+        if pane.in_archive() {
+            return false;
+        }
+        if pane.repo_root().is_some() {
+            return true;
+        }
+        !self.show_git() && !pane.in_changes() && crate::git::has_dot_git(pane.real_dir())
+    }
+
+    /// Command > Git Fetch, Pull, Commit or Push: a look at the active
+    /// pane's branch, in the background; the dialog (or a note) once it's
+    /// there, or for a fetch git itself straight away. Never started but
+    /// by the user: no fetch of pc's own.
+    fn start_git_op(&mut self, op: git_remote::Op) {
+        self.end_quick_search();
+        if self.git_op.is_some() {
+            return;
+        }
+        let dir = self.active_pane_ref().real_dir().to_path_buf();
+        self.git_op = Some(GitOp {
+            op,
+            stage: GitStage::Looking(Background::spawn(move |_| {
+                Ok(git_remote::prepare(op, &dir))
+            })),
+        });
+    }
+
+    /// The confirmed push, pull or commit (or a fetch), run in the
+    /// background.
+    fn run_git_op(&mut self, request: git_remote::Request) {
+        let op = request.op;
+        let work = request.clone();
+        self.git_op = Some(GitOp {
+            op,
+            stage: GitStage::Running(
+                request,
+                Background::spawn(move |_| Ok(git_remote::run(&work)?)),
+            ),
+        });
+    }
+
+    /// Called every loop iteration: Git Push or Pull moved along — its
+    /// dialog (or note) shown once the look at the branch is back and
+    /// nothing else is open; once git is done, how it went (a flash, or the
+    /// error box with git's message and all its output in the log), the
+    /// panes and their git status read again.
+    pub fn poll_git_op(&mut self) {
+        let Some(git_op) = &mut self.git_op else {
+            return;
+        };
+        match &git_op.stage {
+            GitStage::Looking(looking) => {
+                let Some(next) = looking.try_take() else {
+                    return;
+                };
+                let next = next.unwrap_or_else(|err| {
+                    git_remote::Next::Notice(format!("{}: {err:#}", git_op.op.title()))
+                });
+                // A fetch asks nothing: it runs whatever is open.
+                if let git_remote::Next::Run(request) = next {
+                    self.run_git_op(request);
+                    return;
+                }
+                git_op.stage = GitStage::Ready(next);
+                self.poll_git_op();
+            }
+            GitStage::Ready(_) => {
+                if self.something_open()
+                    || self.help_open
+                    || self.logs_open
+                    || self.about_open
+                    || self.job_visible
+                {
+                    return;
+                }
+                let Some(GitOp {
+                    stage: GitStage::Ready(next),
+                    ..
+                }) = self.git_op.take()
+                else {
+                    return;
+                };
+                match next {
+                    git_remote::Next::Ask(request) => {
+                        self.dialog = Dialog::ConfirmGit(request);
+                        self.dialog_cancel_focused = false;
+                    }
+                    git_remote::Next::Commit(prep) => {
+                        self.dialog = Dialog::GitCommit(GitCommitDialog {
+                            prep,
+                            field: TextField::new(String::new()),
+                            editing: true,
+                        });
+                        self.dialog_cancel_focused = false;
+                    }
+                    git_remote::Next::Run(request) => self.run_git_op(request),
+                    git_remote::Next::Flash(message) => self.flash(message),
+                    git_remote::Next::Notice(message) => self.set_notice(message),
+                }
+            }
+            GitStage::Running(request, running) => {
+                let Some(outcome) = running.try_take() else {
+                    return;
+                };
+                let request = request.clone();
+                self.git_op = None;
+                match outcome {
+                    Ok(outcome) => {
+                        let lines = git_remote::log_lines(&request, &outcome);
+                        match git_remote::result(&request, &outcome) {
+                            Ok(message) => {
+                                for line in &lines {
+                                    logging::log_info(line);
+                                }
+                                self.flash(message);
+                            }
+                            Err(message) => {
+                                for line in &lines {
+                                    logging::log_error(line);
+                                }
+                                self.set_error(message);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error(format!("{}: cannot run git: {err:#}", request.op.title()))
+                    }
+                }
+                // Not `?`, as for a job: a pane that can't be listed any
+                // more mustn't end the program.
+                if let Err(err) = self.left.reload() {
+                    self.set_error(format!("Cannot reload left pane: {err}"));
+                }
+                if let Err(err) = self.right.reload() {
+                    self.set_error(format!("Cannot reload right pane: {err}"));
+                }
+                self.refresh_git();
+                self.check_edited_file(true);
+            }
+        }
     }
 
     /// Called every loop iteration: once the worker has finished, reports
@@ -2919,7 +3132,15 @@ impl App {
     /// pane's own directory, so the other pane is no business of theirs;
     /// Pack packs only files on disk, not what's inside an archive.
     pub fn ruled_out(&self, action: Action) -> Option<String> {
-        if action == Action::GitChanges && !self.git_available {
+        if matches!(
+            action,
+            Action::GitChanges
+                | Action::GitFetch
+                | Action::GitPull
+                | Action::GitCommit
+                | Action::GitPush
+        ) && !self.git_available
+        {
             return Some("git not found".to_string());
         }
         let targets_other_pane = matches!(action, Action::Copy | Action::Move);
@@ -3017,13 +3238,16 @@ impl App {
         self.editor.is_some() && !self.list_focus
     }
 
-    /// Tab between the editor in its pane and the file list beside it.
+    /// The keyboard between the editor in its pane and the file list
+    /// beside it: Tab on the list gives it back to the editor (in the
+    /// editor, Tab indents; a click on the list hands the keyboard over).
     pub fn toggle_editor_focus(&mut self) {
         self.set_list_focus(!self.list_focus);
     }
 
     /// The keyboard to the file list beside the editor (`true`) or to the
-    /// editor — by Tab or a click. A quick search on the list ends with it.
+    /// editor — by a click, or Tab on the list. A quick search on the list
+    /// ends with it.
     pub fn set_list_focus(&mut self, list: bool) {
         if self.editor.is_some() && self.list_focus != list {
             self.list_focus = list;
@@ -3328,6 +3552,10 @@ impl App {
             Action::ShowLogs => self.logs_open = true,
             Action::About => self.about_open = true,
             Action::GitChanges => self.toggle_changes(),
+            Action::GitFetch => self.start_git_op(git_remote::Op::Fetch),
+            Action::GitPull => self.start_git_op(git_remote::Op::Pull),
+            Action::GitCommit => self.start_git_op(git_remote::Op::Commit),
+            Action::GitPush => self.start_git_op(git_remote::Op::Push),
             Action::QuickSearch => {
                 self.quick_search = Some(String::new());
             }
@@ -4711,13 +4939,6 @@ impl App {
         let Some(editor) = &mut self.editor else {
             return Ok(());
         };
-        // In its pane, Tab hands the keyboard to the file list beside it, as
-        // Tab does between the list and F3's preview; full screen, with no
-        // list in sight, it's four spaces as ever.
-        if code == KeyCode::Tab && !editor.full_screen {
-            self.toggle_editor_focus();
-            return Ok(());
-        }
         let command = if editor.find.is_some() {
             if let Some(key) = editor::find_bar_key(code, modifiers) {
                 editor.find_key(key);
@@ -5562,6 +5783,23 @@ impl App {
                 self.dialog = Dialog::None;
                 self.run_change(confirm);
             }
+            Dialog::ConfirmGit(request) => {
+                let request = request.clone();
+                self.dialog = Dialog::None;
+                self.run_git_op(request);
+            }
+            Dialog::GitCommit(commit) => {
+                let message = commit.field.text().trim().to_string();
+                let request = commit.prep.request(&message);
+                if message.is_empty() {
+                    // Kept open, the field to type in.
+                    self.focus_dialog_field();
+                    self.set_notice("Type a commit message first".to_string());
+                    return Ok(());
+                }
+                self.dialog = Dialog::None;
+                self.run_git_op(request);
+            }
             Dialog::Settings { .. } | Dialog::None => {}
         }
         Ok(())
@@ -5802,6 +6040,7 @@ impl App {
             Dialog::TextInput { field, editing, .. } | Dialog::Rename { field, editing, .. } => {
                 Some((field, editing))
             }
+            Dialog::GitCommit(commit) => Some((&mut commit.field, &mut commit.editing)),
             _ => None,
         }
     }
@@ -5813,6 +6052,7 @@ impl App {
                 | Dialog::Pack(_)
                 | Dialog::TextInput { .. }
                 | Dialog::Rename { .. }
+                | Dialog::GitCommit(_)
         )
     }
 

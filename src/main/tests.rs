@@ -128,6 +128,13 @@ fn app_on_a_file(name: &str, text: &str, edit: bool) -> (App, PathBuf) {
     (app, dir)
 }
 
+/// The keyboard to the file list beside the editor, as a click on the list
+/// gives it (Tab in the editor indents).
+fn to_the_list(app: &mut App) {
+    app.set_list_focus(true);
+    assert!(app.list_focus);
+}
+
 fn press(app: &mut App, code: KeyCode) {
     handle_key(app, code, KeyModifiers::NONE).unwrap();
 }
@@ -1176,7 +1183,7 @@ fn opened(app: &App) -> String {
 fn with_the_list_focused_no_key_reaches_the_editor() {
     for (code, modifiers) in all_keys() {
         let (mut app, dir) = matrix_fixture("route_list");
-        press(&mut app, KeyCode::Tab);
+        to_the_list(&mut app);
         assert!(app.list_focus);
         let before = app.editor.as_ref().unwrap().snapshot();
         let clipboard = app.clipboard.paste();
@@ -1197,7 +1204,7 @@ fn with_the_list_focused_no_key_reaches_the_editor() {
     }
     // A paste too.
     let (mut app, dir) = matrix_fixture("route_list_paste");
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     let before = app.editor.as_ref().unwrap().snapshot();
     handle_paste(&mut app, "ls -l");
     assert_eq!(app.editor.as_ref().unwrap().snapshot(), before);
@@ -1251,7 +1258,7 @@ fn with_the_editor_focused_no_key_reaches_the_list() {
 #[test]
 fn the_list_beside_the_editor_works_as_with_no_editor() {
     let (mut app, dir) = editing_beside_a_list("list_keys");
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     // Moving and marking, the command line, Esc clearing it — and never
     // closing the editor.
     press(&mut app, KeyCode::Down);
@@ -1295,7 +1302,7 @@ fn esc_on_the_list_closes_an_unchanged_editor_back_to_the_view_before() {
     let (mut app, dir) = app_on_a_file("list_esc_closes", "x\n", false);
     press(&mut app, KeyCode::F(3));
     press(&mut app, KeyCode::F(4));
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::Esc);
     assert!(app.editor.is_none());
     assert!(app.quick_view, "back to the quick view F4 replaced");
@@ -1305,7 +1312,7 @@ fn esc_on_the_list_closes_an_unchanged_editor_back_to_the_view_before() {
 #[test]
 fn f3_beside_the_editor_closes_it_for_the_quick_view_asking_first() {
     let (mut app, dir) = editing_beside_a_list("list_f3");
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::Down);
     // Unsaved changes: asked first; Cancel leaves everything as it was.
     press(&mut app, KeyCode::F(3));
@@ -1324,7 +1331,7 @@ fn f3_beside_the_editor_closes_it_for_the_quick_view_asking_first() {
     press(&mut app, KeyCode::Esc);
     assert!(!app.quick_view, "Esc closes the quick view");
     press(&mut app, KeyCode::F(4));
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::F(3));
     assert!(app.editor.is_none() && app.quick_view);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1333,13 +1340,13 @@ fn f3_beside_the_editor_closes_it_for_the_quick_view_asking_first() {
 #[test]
 fn f4_beside_the_editor_goes_back_to_it_or_opens_another_file() {
     let (mut app, dir) = editing_beside_a_list("list_f4");
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::F(4));
     assert!(!app.list_focus, "on the edited file: back to it");
     assert_eq!(app.editor.as_ref().unwrap().path, dir.join("a.txt"));
 
     // Another file, with unsaved changes: asked first; Cancel keeps all.
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::F(4));
     assert!(app.dialog_is_unsaved_changes());
@@ -1355,11 +1362,11 @@ fn f4_beside_the_editor_goes_back_to_it_or_opens_another_file() {
     assert!(!editor.is_modified() && !app.list_focus);
     assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"jeden\ndwa\n");
     // Unchanged, the next one opens straight away; a directory doesn't.
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::F(4));
     assert_eq!(app.editor.as_ref().unwrap().path, dir.join("a.txt"));
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     app.left.select_name("sub");
     press(&mut app, KeyCode::F(4));
     assert_eq!(app.editor.as_ref().unwrap().path, dir.join("a.txt"));
@@ -1374,7 +1381,7 @@ fn quitting_from_the_list_still_asks_about_the_editors_changes() {
         (KeyCode::Char('q'), KeyModifiers::CONTROL),
     ] {
         let (mut app, dir) = editing_beside_a_list("list_quit");
-        press(&mut app, KeyCode::Tab);
+        to_the_list(&mut app);
         handle_key(&mut app, code, modifiers).unwrap();
         assert!(matches!(
             app.dialog,
@@ -1419,7 +1426,7 @@ fn f10_and_ctrl_q_quit_while_an_archive_is_being_read() {
         // as from the panels.
         let (mut app, dir) = editing_beside_a_list("archive_read_quit_edited");
         archive::tests::zip_with(&dir.join("pack.zip"), &[("a.txt", b"a")]);
-        press(&mut app, KeyCode::Tab);
+        to_the_list(&mut app);
         app.left.reload().unwrap();
         app.left.select_name("pack.zip");
         app.set_indexer(Arc::new(|_: &Path, cancel: &AtomicBool| {
@@ -1460,7 +1467,7 @@ fn save_as_field(app: &App) -> String {
 #[test]
 fn renamed_from_the_list_the_edited_file_is_saved_where_the_user_says() {
     let (mut app, dir) = editing_beside_a_list("list_rename_edited");
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::F(2));
     for _ in 0.."a.txt".len() {
         press(&mut app, KeyCode::Backspace);
@@ -1492,7 +1499,7 @@ fn deleted_from_the_list_the_edited_file_keeps_its_text_unsaved() {
     let (mut app, dir) = editing_beside_a_list("list_delete_edited");
     app.editor.as_mut().unwrap().mark_saved();
     app.use_trash = false;
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     press(&mut app, KeyCode::F(8));
     app.confirm_dialog().unwrap();
     assert!(!dir.join("a.txt").exists());
@@ -1602,7 +1609,7 @@ fn the_mouse_under_the_lists_keyboard_leaves_the_editor_to_the_wheel() {
         Some(Action::MkDir),
     )];
     app.editor.as_mut().unwrap().scroll_into_view(15, 38);
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     let cursor = app.editor.as_ref().unwrap().cursor();
     // A drag doesn't reach into the editor.
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 45, 5);
@@ -2629,7 +2636,7 @@ fn a_click_on_the_quick_views_path_copies_the_file_shown() {
 #[test]
 fn a_click_on_the_editors_path_copies_it() {
     let (mut app, dir) = app_on_a_file("click_editor_title", "x\n", true);
-    press(&mut app, KeyCode::Tab);
+    to_the_list(&mut app);
     assert!(app.list_focus);
     draw_screen(&mut app);
     let title = app.editor_title;
@@ -4053,5 +4060,67 @@ fn the_pointer_over_a_dialog_field_is_the_text_one() {
         shape_of(&app, |hit| matches!(hit, DialogHit::Button(_))),
         Pointer::Hand
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// AltGr types Polish letters; some terminals add Alt (or Ctrl+Alt) to the
+/// letter it gives. None of those may open a menu by the Alt+letter of the
+/// plain letter (AltGr+L is `ł`, not the Left menu): the letter is typed.
+#[test]
+fn altgr_polish_letters_are_typed_not_alt_shortcuts() {
+    let altgr = [
+        KeyModifiers::NONE,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+    ];
+    for modifiers in altgr {
+        // The command line.
+        let (mut app, dir) = app_on_a_file("altgr_cmdline", "x", false);
+        for c in ['ł', 'ą', 'ę', 'ś', 'Ł'] {
+            handle_key(&mut app, KeyCode::Char(c), modifiers).unwrap();
+        }
+        assert!(!app.menu_open, "{modifiers:?}");
+        assert_eq!(app.command_line.text(), "łąęśŁ", "{modifiers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The quick search.
+        let (mut app, dir) = app_on_a_file("altgr_quick", "x", false);
+        std::fs::write(dir.join("łódź.txt"), "").unwrap();
+        app.left.reload().unwrap();
+        app.run_action(Action::QuickSearch).unwrap();
+        handle_key(&mut app, KeyCode::Char('ł'), modifiers).unwrap();
+        handle_key(&mut app, KeyCode::Char('ó'), modifiers).unwrap();
+        assert!(!app.menu_open, "{modifiers:?}");
+        assert_eq!(app.quick_search.as_deref(), Some("łó"), "{modifiers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A dialog's field.
+        let (mut app, dir) = app_on_a_file("altgr_dialog", "x", false);
+        press(&mut app, KeyCode::F(7));
+        handle_key(&mut app, KeyCode::Char('ż'), modifiers).unwrap();
+        handle_key(&mut app, KeyCode::Char('ł'), modifiers).unwrap();
+        assert_eq!(mkdir_field(&app), "żł", "{modifiers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The editor.
+        let (mut app, dir) = app_on_a_file("altgr_editor", "", true);
+        handle_key(&mut app, KeyCode::Char('ł'), modifiers).unwrap();
+        handle_key(&mut app, KeyCode::Char('ń'), modifiers).unwrap();
+        assert!(!app.menu_open, "{modifiers:?}");
+        assert_eq!(
+            app.editor.as_ref().unwrap().lines()[0],
+            "łń",
+            "{modifiers:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The plain Alt+letter still opens its menu.
+    let (mut app, dir) = app_on_a_file("altgr_alt_l", "x", false);
+    handle_key(&mut app, KeyCode::Char('l'), KeyModifiers::ALT).unwrap();
+    assert!(app.menu_open);
+    assert_eq!(app.menu_bar()[app.menu_category].title, "Left");
+    assert!(app.command_line.text().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }

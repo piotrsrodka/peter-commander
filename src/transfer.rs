@@ -29,6 +29,14 @@ pub fn is_text_input(c: char, modifiers: KeyModifiers) -> bool {
     }
 }
 
+/// A letter AltGr typed that came with Alt (or Ctrl+Alt) on it: text, not
+/// an Alt+letter shortcut, wherever Alt+letter means something else (the
+/// panes' menus, the quick search). Only non-ASCII, so Alt+L still opens
+/// the Left menu while AltGr+L's `ł` is typed.
+pub fn is_altgr_letter(c: char, modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::ALT) && !c.is_ascii() && is_text_input(c, modifiers)
+}
+
 /// Single-line text with a cursor, counted in characters so multi-byte names
 /// can't split.
 #[derive(Debug, Clone, PartialEq, Eq)]

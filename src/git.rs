@@ -796,7 +796,7 @@ pub fn query(dir: &Path) -> Option<PaneGit> {
 
 /// Whether `dir` or a directory above it holds a `.git` (a directory, or
 /// the file a worktree or submodule has) — only a guess; git decides.
-fn has_dot_git(dir: &Path) -> bool {
+pub fn has_dot_git(dir: &Path) -> bool {
     dir.ancestors().any(|d| d.join(".git").exists())
 }
 
@@ -1752,6 +1752,26 @@ pub mod test_repo {
         }
         commit_all(&work, "first");
         work
+    }
+
+    /// A clone of `<temp>/<name>/origin.git` as `<temp>/<name>/<as_name>`,
+    /// committing as `with_origin`'s does: another work tree pushing to
+    /// the same origin. Its path.
+    pub fn clone_origin(name: &str, as_name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(name);
+        let clone = base.join(as_name);
+        let origin = base.join("origin.git");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                &origin.to_string_lossy(),
+                &clone.to_string_lossy(),
+            ],
+        );
+        git(&clone, &["config", "core.autocrlf", "false"]);
+        clone
     }
 
     /// The branch pushed to origin, which becomes its upstream.

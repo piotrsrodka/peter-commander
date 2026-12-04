@@ -588,6 +588,50 @@ fn a_short_screen_gives_up_the_key_bar_then_the_menu_bar_then_the_status_row() {
 }
 
 #[test]
+fn menu_bar_titles_pick_out_their_alt_letter() {
+    let (mut app, dir) = short_screen_app("menu_hotkeys");
+    // " File  Options  Command  Left  Right": each first letter's cell.
+    let letters = [(2u16, 'F'), (8, 'O'), (17, 'C'), (26, 'L'), (32, 'R')];
+    for classic_style in [true, false] {
+        app.classic_style = classic_style;
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer();
+        let (hotkey, plain) = if classic_style {
+            (
+                super::classic::MENU_BAR_HOTKEY_FG,
+                super::classic::MENU_BAR_FG,
+            )
+        } else {
+            (Color::Red, Color::Black)
+        };
+        for (x, letter) in letters {
+            assert_eq!(buf[(x, 0)].symbol(), letter.to_string());
+            assert_eq!(buf[(x, 0)].fg, hotkey, "{letter} classic={classic_style}");
+            // The rest of the title is as before, on the same background.
+            assert_eq!(
+                buf[(x + 1, 0)].fg,
+                plain,
+                "{letter} classic={classic_style}"
+            );
+            assert_eq!(buf[(x, 0)].bg, buf[(x + 1, 0)].bg);
+        }
+
+        // The open title keeps its selected colours, the letter underlined.
+        app.open_menu_at(1);
+        let terminal = draw_app(&mut app);
+        let buf = terminal.backend().buffer();
+        let (o, p) = (&buf[(8, 0)], &buf[(9, 0)]);
+        assert_eq!((o.fg, o.bg), (p.fg, p.bg));
+        assert!(o.modifier.contains(Modifier::UNDERLINED));
+        assert!(!p.modifier.contains(Modifier::UNDERLINED));
+        // The others still have theirs.
+        assert_eq!(buf[(2, 0)].fg, hotkey);
+        app.close_menu();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_menu_opens_over_the_panes_with_its_bar_hidden() {
     let (mut app, dir) = short_screen_app("short_menu");
     let pane_top = short_screen(&mut app, 10)[0].clone();
@@ -1316,11 +1360,10 @@ fn editor_shows_in_the_other_pane_with_its_cursor_and_status() {
     assert!(text.contains("Ln 2, Col 2"), "{text}");
     // In the pane the F-key bar below has help, the menu and the rest;
     // the status line only what it doesn't.
-    assert!(text.contains("Tab List"), "{text}");
-    assert!(
-        !text.contains("F1 Help") && !text.contains("Esc Close"),
-        "{text}"
-    );
+    // Tab indents there, so the way out is what it tells.
+    assert!(text.contains("Esc Close"), "{text}");
+    assert!(!text.contains("Tab List"), "{text}");
+    assert!(!text.contains("F1 Help"), "{text}");
     assert!(text.contains("F1Help"), "the F-key bar is still there");
     assert!(text.contains("F3Next") && text.contains("F4Full"), "{text}");
     // After the tab: four cells in, on the right pane's text.
@@ -2738,9 +2781,9 @@ fn the_part_with_the_keyboard_looks_it() {
         text.lines().last().unwrap().to_string()
     };
     assert!(fn_bar(&mut app).contains("F3Next"));
-    assert!(buffer_text(draw_app(&mut app).backend().buffer()).contains("Tab List"));
+    assert!(buffer_text(draw_app(&mut app).backend().buffer()).contains("Esc Done"));
 
-    // Tab: the list's. The editor's frame and selection dim, no cursor
+    // The list's (as after a click on it). The editor's frame and selection dim, no cursor
     // of its own, and the F-key bar is the usual one.
     app.toggle_editor_focus();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -2764,7 +2807,7 @@ fn the_part_with_the_keyboard_looks_it() {
     let x = bar.find("View").unwrap() as u16;
     assert_ne!(buf[(x, row)].fg, Color::DarkGray);
     let text = buffer_text(draw_app(&mut app).backend().buffer());
-    assert!(!text.contains("Tab List"), "{text}");
+    assert!(!text.contains("Esc Done"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -4604,4 +4647,107 @@ fn the_command_line_shows_its_cursor_and_scrolls_to_keep_it() {
     app.menu_open = true;
     assert_eq!(command_line_cursor(&mut app, 48).1, None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn git_request(
+    op: crate::git_remote::Op,
+    question: &[&str],
+    button: &'static str,
+) -> crate::git_remote::Request {
+    crate::git_remote::Request {
+        op,
+        dir: std::env::temp_dir(),
+        args: Vec::new(),
+        question: question.iter().map(|line| line.to_string()).collect(),
+        button,
+        pushed: String::new(),
+    }
+}
+
+#[test]
+fn git_commit_asks_for_the_message_in_the_nc_frame_and_shows_commit_while_it_runs() {
+    let mut app = App::new().unwrap();
+    let mut field = crate::transfer::TextField::new(String::new());
+    for c in "Fix the thing".chars() {
+        field.insert(c);
+    }
+    app.dialog = Dialog::GitCommit(crate::app::GitCommitDialog {
+        prep: crate::git_remote::CommitPrep {
+            dir: std::env::temp_dir(),
+            staged: 3,
+            branch: Some("master".to_string()),
+        },
+        field,
+        editing: true,
+    });
+    let terminal = draw_app(&mut app);
+    let text = buffer_text(terminal.backend().buffer());
+    let top = text
+        .lines()
+        .find(|line| line.contains('\u{2554}'))
+        .unwrap_or_else(|| panic!("no double frame: {text}"));
+    assert!(top.contains("Git Commit"), "{top}");
+    assert!(text.contains("Commit 3 staged files on master"), "{text}");
+    assert!(text.contains("Fix the thing"), "{text}");
+    assert!(
+        text.contains("Commit ") && text.contains("Cancel"),
+        "{text}"
+    );
+    for hit in [
+        crate::app::DialogHit::Field,
+        crate::app::DialogHit::Button(0),
+        crate::app::DialogHit::Button(1),
+    ] {
+        assert!(
+            app.dialog_tiles.iter().any(|(_, h)| *h == hit),
+            "{hit:?} clickable"
+        );
+    }
+
+    app.dialog = Dialog::None;
+    for (op, sign) in [
+        (crate::git_remote::Op::Commit, "Commit\u{2026}"),
+        (crate::git_remote::Op::Fetch, "Fetch\u{2026}"),
+    ] {
+        app.git_op = Some(crate::app::GitOp::running(git_request(op, &[], "")));
+        let terminal = draw_app(&mut app);
+        let text = buffer_text(terminal.backend().buffer());
+        let top = text.lines().next().unwrap();
+        assert!(top.trim_end().ends_with(sign), "{top}");
+        app.git_op = None;
+    }
+}
+
+#[test]
+fn git_push_asks_in_the_nc_frame_and_shows_push_on_the_menu_bar_while_it_runs() {
+    let mut app = App::new().unwrap();
+    app.dialog = Dialog::ConfirmGit(git_request(
+        crate::git_remote::Op::Push,
+        &["Push 3 commits to origin/master?"],
+        "Push",
+    ));
+    let terminal = draw_app(&mut app);
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("Git Push"), "{text}");
+    assert!(text.contains("Push 3 commits to origin/master?"), "{text}");
+    assert!(text.contains("Cancel"), "{text}");
+    assert!(
+        app.dialog_tiles
+            .iter()
+            .any(|(_, hit)| *hit == crate::app::DialogHit::Button(1)),
+        "both buttons clickable"
+    );
+
+    app.dialog = Dialog::None;
+    app.git_op = Some(crate::app::GitOp::running(git_request(
+        crate::git_remote::Op::Pull,
+        &[],
+        "Pull",
+    )));
+    let terminal = draw_app(&mut app);
+    let text = buffer_text(terminal.backend().buffer());
+    let top = text.lines().next().unwrap();
+    assert!(top.trim_end().ends_with("Pull\u{2026}"), "{top}");
+    assert!(app.menu_bar_free.right() < 80, "the readout isn't free");
+    app.git_op = None;
 }

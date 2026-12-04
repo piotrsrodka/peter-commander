@@ -8,8 +8,9 @@ The built-in text editor (F4), and `pce`, the same editor on its own.
 
 - F4 (or Enter on a text file) edits the file in the other pane; F4 again
   makes it full screen.
-- Tab switches the keyboard between the editor and the file list beside it
-  (there F4 edits another file, F3 views one).
+- A click on the file list beside the editor gives it the keyboard (there
+  F4 edits another file, F3 views one); Tab there, or a click in the text,
+  gives it back. In the editor Tab indents.
 - Command > Open Editor starts an untitled text.
 - Esc clears a selection, or else closes the editor and goes back to the
   quick view you came from.
@@ -34,14 +35,21 @@ Notepad keys:
 | Ctrl+←/→ | Move by word |
 | Home / End | Line start / end |
 | Ctrl+Home / Ctrl+End | File start / end |
-| Tab (full screen) | 4 spaces |
-| Shift+Tab | Remove 4 spaces |
+| Tab | Indent (see below) |
+| Shift+Tab | Unindent: a tab or up to 4 spaces off the line's start |
 | Ctrl+Backspace / Ctrl+Delete | Delete a word |
 | Ctrl+F | Find |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line: `12`, or `12:5` for line and column |
 | F9, Alt+E | Menu, Edit menu |
 
+- Tab puts in spaces up to the next multiple of 4 columns, or a real tab
+  character in Makefiles (`Makefile`, `GNUmakefile`, `*.mk`), Go files and
+  files already indented mostly with tabs (judged by the first few hundred
+  indented lines). `.editorconfig` isn't read.
+- With a selection over several lines, Tab indents each of them by one level
+  and Shift+Tab unindents them; the same lines stay selected, and Ctrl+Z
+  undoes it in one step. Empty lines aren't indented.
 - In Find, typing searches as you go (case doesn't matter); Enter keeps the
   match selected, Esc clears it; F3 goes on.
 - The bracket at the cursor is marked with its partner: `()`, `[]`, `{}`,

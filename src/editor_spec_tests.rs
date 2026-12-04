@@ -291,12 +291,43 @@ fn shift_letter_inserts_uppercase() {
 
 #[test]
 fn tab_inserts_four_spaces() {
-    // Full screen: in its pane, Tab gives the keyboard to the file list.
+    // In its pane as full screen: Tab is indentation, not the way to the
+    // file list.
     let mut f = fx("tab", "x");
-    f.press(K::F(4));
     f.press(K::Tab);
     assert_eq!(f.text(), "    x");
     assert_eq!(f.cur(), (0, 4));
+    assert!(f.app.editor_has_focus());
+    f.press(K::F(4));
+    f.press(K::Tab);
+    assert_eq!(f.text(), "        x");
+}
+
+#[test]
+fn tab_indents_and_shift_tab_unindents_selected_lines_in_one_undo_step() {
+    let mut f = fx("tabblock", "a\n\n  b\nc");
+    // From the start of "a" to the start of "c": c's line isn't in it.
+    f.key(K::Down, M::SHIFT);
+    f.key(K::Down, M::SHIFT);
+    f.key(K::Down, M::SHIFT);
+    f.press(K::Tab);
+    assert_eq!(f.ed().lines(), ["    a", "", "      b", "c"]);
+    // Still the same three lines selected, from their starts.
+    let ed = f.ed();
+    assert_eq!(
+        ed.selection(),
+        Some((editor::Pos::new(0, 0), editor::Pos::new(3, 0)))
+    );
+    f.press(K::BackTab);
+    f.press(K::BackTab);
+    assert_eq!(f.ed().lines(), ["a", "", "b", "c"]);
+    // Each was one step.
+    f.ctrl_ch('z');
+    assert_eq!(f.ed().lines(), ["a", "", "  b", "c"]);
+    f.ctrl_ch('z');
+    assert_eq!(f.ed().lines(), ["    a", "", "      b", "c"]);
+    f.ctrl_ch('z');
+    assert_eq!(f.text(), "a\n\n  b\nc");
 }
 
 #[test]
@@ -751,8 +782,6 @@ fn undo_after_save_marks_modified_again_and_redo_returns_to_saved() {
 fn undo_everything_restores_original_through_many_kinds_of_edits() {
     let orig = "zażółć\ngęślą jaźń\n";
     let mut f = fx("undo3", orig);
-    // Full screen, where Tab is four spaces.
-    f.press(K::F(4));
     let before = f.text();
     f.typ("abc ");
     f.press(K::Enter);
@@ -1231,9 +1260,9 @@ fn pseudo_random_key_storm_never_panics_or_corrupts() {
         if step % 97 == 0 {
             f.draw(25, 7);
         }
-        // Through the pane layout and back: full screen, Tab stays text
-        // (in the pane it hands the keyboard to the file list, and keys
-        // there could open whatever else is in the temp directory).
+        // Through the pane layout and back: full screen, and keys there
+        // must not reach the file list (it could open whatever else is in
+        // the temp directory), which Tab no longer hands them to anyway.
         if step % 500 == 0 {
             f.key(K::F(4), M::NONE);
             f.draw(25, 7);

@@ -16,7 +16,8 @@ use unicode_width::UnicodeWidthChar;
 use crate::transfer::{TextField, is_text_input};
 
 /// Columns between tab stops, both for showing tab characters already in a
-/// file and for what the Tab key inserts (that many spaces).
+/// file and for what the Tab key inserts (spaces up to the next stop, in a
+/// file indented with spaces).
 pub const TAB_WIDTH: usize = 4;
 
 /// Files bigger than this go to the external editor instead: the whole text
@@ -67,9 +68,12 @@ pub enum Motion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Insert(char),
-    /// Tab: `TAB_WIDTH` spaces, never a tab character.
+    /// Tab: indentation — spaces to the next tab stop, or a tab character in
+    /// a file indented with tabs (see `Editor::indents_with_tabs`). With a
+    /// selection over several lines, indents each of them.
     Tab,
-    /// Shift+Tab: removes up to `TAB_WIDTH` spaces from the start of the line.
+    /// Shift+Tab: takes one level of indentation (a tab, or up to
+    /// `TAB_WIDTH` spaces) off the cursor's line, or each selected line.
     Unindent,
     NewLine,
     Backspace,
@@ -679,6 +683,37 @@ pub(crate) fn class(c: char) -> CharClass {
 }
 
 /// A hash of the whole text, to tell it from the saved one.
+/// Files whose names say they're indented with tabs: Makefiles, where a
+/// recipe line must start with one, and Go, whose `gofmt` uses them.
+fn name_wants_tabs(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    matches!(name.as_ref(), "Makefile" | "makefile" | "GNUmakefile")
+        || matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("mk" | "go")
+        )
+}
+
+/// Whether most of the first few hundred indented lines start with a tab
+/// rather than a space.
+fn mostly_tab_indented(lines: &[String]) -> bool {
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    for line in lines {
+        match line.as_bytes().first() {
+            Some(b'\t') => tabs += 1,
+            Some(b' ') => spaces += 1,
+            _ => continue,
+        }
+        if tabs + spaces >= 500 {
+            break;
+        }
+    }
+    tabs > spaces
+}
+
 fn text_hash(lines: &[String]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
@@ -866,6 +901,9 @@ pub struct Editor {
     /// The file's permission bits as opened, for a copy made of it by Save
     /// As (a private file stays private); `None` for Untitled.
     pub mode: Option<u32>,
+    /// Whether the file's own indentation, as opened, is mostly tabs: then
+    /// Tab puts in a tab character (see `indents_with_tabs`).
+    tab_indented: bool,
     /// Counts every change to `lines`, so what's worked out from them can be
     /// kept until they change: unlike `version`, it never goes back.
     text_gen: u64,
@@ -965,6 +1003,7 @@ impl Editor {
         let lines: Vec<String> = body.split('\n').map(String::from).collect();
         let saved_lines = lines.len();
         let saved_hash = text_hash(&lines);
+        let tab_indented = mostly_tab_indented(&lines);
         let bytes = body.len();
         Ok(Editor {
             path,
@@ -997,6 +1036,7 @@ impl Editor {
             find: None,
             last_search: String::new(),
             message: None,
+            tab_indented,
             text_gen: 0,
             layout: RefCell::default(),
             folded: RefCell::default(),
@@ -1636,11 +1676,8 @@ impl Editor {
                 }
                 self.replace_selection(EditKind::Typing, &c.to_string());
             }
-            Command::Tab => {
-                self.merge = None;
-                self.replace_selection(EditKind::Other, &" ".repeat(TAB_WIDTH));
-            }
-            Command::Unindent => self.unindent(),
+            Command::Tab => self.tab(),
+            Command::Unindent => self.shift_lines(false),
             Command::NewLine => {
                 self.merge = None;
                 self.replace_selection(EditKind::Other, "\n");
@@ -1703,28 +1740,117 @@ impl Editor {
         self.edit(EditKind::Other, start, end, "");
     }
 
-    /// Shift+Tab: takes up to `TAB_WIDTH` spaces off the start of the
-    /// cursor's line, the cursor staying on the same text.
-    fn unindent(&mut self) {
+    /// Whether Tab puts in a tab character rather than spaces: in files
+    /// that need tabs (Makefiles), are written with them by convention (Go),
+    /// or are indented mostly with tabs already.
+    pub fn indents_with_tabs(&self) -> bool {
+        self.tab_indented || name_wants_tabs(&self.path)
+    }
+
+    /// One level of indentation: a tab, or `TAB_WIDTH` spaces.
+    fn indent_unit(&self) -> String {
+        if self.indents_with_tabs() {
+            "\t".to_string()
+        } else {
+            " ".repeat(TAB_WIDTH)
+        }
+    }
+
+    /// Tab: with a selection over more than one line, indents those lines;
+    /// otherwise indentation goes in at the cursor (replacing a selection
+    /// within the line) — a tab, or spaces up to the next tab stop.
+    fn tab(&mut self) {
         self.merge = None;
-        let line = self.cursor.line;
-        let spaces = self.lines[line]
-            .chars()
-            .take(TAB_WIDTH)
-            .take_while(|&c| c == ' ')
-            .count();
-        self.anchor = None;
-        if spaces == 0 {
+        if let Some((start, end)) = self.selection()
+            && start.line != end.line
+        {
+            self.shift_lines(true);
             return;
         }
-        let col = self.cursor.col.saturating_sub(spaces);
+        let start = self.selection().map_or(self.cursor, |(start, _)| start);
+        let text = if self.indents_with_tabs() {
+            "\t".to_string()
+        } else {
+            let chars: Vec<char> = self.lines[start.line].chars().collect();
+            let x = width_of(&chars, 0, start.col.min(chars.len()));
+            " ".repeat(TAB_WIDTH - x % TAB_WIDTH)
+        };
+        self.replace_selection(EditKind::Other, &text);
+    }
+
+    /// The lines Tab/Shift+Tab work on: the selected ones (not the last if
+    /// the selection ends at its very start), or the cursor's.
+    fn block_lines(&self) -> (usize, usize) {
+        match self.selection() {
+            Some((start, end)) if end.line > start.line && end.col == 0 => {
+                (start.line, end.line - 1)
+            }
+            Some((start, end)) => (start.line, end.line),
+            None => (self.cursor.line, self.cursor.line),
+        }
+    }
+
+    /// Indents (`indent`) or unindents the lines of `block_lines` by one
+    /// level, as a single undo step; the cursor and the selection stay on
+    /// the same text. Empty lines aren't indented (no trailing blanks);
+    /// unindenting takes a leading tab, or up to `TAB_WIDTH` leading spaces.
+    fn shift_lines(&mut self, indent: bool) {
+        self.merge = None;
+        let (first, last) = self.block_lines();
+        let unit = self.indent_unit();
+        let unit_len = unit.chars().count();
+        // Characters added (or removed) at the start of each line.
+        let mut shifts = Vec::with_capacity(last - first + 1);
+        let mut new_lines = Vec::with_capacity(last - first + 1);
+        for line in &self.lines[first..=last] {
+            if indent {
+                if line.is_empty() {
+                    shifts.push(0);
+                    new_lines.push(String::new());
+                } else {
+                    shifts.push(unit_len);
+                    new_lines.push(format!("{unit}{line}"));
+                }
+            } else {
+                let removed = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.chars()
+                        .take(TAB_WIDTH)
+                        .take_while(|&c| c == ' ')
+                        .count()
+                };
+                shifts.push(removed);
+                new_lines.push(line[removed..].to_string());
+            }
+        }
+        if shifts.iter().all(|&n| n == 0) {
+            return;
+        }
+        let remap = |pos: Pos| {
+            if pos.line < first || pos.line > last {
+                return pos;
+            }
+            let n = shifts[pos.line - first];
+            let col = if indent {
+                // Whole lines selected from their start stay that way.
+                if pos.col == 0 { 0 } else { pos.col + n }
+            } else {
+                pos.col.saturating_sub(n)
+            };
+            Pos::new(pos.line, col)
+        };
+        let cursor = remap(self.cursor);
+        let anchor = self.anchor.map(remap);
+        let end = Pos::new(last, self.line_len(last));
         self.edit(
             EditKind::Other,
-            Pos::new(line, 0),
-            Pos::new(line, spaces),
-            "",
+            Pos::new(first, 0),
+            end,
+            &new_lines.join("\n"),
         );
-        self.cursor = Pos::new(line, col);
+        self.cursor = cursor;
+        self.anchor = anchor.filter(|&anchor| anchor != cursor);
     }
 
     fn undo(&mut self) {
@@ -2343,6 +2469,84 @@ mod tests {
         assert_eq!(ed.cursor(), Pos::new(0, 1));
         press(&mut ed, KeyCode::BackTab);
         assert_eq!(text(&ed), "x");
+    }
+
+    #[test]
+    fn tab_goes_to_the_next_tab_stop() {
+        let mut ed = editor("ab\nc\tx");
+        ed.cursor = Pos::new(0, 2);
+        press(&mut ed, KeyCode::Tab);
+        assert_eq!(ed.lines()[0], "ab  ");
+        assert_eq!(x_of(&ed.lines()[0], ed.cursor().col), 4);
+        // After a tab character, from where it ends on screen.
+        ed.cursor = Pos::new(1, 3);
+        press(&mut ed, KeyCode::Tab);
+        assert_eq!(ed.lines()[1], "c\tx   ");
+        // Over a selection within a line: it goes, the spaces from its start.
+        ed.anchor = Some(Pos::new(0, 1));
+        ed.cursor = Pos::new(0, 3);
+        press(&mut ed, KeyCode::Tab);
+        assert_eq!(ed.lines()[0], "a    ");
+    }
+
+    #[test]
+    fn tab_is_a_tab_character_in_files_indented_with_tabs() {
+        for name in ["Makefile", "GNUmakefile", "rules.mk", "main.go"] {
+            let mut ed = Editor::from_bytes(PathBuf::from(name), b"x").unwrap();
+            assert!(ed.indents_with_tabs(), "{name}");
+            press(&mut ed, KeyCode::Tab);
+            assert_eq!(ed.lines()[0], "\tx", "{name}");
+        }
+        // By the file's own indentation, mostly tabs.
+        let mut ed =
+            Editor::from_bytes(PathBuf::from("a.c"), b"int f()\n{\n\tx;\n\ty;\n  z;\n}\n").unwrap();
+        assert!(ed.indents_with_tabs());
+        press(&mut ed, KeyCode::Tab);
+        assert_eq!(ed.lines()[0], "\tint f()");
+        // Mostly spaces, or no indentation at all: spaces.
+        let ed = Editor::from_bytes(PathBuf::from("a.c"), b"a\n  b\n  c\n\td\n").unwrap();
+        assert!(!ed.indents_with_tabs());
+        let ed = Editor::from_bytes(PathBuf::from("a.txt"), b"a\nb\n").unwrap();
+        assert!(!ed.indents_with_tabs());
+    }
+
+    #[test]
+    fn shift_tab_takes_a_tab_or_up_to_four_spaces() {
+        let mut ed = editor("\t\tx\n      y\n  z");
+        ed.cursor = Pos::new(0, 3);
+        press(&mut ed, KeyCode::BackTab);
+        assert_eq!(ed.lines()[0], "\tx");
+        assert_eq!(ed.cursor(), Pos::new(0, 2));
+        ed.cursor = Pos::new(1, 1);
+        press(&mut ed, KeyCode::BackTab);
+        assert_eq!(ed.lines()[1], "  y");
+        assert_eq!(ed.cursor(), Pos::new(1, 0));
+        // A selection over two lines, the cursor's end first.
+        ed.anchor = Some(Pos::new(2, 3));
+        ed.cursor = Pos::new(1, 2);
+        press(&mut ed, KeyCode::BackTab);
+        assert_eq!(ed.lines(), ["\tx", "y", "z"]);
+        assert_eq!(ed.selection(), Some((Pos::new(1, 0), Pos::new(2, 1))));
+        // Nothing left to take: no change, no undo step.
+        let undo_steps = ed.undo.len();
+        press(&mut ed, KeyCode::BackTab);
+        assert_eq!(ed.undo.len(), undo_steps);
+        // Undo brings the lines and the selection back.
+        ctrl(&mut ed, KeyCode::Char('z'));
+        assert_eq!(ed.lines(), ["\tx", "  y", "  z"]);
+        assert_eq!(ed.selection(), Some((Pos::new(1, 2), Pos::new(2, 3))));
+    }
+
+    #[test]
+    fn tab_over_lines_indents_each_with_tabs_in_a_makefile() {
+        let mut ed = Editor::from_bytes(PathBuf::from("Makefile"), b"all:\nx\ny\n").unwrap();
+        ed.anchor = Some(Pos::new(1, 0));
+        ed.cursor = Pos::new(2, 1);
+        press(&mut ed, KeyCode::Tab);
+        assert_eq!(ed.lines(), ["all:", "\tx", "\ty"]);
+        assert_eq!(ed.selection(), Some((Pos::new(1, 0), Pos::new(2, 2))));
+        press(&mut ed, KeyCode::BackTab);
+        assert_eq!(ed.lines(), ["all:", "x", "y"]);
     }
 
     #[test]

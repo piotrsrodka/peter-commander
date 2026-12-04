@@ -28,6 +28,7 @@ no Python, no plugins to set up.
 - **Quick view (F3):** syntax colours for 68 languages, NC-style hex, images, diffs.
 - **Built-in editor (F4)** with Notepad keys and bracket matching; alone as `pce`, a fine `$EDITOR`.
 - **Git Changes (Ctrl+G):** stage with F2, discard with F8, readable coloured diffs, unpushed commits.
+- **Git Fetch, Pull, Commit and Push** in the Command menu: in the background, pull fast-forward only, commit what's staged.
 - **Git status in the listing:** changed files lettered, ignored ones dimmed, branch with ahead/behind.
 - **Tree view** in either pane; copy, move and delete work on nested files.
 - **Archives:** browse zip and tar like directories, unpack, compress; peek into `.gz`/`.xz`.

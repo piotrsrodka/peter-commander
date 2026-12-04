@@ -403,7 +403,7 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
 
     if app.editor.is_some() {
         // The editor takes the other pane, like the quick view; the listing
-        // beside it has the highlight only while it has the keyboard (Tab).
+        // beside it has the highlight only while it has the keyboard (a click).
         let (list_area, editor_area) = match app.active {
             Side::Left => (panes[0], panes[1]),
             Side::Right => (panes[1], panes[0]),
@@ -537,8 +537,11 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
         } => draw_input_dialog(
             frame,
             app.classic_style,
-            kind.title(),
-            kind.prompt(),
+            InputDialog {
+                title: kind.title(),
+                prompt: kind.prompt(),
+                ok: "OK",
+            },
             field,
             *editing,
             app.dialog_cancel_focused,
@@ -555,8 +558,11 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
             draw_input_dialog(
                 frame,
                 app.classic_style,
-                "Rename",
-                &format!("Rename \"{old_name}\" to:"),
+                InputDialog {
+                    title: "Rename",
+                    prompt: &format!("Rename \"{old_name}\" to:"),
+                    ok: "OK",
+                },
                 field,
                 *editing,
                 app.dialog_cancel_focused,
@@ -595,6 +601,21 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
         Dialog::ConfirmChange(confirm) => {
             draw_change_confirm_dialog(frame, app.classic_style, confirm, app.dialog_cancel_focused)
         }
+        Dialog::ConfirmGit(request) => {
+            draw_git_confirm_dialog(frame, app.classic_style, request, app.dialog_cancel_focused)
+        }
+        Dialog::GitCommit(commit) => draw_input_dialog(
+            frame,
+            app.classic_style,
+            InputDialog {
+                title: crate::git_remote::Op::Commit.title(),
+                prompt: &commit.prep.question(),
+                ok: "Commit",
+            },
+            &commit.field,
+            commit.editing,
+            app.dialog_cancel_focused,
+        ),
         Dialog::None => Vec::new(),
     };
 
@@ -737,7 +758,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
         "Built-in editor",
         &[
             "F4 opens the file in the other pane; F4 again: full screen.",
-            "Tab: keys to the list beside it (F4 edits, F3 views) and back.",
+            "A click on the list beside it gives it the keys; Tab back.",
             "Esc clears a selection, or else closes the editor (also there).",
             "Closing and quitting ask first about unsaved changes.",
             "Ctrl+S        Save           Ctrl+Z/Y      Undo/redo",
@@ -745,7 +766,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+A        Select all     Ctrl+C/X/V    Copy/cut/paste",
             "Shift+arrows  Select         Ctrl+\u{2190}/\u{2192}      Move by word",
             "Home/End      Line start/end Ctrl+Home/End File start/end",
-            "Tab (full sc.) 4 spaces      Shift+Tab     Remove 4 spaces",
+            "Tab           Indent         Shift+Tab     Unindent",
+            "Tab: spaces, or a tab in Makefiles, Go, tab-indented files;",
+            "with lines selected, Tab/Shift+Tab shift them all.",
             "Ctrl+Bksp/Del Delete a word  F9, Alt+E     Menu, Edit menu",
             "Ctrl+F        Find           F3/Shift+F3   Next/previous",
             "Ctrl+G        Go to line     12, or 12:5 for line and column",
@@ -897,6 +920,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "\u{2500}\u{2500} line 12 for each hunk) or git's own; Settings picks",
             "the one to start with. Ctrl+G there: a line of the new file.",
             "The view follows git by itself, with Git status off as well.",
+            "",
+            "Command > Git Fetch (never by itself), Pull (asked; fast-forward",
+            "only), Commit (what F2 staged), Push (asked). Git asks no passwords.",
         ],
     ),
     (
@@ -2064,6 +2090,35 @@ fn draw_save_over_dialog(
     draw_dialog_frame(frame, classic_style, "Save As", sections, false)
 }
 
+/// Command > Git Push or Git Pull: what's about to run, Push (or Pull)
+/// focused, Cancel beside it.
+fn draw_git_confirm_dialog(
+    frame: &mut Frame,
+    classic_style: bool,
+    request: &crate::git_remote::Request,
+    cancel: bool,
+) -> DialogTiles {
+    let pal = dialog_palette(classic_style);
+    let lines = request
+        .question
+        .iter()
+        .map(|line| {
+            DialogLine::Text(Line::from(Span::styled(
+                line.clone(),
+                Style::default().fg(pal.fg),
+            )))
+        })
+        .collect();
+    let sections = vec![
+        lines,
+        vec![button_row(
+            &[(request.button, !cancel), ("Cancel", cancel)],
+            &pal,
+        )],
+    ];
+    draw_dialog_frame(frame, classic_style, request.op.title(), sections, false)
+}
+
 /// Closing the editor (or quitting) with unsaved changes, as Notepad asks.
 fn draw_unsaved_dialog(
     frame: &mut Frame,
@@ -2331,11 +2386,18 @@ fn human_bytes(bytes: u64) -> String {
 
 /// Rename and MkDir/New file: a label line, the editable field and a button
 /// row.
+/// What an input dialog says: its title, the line over the field and the
+/// confirming button.
+struct InputDialog<'a> {
+    title: &'a str,
+    prompt: &'a str,
+    ok: &'a str,
+}
+
 fn draw_input_dialog(
     frame: &mut Frame,
     classic_style: bool,
-    title: &str,
-    prompt: &str,
+    text: InputDialog,
     field: &TextField,
     editing: bool,
     cancel_focused: bool,
@@ -2344,16 +2406,16 @@ fn draw_input_dialog(
     let (ok_focused, cancel_focused) = focused_buttons(editing, cancel_focused);
     let sections = vec![
         vec![DialogLine::Text(Line::from(Span::styled(
-            prompt.to_string(),
+            text.prompt.to_string(),
             Style::default().fg(pal.fg),
         )))],
         vec![text_field_line(field, editing, frame.area().width, &pal)],
         vec![button_row(
-            &[("OK", ok_focused), ("Cancel", cancel_focused)],
+            &[(text.ok, ok_focused), ("Cancel", cancel_focused)],
             &pal,
         )],
     ];
-    draw_dialog_frame(frame, classic_style, title, sections, true)
+    draw_dialog_frame(frame, classic_style, text.title, sections, true)
 }
 
 /// After the git status switch's right label when git can't be run.
@@ -2539,7 +2601,16 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, app: &mut App) {
             idx,
         ));
         x += tile_width;
-        spans.push(Span::styled(format!(" {} ", category.title), style));
+        // The first letter is the Alt+letter that opens it, picked out as
+        // in Norton Commander.
+        let mut letters = category.title.chars();
+        let first = letters.next().map(String::from).unwrap_or_default();
+        spans.push(Span::styled(" ", style));
+        spans.push(Span::styled(
+            first,
+            menu_hotkey_style(style, app.classic_style, is_selected),
+        ));
+        spans.push(Span::styled(format!("{} ", letters.as_str()), style));
     }
     let bar_bg = if app.classic_style {
         classic::MENU_BAR_BG
@@ -2555,29 +2626,51 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     // A job sent to the background keeps a small readout at the right end
-    // of the menu bar (Command > Show Progress, or Ctrl+B, brings the window back).
+    // of the menu bar (Command > Show Progress, or Ctrl+B, brings the window
+    // back); a Git Push or Pull running has one too, left of it.
+    let mut readouts = Vec::new();
     if let Some(job) = &app.job
         && !app.job_visible
     {
         let percent = (job_fraction(&job.progress()) * 100.0) as u32;
-        let label = format!(" {} {percent}%  Ctrl+B ", job.kind.verb());
-        let width = (label.chars().count() as u16).min(area.width);
+        readouts.push(format!(" {} {percent}%  Ctrl+B ", job.kind.verb()));
+    }
+    if let Some(git_op) = &app.git_op
+        && git_op.is_running()
+    {
+        readouts.push(format!(" {} ", git_op.op.busy()));
+    }
+    let style = if app.classic_style {
+        Style::default()
+            .fg(classic::MENU_BAR_SELECTED_FG)
+            .bg(classic::MENU_BAR_SELECTED_BG)
+    } else {
+        Style::default().fg(Color::White).bg(Color::Blue)
+    };
+    let mut right = area.right();
+    for label in readouts {
+        let width = (label.chars().count() as u16).min(right.saturating_sub(area.x));
         app.menu_bar_free.width = app.menu_bar_free.width.saturating_sub(width);
-        let style = if app.classic_style {
-            Style::default()
-                .fg(classic::MENU_BAR_SELECTED_FG)
-                .bg(classic::MENU_BAR_SELECTED_BG)
-        } else {
-            Style::default().fg(Color::White).bg(Color::Blue)
-        };
+        right -= width;
         frame.render_widget(
             Paragraph::new(label).style(style),
             Rect {
-                x: area.x + area.width - width,
+                x: right,
                 width,
                 ..area
             },
         );
+    }
+}
+
+/// The menu bar title's first letter (its Alt+letter): Norton Commander's
+/// yellow on the classic turquoise bar, red on the terminal theme's gray
+/// one; on the open title, whose colours say it's open, underlined instead.
+fn menu_hotkey_style(title: Style, classic_style: bool, selected: bool) -> Style {
+    match (selected, classic_style) {
+        (true, _) => title.add_modifier(Modifier::UNDERLINED),
+        (false, true) => title.fg(classic::MENU_BAR_HOTKEY_FG),
+        (false, false) => title.fg(Color::Red),
     }
 }
 
@@ -3256,11 +3349,12 @@ mod classic {
     pub const HIGHLIGHT_FG: Color = Color::Rgb(0, 0, 0);
 
     // Menu bar and dropdown — same turquoise background as the dropdown,
-    // not black, with mostly-white text (a single accelerator letter is
-    // yellow in the reference screenshot; not implemented yet).
+    // not black, with mostly-white text; a title's accelerator letter is
+    // yellow, as in the reference screenshot.
     pub const MENU_BG: Color = Color::Rgb(0, 170, 170);
     pub const MENU_BAR_BG: Color = MENU_BG;
     pub const MENU_BAR_FG: Color = Color::Rgb(255, 255, 255);
+    pub const MENU_BAR_HOTKEY_FG: Color = Color::Rgb(0xFF, 0xFF, 0x55);
     pub const MENU_BAR_SELECTED_BG: Color = Color::Rgb(255, 255, 255);
     pub const MENU_BAR_SELECTED_FG: Color = Color::Rgb(0, 0, 0);
     pub const MENU_ITEM_FG: Color = Color::Rgb(255, 255, 255);
@@ -5181,7 +5275,7 @@ fn draw_editor(
     (focused, show_cursor): (bool, bool),
     standalone: bool,
 ) -> (Rect, Rect) {
-    // Without the keyboard (Tab gave it to the file list), framed like an
+    // Without the keyboard (a click gave it to the file list), framed like an
     // inactive pane, the selection still there but dimmed.
     let border_style = match (classic_style, focused) {
         (true, true) => Style::default()
@@ -5651,10 +5745,15 @@ fn editor_status_line(editor: &Editor, width: usize, focused: bool, standalone: 
             "F3 Next  Enter Select ",
             "F3 Next ",
         ],
-        (false, false, _) => &[
-            "Ctrl+S Save  Tab List  F4 Full screen ",
-            "Ctrl+S Save  Tab List ",
-            "Tab List ",
+        (false, false, true) => &[
+            "Ctrl+S Save  Esc Done  F4 Full screen ",
+            "Ctrl+S Save  Esc Done ",
+            "Esc Done ",
+        ],
+        (false, false, false) => &[
+            "Ctrl+S Save  Esc Close  F4 Full screen ",
+            "Ctrl+S Save  Esc Close ",
+            "Esc Close ",
         ],
         (true, true, _) => &[
             "F1 Help  F9 Menu  F3 Next  Shift+F3 Previous  Enter Select  Esc Done ",

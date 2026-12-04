@@ -72,6 +72,17 @@ pub enum Action {
     /// Command > Git Changes (Ctrl+G): the repo's changes listed in the
     /// active pane, and back.
     GitChanges,
+    /// Command > Git Fetch: the remote's new commits fetched (nothing
+    /// local changes), in the background; never by pc on its own.
+    GitFetch,
+    /// Command > Git Commit: what's staged committed, with the message
+    /// asked for.
+    GitCommit,
+    /// Command > Git Push: the branch's commits pushed to its upstream,
+    /// once confirmed, in the background (see `git_remote`).
+    GitPush,
+    /// Command > Git Pull: the upstream's new commits, fast-forward only.
+    GitPull,
     RenameSelected,
     SelectFile,
     SelectFiles,
@@ -124,6 +135,10 @@ impl Action {
             Action::Pane(_, item) => item.label(),
             Action::ShowProgress => "Show Progress",
             Action::GitChanges => "Git Changes",
+            Action::GitFetch => "Git Fetch",
+            Action::GitPull => "Git Pull",
+            Action::GitCommit => "Git Commit",
+            Action::GitPush => "Git Push",
             Action::RenameSelected => "Rename Selected",
             Action::SelectFile => "Select File",
             Action::SelectFiles => "Select Files",
@@ -226,7 +241,12 @@ const COMMAND: MenuCategory = MenuCategory {
     items: &[
         Action::OpenEditor,
         Action::QuickSearch,
+        Action::Separator,
         Action::GitChanges,
+        Action::GitFetch,
+        Action::GitPull,
+        Action::GitCommit,
+        Action::GitPush,
         Action::Separator,
         Action::ShowTerminal,
         Action::ShowLogs,

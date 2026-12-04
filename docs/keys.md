@@ -26,7 +26,7 @@ the help pages).
 
 | Key | Does |
 |---|---|
-| Tab | Switch the active pane (or onto the quick view or editor beside it) |
+| Tab | Switch the active pane (or onto the quick view beside it, or back to the editor) |
 | Up / Down | Move the selection |
 | Home / End | Top / bottom of the listing |
 | PgUp / PgDn | Move by one screenful |
@@ -80,7 +80,9 @@ buttons, Enter presses the focused one, Esc cancels.
 
 ## Editor
 
-See [Editor: keys](editor.md#keys). In `pce`, Esc, F10 or Ctrl+Q close it.
+See [Editor: keys](editor.md#keys). Tab indents there (Shift+Tab unindents),
+so the way out is Esc, or a click on the file list beside it. In `pce`, Esc,
+F10 or Ctrl+Q close it.
 
 ## Git Changes
 

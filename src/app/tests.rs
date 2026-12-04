@@ -5164,3 +5164,386 @@ fn space_ticks_wrap_lines_in_options_and_keeps_the_menu_open() {
     assert!(app.menu_open && !app.dialog_is_settings());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Polls Git Push or Pull along until it's done with git or shows what it
+/// found; the test fails if git takes too long.
+fn settle_git_op(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.git_op.is_some() {
+        assert!(Instant::now() < deadline, "git took too long");
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll_git_op();
+    }
+}
+
+/// Command's git items that run git on the repo (not the Changes view).
+const GIT_OPS: [Action; 4] = [
+    Action::GitFetch,
+    Action::GitPull,
+    Action::GitCommit,
+    Action::GitPush,
+];
+
+#[test]
+fn the_command_menu_s_git_section_goes_changes_fetch_pull_commit_push() {
+    let command = crate::menu::MENU_BAR
+        .iter()
+        .find(|category| category.title == "Command")
+        .unwrap();
+    let start = command
+        .items
+        .iter()
+        .position(|item| *item == Action::GitChanges)
+        .unwrap();
+    assert_eq!(command.items[start - 1], Action::Separator);
+    assert_eq!(
+        command.items[start..start + 6],
+        [
+            Action::GitChanges,
+            Action::GitFetch,
+            Action::GitPull,
+            Action::GitCommit,
+            Action::GitPush,
+            Action::Separator,
+        ]
+    );
+    let labels: Vec<&str> = command.items[start..start + 5]
+        .iter()
+        .map(Action::label)
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Git Changes",
+            "Git Fetch",
+            "Git Pull",
+            "Git Commit",
+            "Git Push"
+        ]
+    );
+}
+
+#[test]
+fn git_push_and_pull_are_greyed_outside_a_repo_and_without_git() {
+    let base = std::env::temp_dir().join("pc_test_git_push_greyed");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = app_with_panes(&base, &base);
+    assert!(app.git_status);
+    // No status: not a repo.
+    for action in GIT_OPS {
+        assert!(!app.action_enabled(action), "{action:?}");
+    }
+    // In one, as git said.
+    let (mut app, repo) = app_in_repo("pc_test_git_push_greyed_repo");
+    for action in GIT_OPS {
+        assert!(app.action_enabled(action), "{action:?}");
+    }
+    // One at a time.
+    app.run_action(Action::GitPush).unwrap();
+    assert!(app.git_op.is_some());
+    for action in GIT_OPS {
+        assert!(!app.action_enabled(action), "{action:?}");
+    }
+    app.git_op = None;
+    // Without git: greyed, and a note says why.
+    app.git_available = false;
+    for action in GIT_OPS {
+        assert!(!app.action_enabled(action), "{action:?}");
+        app.run_action(action).unwrap();
+        assert!(app.git_op.is_none());
+        assert_eq!(app.error_dialog.take().as_deref(), Some("git not found"));
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn git_push_and_pull_with_the_git_status_setting_off_go_by_the_dot_git() {
+    let base = std::env::temp_dir().join("pc_test_git_push_setting_off");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+    std::fs::create_dir_all(base.join("plain")).unwrap();
+    let mut app = app_with_panes(&base.join("repo"), &base.join("plain"));
+    app.git_status = false;
+    assert!(app.action_enabled(Action::GitPush));
+    app.active = Side::Right;
+    assert!(!app.action_enabled(Action::GitPush));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn git_push_from_the_menu_asks_pushes_and_says_so() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_git_push_app";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    push(&work);
+    let branch = git(&work, &["symbolic-ref", "--short", "HEAD"]);
+    let mut app = app_with_panes(&work, &work);
+
+    // Nothing ahead: said in passing, no dialog.
+    app.run_action(Action::GitPush).unwrap();
+    settle_git_op(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.flash.take().unwrap().0, "Nothing to push");
+
+    for file in ["b.txt", "c.txt"] {
+        std::fs::write(work.join(file), "x\n").unwrap();
+        commit_all(&work, file);
+    }
+    app.run_action(Action::GitPush).unwrap();
+    settle_git_op(&mut app);
+    let Dialog::ConfirmGit(request) = &app.dialog else {
+        panic!("no dialog");
+    };
+    assert_eq!(
+        request.question,
+        [format!("Push 2 commits to origin/{branch}?")]
+    );
+    assert!(!app.dialog_cancel_focused, "Push is the default");
+    // Cancel: nothing runs.
+    app.cancel_dialog();
+    assert!(app.git_op.is_none());
+
+    app.run_action(Action::GitPush).unwrap();
+    settle_git_op(&mut app);
+    app.confirm_dialog().unwrap();
+    assert!(app.git_op.as_ref().is_some_and(GitOp::is_running));
+    assert!(app.git_pending(), "the loop keeps polling");
+    settle_git_op(&mut app);
+    assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+    assert_eq!(
+        app.flash.take().unwrap().0,
+        format!("Pushed 2 commits to origin/{branch}")
+    );
+    assert!(app.left.git.is_waiting(), "git status asked again");
+    assert!(matches!(
+        crate::git_remote::look(&work),
+        crate::git_remote::Branch::Tracking { ahead: Some(0), .. }
+    ));
+    remove(name);
+}
+
+#[test]
+fn a_diverged_git_pull_shows_git_s_message_in_the_error_box() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_git_pull_app";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    push(&work);
+    let other = clone_origin(name, "other");
+    std::fs::write(other.join("theirs.txt"), "x\n").unwrap();
+    commit_all(&other, "theirs");
+    git(&other, &["push", "-q"]);
+    let mut app = app_with_panes(&work, &work);
+
+    // Behind only: a fast-forward.
+    app.run_action(Action::GitPull).unwrap();
+    settle_git_op(&mut app);
+    let Dialog::ConfirmGit(request) = &app.dialog else {
+        panic!("no dialog");
+    };
+    assert_eq!(request.button, "Pull");
+    app.confirm_dialog().unwrap();
+    settle_git_op(&mut app);
+    let short = git(&work, &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(
+        app.flash.take().unwrap().0,
+        format!("Pulled: fast-forward to {short}")
+    );
+    assert!(app.left.entries.iter().any(|e| e.name == "theirs.txt"));
+
+    // Diverged: refused, git's words in the error box.
+    std::fs::write(other.join("more.txt"), "x\n").unwrap();
+    commit_all(&other, "more");
+    git(&other, &["push", "-q"]);
+    std::fs::write(work.join("ours.txt"), "x\n").unwrap();
+    let ours = commit_all(&work, "ours");
+    app.run_action(Action::GitPull).unwrap();
+    settle_git_op(&mut app);
+    app.confirm_dialog().unwrap();
+    settle_git_op(&mut app);
+    let error = app.error_dialog.take().unwrap();
+    assert!(!app.error_dialog_is_notice);
+    assert!(error.starts_with("Git Pull failed: "), "{error}");
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), ours);
+    remove(name);
+}
+
+#[test]
+fn git_fetch_runs_unasked_and_says_how_far_behind_the_upstream_is() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_git_fetch_app";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    push(&work);
+    let branch = git(&work, &["symbolic-ref", "--short", "HEAD"]);
+    let other = clone_origin(name, "other");
+    for file in ["b.txt", "c.txt", "d.txt"] {
+        std::fs::write(other.join(file), "x\n").unwrap();
+        commit_all(&other, file);
+    }
+    git(&other, &["push", "-q"]);
+    let mut app = app_with_panes(&work, &work);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    app.run_action(Action::GitFetch).unwrap();
+    // No dialog at any point: it runs.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.git_op.is_some() {
+        assert!(Instant::now() < deadline, "git took too long");
+        assert!(matches!(app.dialog, Dialog::None));
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll_git_op();
+    }
+    assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+    assert_eq!(
+        app.flash.take().unwrap().0,
+        format!("Fetched: origin/{branch} is 3 commits ahead")
+    );
+    assert!(app.left.git.is_waiting(), "git status asked again");
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+    // The status row's behind count comes from it.
+    let fresh = crate::git::query(&work).unwrap();
+    assert_eq!(fresh.status.behind, 3);
+    remove(name);
+}
+
+#[test]
+fn git_fetch_without_a_remote_notes_it_and_a_failing_one_shows_the_error_box() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_git_fetch_no_remote";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    git(&work, &["remote", "remove", "origin"]);
+    let mut app = app_with_panes(&work, &work);
+    app.run_action(Action::GitFetch).unwrap();
+    settle_git_op(&mut app);
+    assert_eq!(
+        app.error_dialog.take().as_deref(),
+        Some("No remote to fetch from")
+    );
+    assert!(app.error_dialog_is_notice);
+
+    let gone = work.parent().unwrap().join("gone.git");
+    git(&work, &["remote", "add", "origin", &gone.to_string_lossy()]);
+    app.run_action(Action::GitFetch).unwrap();
+    settle_git_op(&mut app);
+    let error = app.error_dialog.take().unwrap();
+    assert!(!app.error_dialog_is_notice);
+    assert!(error.starts_with("Git Fetch failed: "), "{error}");
+    assert!(app.flash.is_none());
+    remove(name);
+}
+
+/// The Changes view of `app`'s left pane, once git has answered again
+/// and `done` says it shows what's wanted.
+fn changes_until(app: &mut App, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(app) {
+        assert!(Instant::now() < deadline, "the view never followed");
+        std::thread::sleep(Duration::from_millis(5));
+        app.poll_git();
+    }
+}
+
+#[test]
+fn git_commit_asks_for_a_message_commits_what_s_staged_and_the_view_follows() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_git_commit_app";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    push(&work);
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        // No hooks of the user's (a global `core.hooksPath`).
+        ("core.hooksPath", ".git/hooks"),
+    ] {
+        git(&work, &["config", key, value]);
+    }
+    let branch = git(&work, &["symbolic-ref", "--short", "HEAD"]);
+    let mut app = app_with_panes(&work, &work);
+
+    // Nothing staged: a note, no dialog.
+    std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+    app.run_action(Action::GitCommit).unwrap();
+    settle_git_op(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(
+        app.error_dialog.take().as_deref(),
+        Some("Nothing staged to commit (F2 in Git Changes stages a file)")
+    );
+    assert!(app.error_dialog_is_notice);
+
+    for file in ["b.txt", "c.txt"] {
+        std::fs::write(work.join(file), "x\n").unwrap();
+    }
+    git(&work, &["add", "a.txt", "b.txt", "c.txt"]);
+    changes_now(&mut app, &work);
+    assert_eq!(
+        change_rows(&app),
+        ["Staged M a.txt", "Staged A b.txt", "Staged A c.txt"]
+    );
+    app.run_action(Action::GitCommit).unwrap();
+    settle_git_op(&mut app);
+    let Dialog::GitCommit(commit) = &app.dialog else {
+        panic!("no dialog");
+    };
+    assert_eq!(
+        commit.prep.question(),
+        format!("Commit 3 staged files on {branch}")
+    );
+    assert!(commit.editing, "the field has the keys");
+    assert!(app.dialog_has_field());
+
+    // An empty message: refused, the dialog stays for one.
+    app.dialog_field_insert(' ');
+    app.activate_dialog_button().unwrap();
+    assert!(matches!(app.dialog, Dialog::GitCommit(_)));
+    assert!(app.git_op.is_none());
+    assert_eq!(
+        app.error_dialog.take().as_deref(),
+        Some("Type a commit message first")
+    );
+    // Cancel: nothing committed.
+    app.cancel_dialog();
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    app.run_action(Action::GitCommit).unwrap();
+    settle_git_op(&mut app);
+    for c in "Three files".chars() {
+        app.dialog_field_insert(c);
+    }
+    // Enter from the field commits.
+    app.activate_dialog_button().unwrap();
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(app.git_op.as_ref().is_some_and(GitOp::is_running));
+    settle_git_op(&mut app);
+    assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+    let short = git(&work, &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(
+        app.flash.take().unwrap().0,
+        format!("Committed {short}: Three files")
+    );
+    assert_ne!(git(&work, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&work, &["log", "-1", "--format=%s"]), "Three files");
+    // The view: nothing staged any more, the commit under Unpushed.
+    assert!(app.left.git.is_waiting(), "git status asked again");
+    changes_until(&mut app, |app| {
+        change_rows(app).is_empty() && commit_subjects(app) == ["Three files"]
+    });
+    remove(name);
+}

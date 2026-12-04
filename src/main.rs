@@ -8,6 +8,7 @@ mod editor_spec_tests;
 mod fs_ops;
 mod git;
 mod git_diff;
+mod git_remote;
 mod hex;
 mod image_preview;
 mod job;
@@ -559,6 +560,7 @@ fn run(
         app.sync_preview_scroll();
         app.reap_finished_children();
         app.poll_job()?;
+        app.poll_git_op();
         app.poll_git();
         app.poll_archive()?;
         app.auto_refresh(std::time::Instant::now());
@@ -1692,9 +1694,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
     }
 
     // The editor has the keyboard while it's open — after any dialog or
-    // the menu on top of it, so those still work as usual — unless Tab gave
-    // it to the file list beside it: then everything below is as with no
-    // editor open, but Tab, which gives it back.
+    // the menu on top of it, so those still work as usual — unless a click
+    // gave it to the file list beside it: then everything below is as with
+    // no editor open, but Tab, which gives it back (in the editor, Tab
+    // indents).
     if app.editor_has_focus() {
         return app.editor_key(code, modifiers);
     }
@@ -1706,7 +1709,8 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
     if app.quick_search.is_some() {
         match code {
             KeyCode::Char(c)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    || transfer::is_altgr_letter(c, modifiers) =>
             {
                 app.quick_search_push(c);
                 return Ok(());
@@ -1869,8 +1873,13 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         // Alt+<first letter> jumps straight to that menu category — Alt+F
         // for File, Alt+O for Options, Alt+C for Command — matching each
         // category's title rather than hardcoding the letters, so this
-        // stays correct if the menu bar is ever relabeled.
-        KeyCode::Char(c) if modifiers.contains(KeyModifiers::ALT) => {
+        // stays correct if the menu bar is ever relabeled. A Polish letter
+        // AltGr typed with Alt on it isn't one: it goes on to the command
+        // line below.
+        KeyCode::Char(c)
+            if modifiers.contains(KeyModifiers::ALT)
+                && !transfer::is_altgr_letter(c, modifiers) =>
+        {
             if let Some(idx) = app.menu_category_for(c) {
                 app.open_menu_at(idx);
             }
