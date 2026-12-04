@@ -47,7 +47,6 @@ sudo apt install ./peter-commander_*.deb
 Installs `peter-commander` and `pce` system-wide in `/usr/bin`. Works on
 Debian 12, Ubuntu 22.04 and newer.
 
-<!-- TODO: uncomment once the apt repo is live (packaging/debian/README.md)
 ### From the APT repository
 
 Updates then come with `sudo apt update && sudo apt upgrade`. Needs `curl`
@@ -70,7 +69,6 @@ sudo apt install peter-commander
 To remove it later: `sudo apt remove peter-commander`, then delete
 `/etc/apt/sources.list.d/peter-commander.sources` and
 `/etc/apt/keyrings/peter-commander.gpg`.
--->
 
 ## Fedora
 

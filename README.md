@@ -49,7 +49,6 @@ cd peter-commander/packaging/arch && makepkg -si
 [latest release](https://github.com/piotrsrodka/peter-commander/releases/latest), then
 `sudo apt install ./peter-commander_*.deb`.
 
-<!-- TODO: uncomment once the apt repo is live (packaging/debian/README.md)
 Or add the APT repository, so `apt upgrade` brings new versions:
 
 ```sh
@@ -65,7 +64,6 @@ EOF
 sudo apt update
 sudo apt install peter-commander
 ```
--->
 
 **Fedora** (43 and newer, `x86_64` and `aarch64`):
 
