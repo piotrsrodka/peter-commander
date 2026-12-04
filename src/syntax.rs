@@ -171,6 +171,10 @@ impl Highlight {
         false
     }
 
+    pub fn known(&self, _first: usize, _last: usize) -> Visible {
+        Visible::default()
+    }
+
     pub fn forget(&mut self) {}
 }
 
@@ -1149,6 +1153,16 @@ mod engine {
         /// Whether colours for what's on screen are still coming.
         pub fn is_pending(&self) -> bool {
             self.job.as_ref().is_some_and(Job::is_pending)
+        }
+
+        /// The colours already worked out of lines `first..=last`, without
+        /// asking for any more (the editor's bracket matching looks past
+        /// the screen, and mustn't make the worker parse all that).
+        pub fn known(&self, first: usize, last: usize) -> Visible {
+            let Some(job) = &self.job else {
+                return Visible::default();
+            };
+            job.shared.lock().visible(first / CHUNK, last / CHUNK)
         }
 
         /// Stops working out colours (the setting turned off).

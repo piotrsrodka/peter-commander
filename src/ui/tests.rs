@@ -122,8 +122,8 @@ fn menu_dropdown_shadow_survives_to_final_buffer() {
     // Recompute the same area/shadow_area the real code computes, to
     // find a cell that should be shadow-only (outside the dropdown's
     // own area, inside shadow_area).
-    // F9 opens File, the second menu, after Left.
-    let category = &crate::menu::MENU_BAR[1];
+    // F9 opens File, the first menu.
+    let category = &crate::menu::MENU_BAR[0];
     let row_text_width = category
         .items
         .iter()
@@ -136,7 +136,7 @@ fn menu_dropdown_shadow_survives_to_final_buffer() {
     let width = (row_text_width as u16) + 4;
     let height = category.items.len() as u16 + 2;
     let area = Rect {
-        x: 1 + crate::menu::MENU_BAR[0].title.len() as u16 + 2,
+        x: 1,
         y: 1,
         width,
         height,
@@ -429,9 +429,37 @@ fn a_label_too_long_for_its_tile_borrows_from_the_most_spare() {
 #[test]
 fn a_narrow_screen_prompts_with_the_directory_name_alone() {
     let cwd = Path::new("/home/piotr/peter-commander");
-    assert_eq!(command_prompt(cwd, 49), "/home/piotr/peter-commander> ");
-    assert_eq!(command_prompt(cwd, 48), "peter-commander> ");
-    assert_eq!(command_prompt(Path::new("/"), 40), "/> ");
+    let home = Some(Path::new("/home/piotr"));
+    assert_eq!(
+        command_prompt(cwd, 49, true, home),
+        "/home/piotr/peter-commander> "
+    );
+    assert_eq!(command_prompt(cwd, 48, true, home), "peter-commander> ");
+    assert_eq!(command_prompt(Path::new("/"), 40, true, home), "/> ");
+    // The full path as it is, home included.
+    assert_eq!(
+        command_prompt(Path::new("/home/piotr"), 80, true, home),
+        "/home/piotr> "
+    );
+}
+
+#[test]
+fn the_folder_name_prompt_shows_the_last_name_alone() {
+    let home = Some(Path::new("/home/piotr"));
+    let prompt = |dir: &str| command_prompt(Path::new(dir), 120, false, home);
+    assert_eq!(prompt("/home/piotr/peter-commander"), "peter-commander> ");
+    assert_eq!(prompt("/usr/share/doc"), "doc> ");
+    assert_eq!(prompt("/"), "/> ");
+    assert_eq!(prompt("/home/piotr"), "~> ");
+    // Only home itself is `~`, not a folder of the same name elsewhere.
+    assert_eq!(prompt("/mnt/piotr"), "piotr> ");
+    assert_eq!(prompt("/home"), "home> ");
+    assert_eq!(command_prompt(Path::new("/"), 120, false, None), "/> ");
+    // Narrow, the same.
+    assert_eq!(
+        command_prompt(Path::new("/home/piotr"), 40, false, home),
+        "~> "
+    );
 }
 
 #[test]
@@ -563,13 +591,13 @@ fn a_short_screen_gives_up_the_key_bar_then_the_menu_bar_then_the_status_row() {
 fn the_menu_opens_over_the_panes_with_its_bar_hidden() {
     let (mut app, dir) = short_screen_app("short_menu");
     let pane_top = short_screen(&mut app, 10)[0].clone();
-    app.open_menu_at(2);
+    app.open_menu_at(1);
     for classic_style in [true, false] {
         app.classic_style = classic_style;
         let rows = short_screen(&mut app, 10);
         assert_eq!(
             rows[0].trim_end(),
-            "  Left  File  Options  Command  Right",
+            "  File  Options  Command  Left  Right",
             "{rows:#?}"
         );
     }
@@ -732,7 +760,7 @@ fn a_menu_taller_than_the_screen_scrolls_to_the_selection() {
     app.left = Pane::new(dir.clone(), false).unwrap();
     app.left.select_name("b.dat");
     assert!(!app.action_enabled(Action::Open));
-    let file_items = app.menu_bar()[1].items.len();
+    let file_items = app.menu_bar()[0].items.len();
 
     // A full screen shows the whole File menu, as it always has.
     app.open_menu();
@@ -821,7 +849,7 @@ fn a_full_screen_menu_keeps_its_separators_and_grayed_out_items() {
 #[test]
 fn a_menu_a_little_too_tall_drops_its_separators() {
     let (mut app, dir) = short_screen_app("menu_no_lines");
-    let items = app.menu_bar()[1].items;
+    let items = app.menu_bar()[0].items;
     let real = items.iter().filter(|a| **a != Action::Separator).count();
     assert!(real < items.len());
     // From row 1 down: all with the frame needs `items.len() + 3` rows.
@@ -853,7 +881,7 @@ fn a_menu_a_little_too_tall_drops_its_separators() {
 #[test]
 fn a_shorter_menu_drops_its_grayed_out_items_too() {
     let (mut app, dir) = short_screen_app("menu_no_gray");
-    let items = app.menu_bar()[1].items;
+    let items = app.menu_bar()[0].items;
     let real = items.iter().filter(|a| **a != Action::Separator).count();
     let enabled: Vec<usize> = (0..items.len())
         .filter(|&idx| app.action_enabled(items[idx]))
@@ -909,7 +937,7 @@ fn a_shorter_menu_drops_its_grayed_out_items_too() {
 
 #[test]
 fn the_shortened_menu_keeps_a_grayed_out_selection() {
-    let items = crate::menu::MENU_BAR[0].items;
+    let items = crate::menu::MENU_BAR[3].items;
     // Too short even without the lines: only the selection is left of
     // a menu with nothing enabled.
     let view = menu_view(items, |_| false, 3, 5);
@@ -1327,10 +1355,10 @@ fn full_screen_editor_takes_the_whole_screen_in_both_styles() {
         }
 
         app.menu_open = true;
-        app.menu_category = 2;
+        app.menu_category = 1;
         let terminal = draw_app(&mut app);
         let text = buffer_text(terminal.backend().buffer());
-        assert!(text.contains("Wrap Lines      [ ]"), "{text}");
+        assert!(text.contains("Select All"), "{text}");
         assert!(text.contains("Find..."), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1353,11 +1381,11 @@ fn focus_mode_hides_the_menu_bar_until_it_is_called_up() {
 
     // F9 brings the menu bar up over the title, with the Edit menu.
     app.menu_open = true;
-    app.menu_category = 2;
+    app.menu_category = 1;
     let terminal = draw_app(&mut app);
     let text = buffer_text(terminal.backend().buffer());
     assert!(text.lines().next().unwrap().contains("Edit"), "{text}");
-    assert!(text.contains("Wrap Lines      [ ]"), "{text}");
+    assert!(text.contains("Select All"), "{text}");
 
     // In the pane the setting changes nothing: the bar is always there.
     app.menu_open = false;
@@ -1379,8 +1407,8 @@ fn dropdown_text(app: &mut App) -> String {
 fn menus_follow_the_editor_opening_and_closing() {
     let (mut app, dir) = editing_app("editor_menu_switch", "x\n");
     app.editor = None;
-    // Outside the editor, last on Command (the fourth menu).
-    app.open_menu_at(3);
+    // Outside the editor, on Command (the third menu).
+    app.open_menu_at(2);
     assert!(dropdown_text(&mut app).contains("Git Changes"));
     app.close_menu();
     app.run_action(Action::Edit).unwrap();
@@ -1390,7 +1418,7 @@ fn menus_follow_the_editor_opening_and_closing() {
         crossterm::event::KeyModifiers::NONE,
     )
     .unwrap();
-    assert_eq!(app.menu_category, 1, "F9 opens File");
+    assert_eq!(app.menu_category, 0, "F9 opens File");
     let text = dropdown_text(&mut app);
     assert!(text.contains("Save") && text.contains("Close"), "{text}");
     assert!(!text.contains("Quit "), "Quit is under Command: {text}");
@@ -1399,9 +1427,9 @@ fn menus_follow_the_editor_opening_and_closing() {
         "{text}"
     );
 
-    // And back: last on the editor's Command (the fifth), then closed.
+    // And back: on the editor's Command (the fourth), then closed.
     app.close_menu();
-    app.open_menu_at(4);
+    app.open_menu_at(3);
     let text = dropdown_text(&mut app);
     assert!(
         text.contains("Show Logs") && text.contains("Quit "),
@@ -1894,6 +1922,54 @@ fn the_editor_marks_the_cursor_line_with_line_numbers_on() {
 }
 
 #[test]
+fn the_editor_marks_the_bracket_at_the_cursor_and_its_partner() {
+    let (mut app, dir) = editing_app("matching_bracket", "f(a)\nx\n");
+    let cells = |app: &mut App| {
+        let terminal = draw_app(app);
+        let area = app.editor_text_area;
+        let buf = terminal.backend().buffer();
+        (0..4)
+            .map(|x| buf[(area.x + x, area.y)].style())
+            .collect::<Vec<_>>()
+    };
+    // Off a bracket: nothing marked.
+    let row = cells(&mut app);
+    assert!(
+        row.iter().all(|style| style.bg == Some(Color::Reset)),
+        "{row:?}"
+    );
+    // Just after `)`: it and its `(`, tinted and bold; the rest as ever.
+    app.editor.as_mut().unwrap().go_to(1, 5);
+    let row = cells(&mut app);
+    for x in [1, 3] {
+        assert_eq!(row[x].bg, Some(MATCHING_BRACKET_BG), "{row:?}");
+        assert!(row[x].add_modifier.contains(Modifier::BOLD));
+    }
+    assert_eq!(row[0].bg, Some(Color::Reset));
+    assert_eq!(row[2].bg, Some(Color::Reset));
+    // On the cursor-line band, still the tint.
+    app.line_numbers = true;
+    let row = cells(&mut app);
+    assert_eq!(row[1].bg, Some(MATCHING_BRACKET_BG));
+    assert_eq!(row[0].bg, Some(CURRENT_LINE_BG));
+    // The selection wins over it.
+    app.line_numbers = false;
+    let editor = app.editor.as_mut().unwrap();
+    editor.click(0, 0, false);
+    editor.click(0, 2, true);
+    let row = cells(&mut app);
+    assert_eq!(row[1].bg, Some(SELECTION_BG));
+    // Classic: its own tint, on the blue.
+    app.editor.as_mut().unwrap().go_to(1, 2);
+    app.classic_style = true;
+    let row = cells(&mut app);
+    assert_eq!(row[1].bg, Some(classic::MATCHING_BRACKET_BG));
+    assert_eq!(row[3].bg, Some(classic::MATCHING_BRACKET_BG));
+    assert_eq!(row[2].bg, Some(classic::BG));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn shaded_line_numbers_have_a_shade_of_their_own_down_to_the_bottom() {
     let (mut app, dir) = editing_app("shaded_gutter", "t1\nt2\nt3\n");
     app.line_numbers = true;
@@ -1961,6 +2037,101 @@ fn a_shaded_diff_gutter_keeps_the_line_colours_off_it() {
     assert!(spans.iter().all(|span| span.style.bg == Some(GUTTER_BG)));
 }
 
+/// Only what has the focus is highlighted: a switch, or one button — the
+/// buttons plain while a switch has it, no switch while a button has it.
+/// The box keeps its 80x24 layout either way.
+#[test]
+fn the_settings_highlight_only_the_focused_switch_or_button() {
+    let (mut app, dir) = editing_app("settings_focus_highlight", "x\n");
+    app.run_action(Action::Settings).unwrap();
+    let pal = dialog_palette(app.classic_style);
+    // Backgrounds of the Save and Cancel buttons and the first switch,
+    // and the bottom border's line.
+    let look = |app: &mut App| {
+        let terminal = draw_app(app);
+        let buf = terminal.backend().buffer();
+        let text = buffer_text(buf);
+        let lines: Vec<&str> = text.lines().collect();
+        let bg = |label: &str| {
+            let y = lines.iter().position(|l| l.contains(label)).unwrap();
+            let x = lines[y][..lines[y].find(label).unwrap()].chars().count();
+            buf[(x as u16, y as u16)].bg
+        };
+        let buttons = lines.iter().position(|l| l.contains("[ Save ]")).unwrap();
+        assert!(lines[buttons].contains("[ Cancel ]"), "{text}");
+        assert!(lines[buttons + 1].contains('\u{255d}'), "{text}");
+        assert!(text.contains("Tab move"), "{text}");
+        (bg("[ Save ]"), bg("[ Cancel ]"), bg("Full info"))
+    };
+    let focused = pal.button_default_bg;
+    let (save, cancel, preset) = look(&mut app);
+    assert_ne!(save, focused);
+    assert_ne!(cancel, focused);
+    assert_eq!(preset, pal.field_bg);
+    app.settings_tab(true);
+    let (save, cancel, preset) = look(&mut app);
+    assert_eq!(save, focused);
+    assert_ne!(cancel, focused);
+    assert_ne!(preset, pal.field_bg);
+    app.settings_tab(true);
+    let (save, cancel, preset) = look(&mut app);
+    assert_ne!(save, focused);
+    assert_eq!(cancel, focused);
+    assert_ne!(preset, pal.field_bg);
+    app.settings_cancel();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The preset selected highlights its group with it, what it switches;
+/// any other row selected is highlighted alone.
+#[test]
+fn the_selected_info_preset_highlights_its_group() {
+    use crate::app::{INFO_PRESET_GROUP, SettingItem};
+    let (mut app, dir) = editing_app("info_preset_highlight", "x\n");
+    app.run_action(Action::Settings).unwrap();
+    // The row's background at its first switch box.
+    let highlighted = |app: &mut App| -> Vec<bool> {
+        let terminal = draw_app(app);
+        let buf = terminal.backend().buffer();
+        let text = buffer_text(buf);
+        let lines: Vec<&str> = text.lines().collect();
+        let field_bg = |label: &str| {
+            let y = lines.iter().position(|l| l.contains(label)).unwrap();
+            let x = lines[y][..lines[y].find(label).unwrap()].chars().count();
+            buf[(x as u16, y as u16)].bg
+        };
+        let preset = field_bg("Full info");
+        let plain = field_bg("Classic NC colors");
+        assert_ne!(preset, plain);
+        SettingItem::ALL
+            .iter()
+            .map(|item| field_bg(item.sides()[0].0) == preset)
+            .collect()
+    };
+    let rows = highlighted(&mut app);
+    for (item, lit) in SettingItem::ALL.iter().zip(&rows) {
+        let in_group = *item == SettingItem::InfoPreset
+            || INFO_PRESET_GROUP.iter().any(|(member, _)| member == item);
+        assert_eq!(*lit, in_group, "{item:?}");
+    }
+    // A member selected: only that row.
+    app.settings_move_down();
+    let terminal = draw_app(&mut app);
+    let buf = terminal.backend().buffer();
+    let text = buffer_text(buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let bg = |label: &str| {
+        let y = lines.iter().position(|l| l.contains(label)).unwrap();
+        let x = lines[y][..lines[y].find(label).unwrap()].chars().count();
+        buf[(x as u16, y as u16)].bg
+    };
+    assert_ne!(bg("Show column headers"), bg("Full info"));
+    assert_eq!(bg("Full info"), bg("Show status bars"));
+    assert_eq!(bg("Full info"), bg("Classic NC colors"));
+    app.settings_cancel();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_info_preset_marks_neither_side_when_its_group_is_mixed() {
     let (mut app, dir) = editing_app("info_preset_mixed", "x\n");
@@ -2004,7 +2175,7 @@ fn the_settings_get_blank_lines_where_the_screen_has_room() {
     let preset = lines.iter().position(|l| l.contains("Full info")).unwrap();
     let last = lines
         .iter()
-        .position(|l| l.contains("Git diff (+/-)"))
+        .position(|l| l.contains("Regular editor view"))
         .unwrap();
     // Blank inside the box, whatever the panes show beside it.
     let blank = |l: &str| {
@@ -2013,12 +2184,42 @@ fn the_settings_get_blank_lines_where_the_screen_has_room() {
             .is_empty()
     };
     // The preset's group right under it, with no blank between.
-    assert_eq!(last, preset + 5, "{text}");
+    assert_eq!(last, preset + 8, "{text}");
     assert!(blank(lines[preset - 1]) && blank(lines[last + 1]), "{text}");
-    assert!(lines[last + 2].contains("\u{2500}\u{2500}"), "{text}");
-    assert!(blank(lines[last + 3]), "{text}");
-    assert!(lines[last + 4].contains("Numbers by a line"), "{text}");
-    assert!(lines[last + 5].contains("Return immediately"), "{text}");
+    // Each group under a titled divider, a blank line on both sides.
+    let appearance = lines
+        .iter()
+        .position(|l| l.contains(" Appearance "))
+        .unwrap();
+    assert_eq!(appearance, last + 2, "{text}");
+    assert!(blank(lines[appearance + 1]), "{text}");
+    assert!(
+        lines[appearance + 2].contains("Classic NC colors"),
+        "{text}"
+    );
+    let behaviour = lines
+        .iter()
+        .position(|l| l.contains(" Behaviour "))
+        .unwrap();
+    assert!(
+        lines[behaviour - 2].contains("Numbers on a shade"),
+        "{text}"
+    );
+    assert!(
+        blank(lines[behaviour - 1]) && blank(lines[behaviour + 1]),
+        "{text}"
+    );
+    assert!(lines[behaviour + 2].contains("Built-in preview"), "{text}");
+    let wait = lines
+        .iter()
+        .position(|l| l.contains("Wait for Enter"))
+        .unwrap();
+    assert!(blank(lines[wait + 1]), "{text}");
+    // The hint and the buttons each a section of their own.
+    assert!(lines[wait + 2].contains("\u{255f}\u{2500}"), "{text}");
+    assert!(lines[wait + 3].contains("Esc cancel"), "{text}");
+    assert!(lines[wait + 4].contains("\u{255f}\u{2500}"), "{text}");
+    assert!(lines[wait + 5].contains("[ Save ]"), "{text}");
     app.settings_cancel();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2045,43 +2246,97 @@ fn the_new_settings_and_go_to_line_fit_on_the_screen() {
     let lines: Vec<&str> = text.lines().collect();
     let row = |name: &str| lines.iter().position(|l| l.contains(name)).unwrap();
     let preset = row("Full info");
-    // The group under the preset, labels indented by two, switches
-    // in line with the preset's.
+    // The group under the preset, labels and switches in line with the
+    // preset's.
     let group = [
         "Show column headers",
         "Show status bars",
+        "Full path prompt",
         "Show git status",
         "Line numbers",
         "Git diff (+/-)",
+        "Show hidden files",
+        "Regular editor view",
     ];
-    let column = |line: &str| line.find("----").unwrap();
+    // In cells: a pane's border beside the box is more bytes than one.
+    let column = |line: &str| line[..line.find("----").unwrap()].chars().count();
     for (n, name) in group.iter().enumerate() {
         let line = lines[preset + 1 + n];
         assert!(line.contains(name), "{name}\n{text}");
         assert_eq!(
             line.find(name).unwrap(),
-            lines[preset].find("Full info").unwrap() + 2,
+            lines[preset].find("Full info").unwrap(),
             "{text}"
         );
         assert_eq!(column(line), column(lines[preset]), "{text}");
     }
-    // A divider teeing into the frame, then shading first.
-    let divider = preset + 1 + group.len();
+    // Titled dividers teeing into the frame, each over its group, every
+    // switch in one column.
+    let mut at = preset + group.len();
+    for item in &crate::app::SettingItem::ALL[1 + group.len()..] {
+        at += 1;
+        if let Some(title) = item.group_title() {
+            let rule = lines[at];
+            assert!(
+                rule.contains(&format!("\u{2500} {title} \u{2500}")),
+                "{text}"
+            );
+            assert!(
+                rule.contains('\u{255f}') && rule.contains('\u{2562}'),
+                "{text}"
+            );
+            at += 1;
+        }
+        let label = item.sides()[0].0;
+        assert!(lines[at].contains(label), "{label}\n{text}");
+        assert_eq!(column(lines[at]), column(lines[preset]), "{text}");
+    }
+    assert!(lines[at].contains("Return immediately"), "{text}");
+    // 80x24: the hint written into the divider over the buttons.
+    assert!(lines[at + 1].contains('\u{255f}'), "{text}");
+    assert!(lines[at + 1].contains('\u{2562}'), "{text}");
     assert!(
-        lines[divider].contains("\u{2500}\u{2500}\u{2500}"),
+        lines[at + 1].contains("\u{2500} \u{2191}/\u{2193}/Tab move")
+            && lines[at + 1].contains("Esc cancel \u{2500}"),
         "{text}"
     );
-    assert_eq!(row("Numbers by a line"), divider + 1, "{text}");
-    assert_eq!(row("Return immediately"), divider + 2, "{text}");
-    assert_eq!(
-        column(lines[row("Return immediately")]),
-        column(lines[preset]),
-        "{text}"
-    );
+    assert!(lines[at + 2].contains("[ Save ]"), "{text}");
+    assert!(lines[at + 3].contains('\u{255d}'), "{text}");
     app.settings_cancel();
     assert!(app.request_goto_line());
     let text = buffer_text(draw_app(&mut app).backend().buffer());
     assert!(text.contains("Go to line"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// On a screen too short for every switch, the last ones give way; the
+/// preset, the hint and the buttons stay, and a titled divider cut off
+/// from its group goes with it.
+#[test]
+fn the_settings_on_a_short_screen_keep_the_top_and_the_buttons() {
+    let (mut app, dir) = editing_app("settings_short", "x\n");
+    app.run_action(Action::Settings).unwrap();
+    // One row short of the whole box, and on down.
+    let whole = crate::app::SettingItem::ALL.len() as u16 + 6;
+    for height in 12..whole {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(text.contains("Full info"), "{text}");
+        assert!(
+            text.contains("Esc cancel") && text.contains("[ Save ]"),
+            "{text}"
+        );
+        assert!(!text.contains("Wait for Enter"), "{text}");
+        // The last switch shown sits right over the hint's divider.
+        let hint = lines.iter().position(|l| l.contains("Esc cancel")).unwrap();
+        assert!(lines[hint].contains('\u{255f}'), "{height}\n{text}");
+        assert!(lines[hint - 1].contains("----"), "{height}\n{text}");
+        assert!(lines[hint + 1].contains("[ Save ]"), "{height}\n{text}");
+    }
+    app.settings_cancel();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2275,8 +2530,8 @@ fn wrap_lines_in_options_switches_the_open_preview_keeping_its_place() {
         app.scroll_preview_down();
     }
     assert!(rows_in(&mut app, RIGHT_INSIDE)[0].starts_with("line 5 "));
-    app.open_menu_at(2);
-    assert_eq!(app.menu_bar()[2].items[2], Action::WrapLines);
+    app.open_menu_at(1);
+    assert_eq!(app.menu_bar()[1].items[2], Action::WrapLines);
     assert!(app.action_enabled(Action::WrapLines));
     app.menu_down();
     assert_eq!(app.menu_item, 2, "past the separator");
@@ -2589,10 +2844,10 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     };
     // Down from Settings: past the separator and the grayed items.
     let down_from_settings = |app: &mut App| {
-        app.open_menu_at(2);
+        app.open_menu_at(1);
         assert_eq!(app.menu_item, 0, "Settings first");
         app.menu_down();
-        let action = app.menu_bar()[2].items[app.menu_item];
+        let action = app.menu_bar()[1].items[app.menu_item];
         app.close_menu();
         action
     };
@@ -2610,7 +2865,7 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     );
     assert_eq!(down_from_settings(&mut app), Action::WrapLines);
     // Drawn open, every item has its click area, the separator too.
-    app.open_menu_at(2);
+    app.open_menu_at(1);
     draw_app(&mut app);
     assert_eq!(app.menu_item_tiles.len(), all.len());
     app.close_menu();
@@ -2623,7 +2878,7 @@ fn options_keep_their_items_in_place_and_gray_out_what_does_nothing() {
     assert!(!app.quick_view);
     assert_eq!(options(&app), all);
     assert_eq!(enabled(&app), [Action::Settings]);
-    app.open_menu_at(2);
+    app.open_menu_at(1);
     draw_app(&mut app);
     assert_eq!(app.menu_item_tiles.len(), all.len());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -4272,6 +4527,28 @@ fn command_line_cursor(app: &mut App, width: u16) -> (String, Option<u16>) {
         .collect();
     let cursor = (0..width).find(|&x| buf[(x, y)].modifier.contains(Modifier::REVERSED));
     (text, cursor)
+}
+
+#[test]
+fn the_command_line_follows_the_prompts_width_in_both_modes() {
+    let (mut app, dir) = short_screen_app("command_line_prompt_mode");
+    let name = dir.file_name().unwrap().to_string_lossy().to_string();
+    let full = dir.to_string_lossy().to_string();
+    app.command_line = crate::transfer::TextField::new("echo hi".to_string());
+    let mut hits = Vec::new();
+    for (full_path, shown) in [(false, &name), (true, &full)] {
+        app.full_path_prompt = full_path;
+        let prompt = format!(" {shown}> ");
+        let text_x = prompt.chars().count() as u16;
+        let (row, cursor) = command_line_cursor(&mut app, 120);
+        assert!(row.starts_with(&format!("{prompt}echo hi")), "{row:?}");
+        assert_eq!(cursor, Some(text_x + 7), "{row:?}");
+        let (area, start) = app.command_line_hit.expect("typed text drawn");
+        assert_eq!((area.x, start), (text_x, 0), "{row:?}");
+        hits.push(area.x);
+    }
+    assert!(hits[1] > hits[0]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

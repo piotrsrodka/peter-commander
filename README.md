@@ -45,7 +45,8 @@ cargo install peter-commander
   or size (the same again reverses it), Re-read; each pane keeps its own, remembered for the next
   start. Brief is Full with no column: ticking a column in Brief switches to Full with just that one,
   unticking the last one is Brief, and Full brings back the columns there were. Space on an item
-  applies it and keeps the menu open
+  applies it and keeps the menu open (so does Space on any menu switch, e.g. Options > Wrap Lines);
+  Enter after that only closes it
 - Tree view (Left/Right > Tree, with Full or Brief): directories open below themselves, indented,
   with `▸`/`▾` before them. → opens a directory (on an open one: to its first entry), ← closes it
   (elsewhere: up to the directory it's in), a click on the triangle toggles it; Enter still goes into
@@ -63,11 +64,15 @@ cargo install peter-commander
 - Respects theme selection in Omarchy
 - Quick preview (F3) for text, directories, binaries and images (Sixel, Kitty or iTerm2 graphics, colored half blocks elsewhere);
   Tab onto it and Ctrl+F finds in the text (F3/Shift+F3 next/previous, first 1 MB of big files),
-  F4 edits the file shown; Esc closes it; its status bar, as the panes' (or with Plain panes its
-  bottom border), says what's shown
+  F4 edits the file shown, Ctrl+G goes to a line; Esc closes it; its status bar, as the panes' (or
+  with Plain panes its bottom border), says what's shown
   (`312 lines · 1,845 words · 12.4 KB · UTF-8`, a diff's `+12 −3`)
-- Syntax highlighting in the F3 preview, diffs' code too (68 languages bundled with syntect: Rust, C/C++, C#,
-  Python, JavaScript, JSON, shell, Markdown…), coloured in the background so big files open at once;
+- Line numbers down the left of the quick view, the editor and diffs (Settings: Line numbers, off
+  by default; by a line or on a shade of their own); in the editor the cursor's line is lit up too
+- Syntax highlighting in the F3 preview, diffs' code and the built-in editor (68 languages bundled
+  with syntect: Rust, C/C++, C#, Python, JavaScript, JSON, shell, Markdown…; close relatives such
+  as TypeScript, Vue, TOML, Kotlin or a Dockerfile borrow a related syntax), coloured in the
+  background so big files open at once and typing stays instant;
   works with both colour schemes (Settings: Syntax highlighting, on by default)
 - Hex view in the quick view, Norton Commander style: a binary file shows as offset, bytes in
   UPPERCASE hex and their code page 437 characters (16 bytes a row, 8 in a narrow pane, 8 without
@@ -79,7 +84,9 @@ cargo install peter-commander
   an archive or a `.xz`/`.gz` the hex view covers the first 1 MB. No search in hex yet
 - Built-in text editor (F4) in the other pane, or full screen with F4 again:
   Notepad keys (Shift to select, Ctrl+arrows by word, Ctrl+S/Z/Y/A/C/X/V,
-  Ctrl+F find with F3/Shift+F3 for the next/previous match), optional
+  Ctrl+F find with F3/Shift+F3 for the next/previous match, Ctrl+G go to
+  line, `12` or `12:5`), the bracket at the cursor marked with its partner
+  (`()`, `[]`, `{}`, and `<>` in HTML/XML-like files), optional
   line wrap (Edit or Options menu, shared with the F3 preview, which is
   scrolled sideways with ←/→ when unwrapped), keeps line endings and tabs
   as they are, F2 renames the file being edited, File > Save As, Command >
@@ -88,11 +95,14 @@ cargo install peter-commander
   changes are lost, and Esc goes back to the quick view you came from; full screen can
   hide the menu bar (focus mode, Settings); or edit in your `$EDITOR`
   instead (Settings)
+- Enter on a text file edits it, as F4 does
 - Runs executable scripts and binaries directly
 - Opens images, PDFs, audio, video, and HTML in your system's default app
 - On a bare Linux console (tty), shows images full-screen itself, with F3 or Enter (←/→ next image, Esc to return)
-- Built-in command-line prompt, with `cd` support; pasting into it never
-  runs anything (only the first line goes in)
+- Built-in command-line prompt, with `cd` support and a cursor (←/→, Ctrl+arrows by word,
+  Home/End, Delete, a click) once something is typed; pasting into it never
+  runs anything (only the first line goes in). The prompt shows the active pane's folder
+  name (`~` at home), or its full path with the Full path prompt setting
 - Ctrl+O shows previous command output
 - Git status in a repository: a marker beside each changed name (M modified,
   A added, R renamed, ? untracked, U conflict; a directory shows what changed
@@ -103,8 +113,10 @@ cargo install peter-commander
   date when you `git add`, commit or check out elsewhere, e.g. in a terminal
 - Git Changes (Ctrl+G, or Command > Git Changes): the pane lists the repo's
   changed files, as VS Code's Source Control does, under Staged, Changes and
-  Untracked; F3 shows a row's diff in colour (staged, unstaged, or a new file
-  in full), Enter goes to the file in its directory, Esc goes back. F2 stages
+  Untracked, then the commits not pushed yet (Unpushed: Enter opens a commit's
+  files, F3 a file's diff in it); F3 shows a row's diff in colour (staged, unstaged, or a new file
+  in full), Enter goes to the file in its directory (the next Ctrl+G brings the
+  view back as it was), Esc goes back. F2 stages
   the file under the cursor (or unstages a staged one) at once; a conflict
   whose file still has conflict markers asks first, as staging marks it
   resolved. The key bar and File menu name View, Rename and Delete after what F3, F2 and F8 do
@@ -114,13 +126,28 @@ cargo install peter-commander
   (Shift+F8, or with the trash setting off: deleted for good). F8 leaves
   conflicts and `git add -N` files alone, saying why. F3 on a
   changed file in the normal listing shows its diff with HEAD; with the
-  preview's keyboard F3 goes on to the file's text and hex, and back. Works with the
+  preview's keyboard F3 goes on to the file's text and hex, and back. Diffs are
+  readable by default: no `+`/`-` or git's headers, added and removed lines in
+  green and red text, unchanged ones with their code coloured, hunks parted by `line N`; Ctrl+D switches to git's own (Settings
+  picks the one to start with). Works with the
   Git status setting off too
+- Mouse (Settings: App mouse clicks, on by default): a click puts the cursor on a row and gives
+  that pane (or the quick view, or the editor) the keyboard, a double click opens the row as Enter
+  does (a text file in the editor), a right click marks a file without moving the cursor, the
+  wheel scrolls what's under it without moving the cursor or the focus; menus, the F-key bar,
+  column headers, dialog buttons and fields and the Settings switches take clicks; a click on a
+  path in a title copies it (said on the menu bar, by the titles); in the editor a click places the cursor and Shift+click or a drag
+  selects. Drag the border between the panes to resize them (kept for the next start; Options >
+  Equal Panes puts it back), and the pointer turns to a hand or a resize arrow over what takes
+  it, in terminals that support OSC 22
+- Sizes in decimal units, as the desktop shows them (1 KB = 1000 B)
 - Fits a tiny terminal: as it gets shorter, the F-key bar, menu bar, status
   row, column names and command line give their rows to the files one by one
   (F9 still opens the menu, and a long menu scrolls)
-- Configurable settings: hidden files, F3 preview mode, F4 editor and its
-  focus mode, trash, syntax highlighting
+- Configurable settings: a Full info / Minimum info preset (column headers, status bars, the
+  command line's full path or folder name prompt, git status, line numbers, the diff style, hidden files, the editor's focus mode) and each of those
+  on its own; Appearance: colours, syntax highlighting, line number shading; Behaviour: F3
+  preview, F4 editor, mouse, trash, the start directory, waiting after a command
 
 ## Usage
 

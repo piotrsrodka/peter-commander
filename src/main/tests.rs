@@ -238,8 +238,8 @@ fn file_pack_opens_pack_and_its_keys_pick_the_format() {
     assert!(matches!(&app.dialog, Dialog::Transfer(t) if t.kind == app::DialogKind::Copy));
     press(&mut app, KeyCode::Esc);
     assert!(matches!(app.dialog, Dialog::None));
-    app.open_menu_at(1);
-    let items = app.menu_bar()[1].items;
+    app.open_menu_at(0);
+    let items = app.menu_bar()[0].items;
     app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
     press(&mut app, KeyCode::Enter);
     let name = |app: &App| match &app.dialog {
@@ -466,10 +466,10 @@ fn clicks_on_a_screen_without_the_bars() {
     app.open_menu();
     draw(&mut app);
     // "Options" on the bar drawn over the top row.
-    let (options, _) = app.menu_bar_tiles[2];
+    let (options, _) = app.menu_bar_tiles[1];
     mouse(&mut app, down, options.x + 1, 0);
     assert!(app.menu_open);
-    assert_eq!(app.menu_category, 2);
+    assert_eq!(app.menu_category, 1);
     draw(&mut app);
     let (settings, _) = app.menu_item_tiles[0];
     mouse(&mut app, down, settings.x + 1, settings.y);
@@ -550,6 +550,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
         |app: &App| -> Vec<usize> { app.menu_item_tiles.iter().map(|&(_, idx)| idx).collect() };
 
     // A menu that fits doesn't move.
+    let left = app.menu_category_for('l').unwrap();
     app.open_menu_at(0);
     draw_at(&mut app, 24);
     let all = tile_ids(&app);
@@ -560,7 +561,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
 
     // Left, 7 rows on 10: down a notch, the selection off the top
     // goes to the new top row.
-    app.open_menu_at(0);
+    app.open_menu_at(left);
     draw(&mut app);
     let view = app.menu_view.clone();
     assert!(view.len() > 7);
@@ -571,7 +572,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     assert_eq!(app.menu_item, view[1]);
     // A click on a row other than the selection runs what it shows:
     // the left pane's Time column off.
-    let items = app.menu_bar()[0].items;
+    let items = app.menu_bar()[left].items;
     let (row, idx) = app.menu_item_tiles[4];
     assert_eq!(idx, view[5]);
     assert_ne!(idx, app.menu_item);
@@ -589,7 +590,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     assert!(!app.menu_open);
     assert_eq!(app.menu_item, idx);
     assert!(!app.left.view.time && app.right.view.time);
-    app.open_menu_at(0);
+    app.open_menu_at(left);
     draw(&mut app);
     wheel(&mut app, MouseEventKind::ScrollDown);
     draw(&mut app);
@@ -616,7 +617,7 @@ fn the_wheel_scrolls_a_menu_taller_than_the_screen() {
     wheel(&mut app, MouseEventKind::ScrollDown);
     wheel(&mut app, MouseEventKind::ScrollDown);
     draw(&mut app);
-    let items = app.menu_bar()[0].items;
+    let items = app.menu_bar()[left].items;
     let (bottom, idx) = *app.menu_item_tiles.last().unwrap();
     assert_eq!(
         (bottom.y, items[idx]),
@@ -2111,8 +2112,8 @@ fn a_click_on_a_field_gives_it_the_keyboard_and_ok_goes_ahead() {
 #[test]
 fn pack_formats_take_clicks() {
     let (mut app, dir) = app_on_a_file("click_pack", "text", false);
-    app.open_menu_at(1);
-    let items = app.menu_bar()[1].items;
+    app.open_menu_at(0);
+    let items = app.menu_bar()[0].items;
     app.menu_item = items.iter().position(|&a| a == Action::Pack).unwrap();
     press(&mut app, KeyCode::Enter);
     let pack = |app: &App| match &app.dialog {
@@ -2165,17 +2166,169 @@ fn settings_switches_take_clicks_and_cancel_puts_them_back() {
         .unwrap();
     let before = app.mouse_capture;
     app.run_action(Action::Settings).unwrap();
-    let left = click_hit(&mut app, DialogHit::Setting { row, side: 0 });
-    assert!(left.contains("Terminal mouse"), "{left:?}");
+    let right = click_hit(&mut app, DialogHit::Setting { row, side: 1 });
+    assert!(right.contains("Terminal mouse"), "{right:?}");
     assert!(!app.mouse_capture);
     assert!(matches!(app.dialog, Dialog::Settings { selected, .. } if selected == row));
-    let right = click_hit(&mut app, DialogHit::Setting { row, side: 1 });
-    assert!(right.contains("App mouse clicks"), "{right:?}");
+    let left = click_hit(&mut app, DialogHit::Setting { row, side: 0 });
+    assert!(left.contains("App mouse clicks"), "{left:?}");
     assert!(app.mouse_capture);
-    click_hit(&mut app, DialogHit::Setting { row, side: 0 });
+    click_hit(&mut app, DialogHit::Setting { row, side: 1 });
     assert_eq!(click_hit(&mut app, DialogHit::Button(1)), "[ Cancel ]");
     assert!(matches!(app.dialog, Dialog::None));
     assert_eq!(app.mouse_capture, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The Settings buttons take the focus: Down past the last switch or Tab
+/// to Save, Tab/Right on to Cancel, round to the first switch; Shift+Tab
+/// and Left back; Up from the buttons to the last switch.
+#[test]
+fn the_settings_buttons_take_the_focus_from_the_keys() {
+    let (mut app, dir) = app_on_a_file("settings_button_keys", "x\n", false);
+    let last = app::SettingItem::ALL.len() - 1;
+    let at = |app: &App| match app.dialog {
+        Dialog::Settings {
+            selected, button, ..
+        } => (selected, button),
+        _ => panic!("Settings closed"),
+    };
+    app.run_action(Action::Settings).unwrap();
+    for _ in 0..last {
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(at(&app), (last, None));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(at(&app), (last, Some(0)));
+    press(&mut app, KeyCode::Right);
+    assert_eq!(at(&app), (last, Some(1)));
+    press(&mut app, KeyCode::Left);
+    assert_eq!(at(&app), (last, Some(0)));
+    press(&mut app, KeyCode::Up);
+    assert_eq!(at(&app), (last, None));
+    // Tab from a switch in the middle, round and back.
+    if let Dialog::Settings { selected, .. } = &mut app.dialog {
+        *selected = 3;
+    }
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(at(&app), (3, Some(0)));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(at(&app), (3, Some(1)));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(at(&app), (0, None));
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(at(&app), (0, Some(1)));
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(at(&app), (0, Some(0)));
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(at(&app), (0, None));
+    // Space on a button switches nothing.
+    let before: Vec<bool> = app::SettingItem::ALL
+        .iter()
+        .map(|item| app.setting_value(*item))
+        .collect();
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(at(&app), (0, Some(0)));
+    let after: Vec<bool> = app::SettingItem::ALL
+        .iter()
+        .map(|item| app.setting_value(*item))
+        .collect();
+    assert_eq!(after, before);
+    // A click on a switch takes the focus back from the buttons.
+    let row = app::SettingItem::ALL
+        .iter()
+        .position(|&item| item == app::SettingItem::MouseCapture)
+        .unwrap();
+    click_hit(&mut app, DialogHit::Setting { row, side: 0 });
+    assert_eq!(at(&app), (row, None));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.dialog, Dialog::None));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Enter on Cancel puts the switches back; on Save, or on a switch, keeps
+/// them.
+#[test]
+fn enter_on_the_settings_cancel_button_saves_nothing() {
+    let (mut app, dir) = app_on_a_file("settings_enter_cancel", "x\n", false);
+    let row = app::SettingItem::ALL
+        .iter()
+        .position(|&item| item == app::SettingItem::ClassicStyle)
+        .unwrap();
+    let before = app.classic_style;
+    // Opens Settings and flips the switch there, giving what it was.
+    let open_and_flip = |app: &mut App| {
+        app.run_action(Action::Settings).unwrap();
+        if let Dialog::Settings { selected, .. } = &mut app.dialog {
+            *selected = row;
+        }
+        let was = app.classic_style;
+        press(app, KeyCode::Char(' '));
+        assert_ne!(app.classic_style, was);
+        was
+    };
+    let was = open_and_flip(&mut app);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.classic_style, was);
+    let was = open_and_flip(&mut app);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_ne!(app.classic_style, was);
+    // Back, Enter straight from the switch.
+    let was = open_and_flip(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_ne!(app.classic_style, was);
+    assert_eq!(app.classic_style, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The titled dividers between the groups take no clicks, nor the
+/// arrows: each is passed over to the switch under it.
+#[test]
+fn the_settings_dividers_take_no_clicks_and_are_passed_over() {
+    let (mut app, dir) = app_on_a_file("click_settings_rules", "x\n", false);
+    let all = app::SettingItem::ALL;
+    let before: Vec<bool> = all.iter().map(|item| app.setting_value(*item)).collect();
+    app.run_action(Action::Settings).unwrap();
+    for (row, item) in all.iter().enumerate() {
+        let Some(title) = item.group_title() else {
+            continue;
+        };
+        let terminal = draw_screen(&mut app);
+        let (rect, _) = dialog_tile(&app, &terminal, DialogHit::Setting { row, side: 0 });
+        let buf = terminal.backend().buffer();
+        let rule: String = (0..buf.area.width)
+            .map(|x| buf[(x, rect.y - 1)].symbol().to_string())
+            .collect();
+        assert!(rule.contains(title), "{rule:?}");
+        assert!(
+            !app.dialog_tiles.iter().any(|(r, _)| r.y == rect.y - 1),
+            "{title}"
+        );
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, down, rect.x + 2, rect.y - 1);
+        assert!(matches!(app.dialog, Dialog::Settings { selected: 0, .. }));
+        // Down from the switch over it lands right under it.
+        if let Dialog::Settings { selected, .. } = &mut app.dialog {
+            *selected = row - 1;
+        }
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(app.dialog, Dialog::Settings { selected, .. } if selected == row));
+        press(&mut app, KeyCode::Up);
+        assert!(matches!(app.dialog, Dialog::Settings { selected, .. } if selected == row - 1));
+        if let Dialog::Settings { selected, .. } = &mut app.dialog {
+            *selected = 0;
+        }
+    }
+    let after: Vec<bool> = all.iter().map(|item| app.setting_value(*item)).collect();
+    assert_eq!(after, before, "nothing switched");
+    press(&mut app, KeyCode::Esc);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2504,6 +2657,142 @@ fn a_click_on_the_editors_path_copies_it() {
     assert_eq!(app.editor_title, ratatui::layout::Rect::default());
     app.copy_editor_title_path();
     assert_eq!(app.clipboard.paste(), "");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A row of the last drawn screen.
+fn screen_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, y: u16) -> String {
+    let buf = terminal.backend().buffer();
+    (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+/// "Copied: …" from a click on a path at the top shows at the top too:
+/// on the menu bar right of its last title, the bottom row left alone.
+/// Without the bar (the focus mode editor), at the right end of the top
+/// row; on the bottom row only when even that's too narrow.
+#[test]
+fn a_copied_path_shows_on_the_menu_bar_right_of_its_titles() {
+    let (mut app, dir) = app_on_a_file("copied_top", "x\n", false);
+    app.editor_focus_mode = false;
+    draw_screen(&mut app);
+    let title = app.pane_hits(app::Side::Left).title;
+    let down = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut app, down, title.x, title.y);
+    assert!(app.flash.is_some() && app.flash_at_top);
+    let terminal = draw_screen(&mut app);
+    let top = screen_row(&terminal, 0);
+    let right = top.find(" Right ").unwrap() + " Right ".len();
+    // 80 columns: the path's end, as much as fits.
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(top[right..].starts_with("  Copied: "), "{top:?}");
+    assert!(top.ends_with(&format!("{name} ")), "{top:?}");
+    // In the bar's highlight, a cell past the title.
+    let buf = terminal.backend().buffer();
+    let x = top[..right].chars().count() as u16;
+    assert_eq!(buf[(x, 0)].symbol(), " ");
+    assert_ne!(buf[(x + 1, 0)].bg, buf[(x, 0)].bg, "{top:?}");
+    assert!(!screen_row(&terminal, 23).contains("Copied"));
+    assert!(!app.fn_key_tiles.is_empty(), "the F-key bar takes clicks");
+
+    // A long one keeps what it is and the path's end, inside the bar.
+    let long = format!("Copied: /{}/end.txt", "d".repeat(100));
+    app.flash_on_menu_bar(long);
+    let top = screen_row(&draw_screen(&mut app), 0);
+    assert!(top.contains(" Right   Copied: \u{2026}"), "{top:?}");
+    assert!(top.trim_end().ends_with("/end.txt"), "{top:?}");
+    assert!(top.ends_with(' '), "{top:?}");
+
+    // Any other flash stays at the bottom.
+    app.flash("Saved".to_string());
+    let terminal = draw_screen(&mut app);
+    assert!(!screen_row(&terminal, 0).contains("Saved"));
+    assert!(screen_row(&terminal, 23).starts_with(" Saved"));
+
+    // The full-screen editor has the bar, and the path's on its title.
+    app.run_action(Action::Edit).unwrap();
+    app.editor.as_mut().unwrap().full_screen = true;
+    draw_screen(&mut app);
+    let title = app.editor_title;
+    mouse(&mut app, down, title.x, title.y);
+    let terminal = draw_screen(&mut app);
+    let file = dir.join("a.txt").to_string_lossy().into_owned();
+    let top = screen_row(&terminal, 0);
+    assert!(top.contains(" Right   Copied: "), "{top:?}");
+    assert!(top.ends_with("/a.txt "), "{top:?}");
+    assert!(!screen_row(&terminal, 23).contains("Copied"));
+
+    // Focus mode: no bar till the menu opens, so at the right end of the
+    // editor's top border, over its title, inside the corners.
+    app.editor_focus_mode = true;
+    draw_screen(&mut app);
+    let title = app.editor_title;
+    mouse(&mut app, down, title.x, title.y);
+    let terminal = draw_screen(&mut app);
+    let top = screen_row(&terminal, 0);
+    // Less the corner, whichever its border.
+    let inside = |top: &str| top[..top.len() - top.chars().last().unwrap().len_utf8()].to_string();
+    let flash = format!(" Copied: {file} ");
+    let fits = flash.chars().count() <= 78;
+    if fits {
+        assert!(inside(&top).ends_with(&flash), "{top:?}");
+    } else {
+        assert!(top.contains(" Copied: \u{2026}"), "{top:?}");
+        assert!(inside(&top).ends_with("/a.txt "), "{top:?}");
+    }
+    // In the menu bar's highlight, not the border's.
+    let buf = terminal.backend().buffer();
+    let x = top.chars().position(|c| c == 'C').unwrap() as u16;
+    assert_ne!(buf[(x, 0)].bg, buf[(0, 0)].bg, "{top:?}");
+    assert!(!screen_row(&terminal, 23).contains("Copied"));
+    // A long path gives way from the left.
+    let long = format!("Copied: /{}/end.txt", "d".repeat(100));
+    app.flash_on_menu_bar(long);
+    let top = screen_row(&draw_screen(&mut app), 0);
+    assert!(top.contains(" Copied: \u{2026}"), "{top:?}");
+    assert!(inside(&top).ends_with("/end.txt "), "{top:?}");
+    assert_eq!(top.chars().count(), 80);
+    // Too narrow even for that: the bottom row.
+    app.flash_on_menu_bar("Copied: /tmp/x".to_string());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 24)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    assert!(!screen_row(&terminal, 0).contains("Copied"));
+    assert!(screen_row(&terminal, 23).starts_with(" Copied: "));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A menu bar with too little room past its titles leaves the toast on
+/// the bottom row.
+#[test]
+fn a_copied_path_goes_to_the_bottom_row_on_a_narrow_screen() {
+    let (mut app, dir) = app_on_a_file("copied_narrow", "x\n", false);
+    app.flash_on_menu_bar("Copied: /tmp/x".to_string());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 24)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    assert!(!screen_row(&terminal, 0).contains("Copied"));
+    assert!(screen_row(&terminal, 23).starts_with(" Copied: /tmp/x"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `pce` has a menu bar of its own: the toast goes right of its last
+/// title.
+#[test]
+fn pce_shows_a_copied_path_right_of_its_last_menu_title() {
+    let (mut app, dir) = pce_on("copied_top", "a.txt", Some("x\n"));
+    app.editor_focus_mode = false;
+    draw_screen(&mut app);
+    let title = app.editor_title;
+    assert!(title.width > 0);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        title.x,
+        title.y,
+    );
+    let terminal = draw_screen(&mut app);
+    let top = screen_row(&terminal, 0);
+    assert!(top.contains(" Command   Copied: "), "{top:?}");
+    assert!(top.ends_with("/a.txt "), "{top:?}");
+    assert!(!screen_row(&terminal, 23).contains("Copied"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3484,12 +3773,14 @@ fn a_click_on_the_triangle_toggles_and_a_double_click_enters() {
 }
 
 /// Space on a Left/Right menu item applies it with the menu kept open;
-/// Enter applies and closes, as before.
+/// Enter after that only closes it, and without a Space before it applies
+/// and closes, as before.
 #[test]
 fn space_in_a_pane_menu_applies_and_keeps_it_open() {
     let (mut app, dir) = tree_app("menu_space");
-    app.open_menu_at(0);
-    let items = app.menu_bar()[0].items;
+    let left = app.menu_category_for('l').unwrap();
+    app.open_menu_at(left);
+    let items = app.menu_bar()[left].items;
     let goto = |app: &mut App, item: menu::PaneItem| {
         app.menu_item = items
             .iter()
@@ -3508,13 +3799,100 @@ fn space_in_a_pane_menu_applies_and_keeps_it_open() {
     goto(&mut app, menu::PaneItem::Sort(pane::SortKey::Size));
     press(&mut app, KeyCode::Char(' '));
     assert!(app.menu_open && app.left.sort_key == pane::SortKey::Size);
-    // Re-read waits for Enter, which closes.
+    // Re-read waits for Enter.
     goto(&mut app, menu::PaneItem::Reread);
     press(&mut app, KeyCode::Char(' '));
     assert!(app.menu_open);
+    // After a Space, Enter is "done": it closes, Full not applied.
+    goto(&mut app, menu::PaneItem::Full);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open && app.left.view.brief);
+    // Opened again, Enter alone applies and closes.
+    app.open_menu_at(left);
     goto(&mut app, menu::PaneItem::Full);
     press(&mut app, KeyCode::Enter);
     assert!(!app.menu_open && !app.left.view.brief);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The user's case: Size ticked with Space, then Enter to confirm — the
+/// column stays as Space left it. The next opening starts afresh, and so
+/// does another menu reached with ←/→; a click still applies.
+#[test]
+fn enter_after_space_in_a_pane_menu_only_closes_it() {
+    let (mut app, dir) = tree_app("menu_space_enter");
+    let left = app.menu_category_for('l').unwrap();
+    let size = |side| Action::Pane(side, menu::PaneItem::Size);
+    let goto = |app: &mut App, action: Action| {
+        app.menu_item = app.menu_bar()[app.menu_category]
+            .items
+            .iter()
+            .position(|&a| a == action)
+            .unwrap();
+    };
+    let size_was = app.left.view.size;
+    app.open_menu_at(left);
+    goto(&mut app, size(app::Side::Left));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.left.view.size, !size_was);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open);
+    assert_eq!(app.left.view.size, !size_was, "Enter didn't toggle it back");
+
+    // Opened again: no Space yet, so Enter applies and closes.
+    app.open_menu_at(left);
+    goto(&mut app, size(app::Side::Left));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open);
+    assert_eq!(app.left.view.size, size_was);
+
+    // Space in Left, then → to Right: a different menu, Enter applies.
+    app.open_menu_at(left);
+    goto(&mut app, size(app::Side::Left));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.left.view.size, !size_was);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.menu_bar()[app.menu_category].title, "Right");
+    let right_size = app.right.view.size;
+    goto(&mut app, size(app::Side::Right));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open);
+    assert_eq!(app.right.view.size, !right_size);
+    assert_eq!(app.left.view.size, !size_was);
+
+    // Space on Re-read (or a grayed-out item) applies nothing: Enter
+    // still applies.
+    app.open_menu_at(left);
+    goto(
+        &mut app,
+        Action::Pane(app::Side::Left, menu::PaneItem::Reread),
+    );
+    press(&mut app, KeyCode::Char(' '));
+    goto(&mut app, size(app::Side::Left));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.menu_open);
+    assert_eq!(app.left.view.size, size_was);
+
+    // A click after a Space applies the item clicked, as ever.
+    app.open_menu_at(left);
+    goto(&mut app, size(app::Side::Left));
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.left.view.size, !size_was);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let (row, _) = *app
+        .menu_item_tiles
+        .iter()
+        .find(|&&(_, idx)| idx == app.menu_item)
+        .unwrap();
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        row.x + 1,
+        row.y,
+    );
+    assert!(!app.menu_open);
+    assert_eq!(app.left.view.size, size_was);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

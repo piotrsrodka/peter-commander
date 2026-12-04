@@ -541,11 +541,11 @@ fn external_editor_setting_keeps_f4_on_editor_env() {
 fn menu_opens_over_the_editor_but_altgr_letters_are_typed() {
     let (mut app, dir) = app_with_files("editor_menu", &[("a.txt", b"")]);
     app.run_action(Action::Edit).unwrap();
-    assert_eq!(app.menu_bar()[2].title, "Edit");
+    assert_eq!(app.menu_bar()[1].title, "Edit");
     app.editor_key(KeyCode::Char('e'), KeyModifiers::ALT)
         .unwrap();
     assert!(app.menu_open);
-    assert_eq!(app.menu_category, 2);
+    assert_eq!(app.menu_category, 1);
     app.close_menu();
     for modifiers in [
         KeyModifiers::NONE,
@@ -563,7 +563,7 @@ fn menu_opens_over_the_editor_but_altgr_letters_are_typed() {
     assert!(app.action_enabled(Action::Save));
     app.close_menu();
     app.editor = None;
-    assert_eq!(app.menu_bar()[2].title, "Options");
+    assert_eq!(app.menu_bar()[1].title, "Options");
     assert!(!app.action_enabled(Action::Save));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -913,12 +913,12 @@ fn listings_follow_the_disk_under_dialogs_and_the_menu() {
     assert!(matches!(app.dialog, Dialog::TextInput { .. }), "still open");
     app.cancel_dialog();
 
-    app.open_menu_at(2);
+    app.open_menu_at(1);
     std::fs::write(dir.join("c.txt"), "c").unwrap();
     touch(&dir, 20);
     app.refresh_from_disk();
     assert!(app.left.entries.iter().any(|e| e.name == "c.txt"));
-    assert!(app.menu_open && app.menu_category == 2);
+    assert!(app.menu_open && app.menu_category == 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3775,6 +3775,22 @@ fn ctrl_d_switches_a_diff_to_readable_for_the_session_only() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// In the preset's group every Full value is on the left, as Full info
+/// itself is: the group's switches line up under it.
+#[test]
+fn the_info_presets_full_values_are_all_on_the_left() {
+    assert_eq!(SettingItem::InfoPreset.sides()[0], ("Full info", true));
+    for (item, full) in INFO_PRESET_GROUP {
+        assert_eq!(item.sides()[0].1, full, "{item:?}");
+    }
+    // Listed right under the preset, in the group's order, and nowhere
+    // else.
+    for (n, (item, _)) in INFO_PRESET_GROUP.iter().enumerate() {
+        assert_eq!(SettingItem::ALL[1 + n], *item);
+        assert_eq!(SettingItem::ALL.iter().filter(|i| *i == item).count(), 1);
+    }
+}
+
 /// The values of every setting but the preset and its group.
 fn others(app: &App) -> Vec<bool> {
     SettingItem::ALL
@@ -3797,12 +3813,18 @@ fn the_info_preset_switches_its_group_and_nothing_else() {
     let group = |app: &App| INFO_PRESET_GROUP.map(|(item, _)| app.setting_value(item));
 
     app.settings_select_right();
-    assert_eq!(group(&app), [false, false, false, false, true]);
+    assert_eq!(
+        group(&app),
+        [false, false, false, false, false, true, true, true]
+    );
     assert_eq!(app.info_preset(), Some(false));
     assert!(app.left.readable_diff, "the view follows");
     assert!(app.setting_disabled(SettingItem::ShadedGutter), "greyed");
     app.settings_select_left();
-    assert_eq!(group(&app), [true, true, true, true, false]);
+    assert_eq!(
+        group(&app),
+        [true, true, true, true, true, false, false, false]
+    );
     assert_eq!(app.info_preset(), Some(true));
     assert!(!app.left.readable_diff);
     assert!(!app.setting_disabled(SettingItem::ShadedGutter));
@@ -3823,22 +3845,30 @@ fn the_info_preset_switches_its_group_and_nothing_else() {
     for line in [
         "column_headers=false",
         "pane_totals=false",
+        "full_path_prompt=false",
         "git_status=false",
         "line_numbers=false",
         "readable_diffs=true",
+        "hide_hidden_files=true",
+        "editor_focus_mode=true",
     ] {
         assert!(saved.lines().any(|l| l == line), "{line}\n{saved}");
     }
     assert!(!saved.contains("info_preset"), "{saved}");
     let again = App::new().unwrap();
     assert!(!again.column_headers && !again.pane_totals && again.readable_diffs);
+    assert!(!again.full_path_prompt);
+    assert!(again.left.hide_hidden && again.editor_focus_mode);
 
     // Esc puts the group back as it was when the dialog opened.
     app.run_action(Action::Settings).unwrap();
     app.settings_select_left();
     assert_eq!(app.info_preset(), Some(true));
     app.settings_cancel();
-    assert_eq!(group(&app), [false, false, false, false, true]);
+    assert_eq!(
+        group(&app),
+        [false, false, false, false, false, true, true, true]
+    );
     assert!(app.left.readable_diff);
     assert_eq!(others(&app), others_before);
     state::test_dir::set(None);
@@ -3884,6 +3914,48 @@ fn line_numbers_and_the_diff_view_are_settings_kept() {
     assert!(again.setting_disabled(SettingItem::ShadedGutter));
     assert!(!again.readable_diffs);
     assert!(!again.left.readable_diff && !again.right.readable_diff);
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+}
+
+/// Swapping a switch's sides moves only its labels: a settings file
+/// saved before reads the same, and the side picked writes the same key.
+#[test]
+fn swapped_setting_sides_keep_the_saved_settings() {
+    let config = own_settings_dir("swapped_sides");
+    let swapped = [
+        SettingItem::ReadableDiffs,
+        SettingItem::ClassicStyle,
+        SettingItem::ShadedGutter,
+        SettingItem::InternalPreview,
+        SettingItem::MouseCapture,
+        SettingItem::UseTrash,
+        SettingItem::WaitAfterShellCommand,
+    ];
+    let saved: String = swapped
+        .iter()
+        .map(|item| format!("{}=false\n", item.key()))
+        .collect();
+    std::fs::write(config.join("settings"), saved).unwrap();
+    let mut app = App::new().unwrap();
+    app.line_numbers = true;
+    for item in swapped {
+        assert!(!app.setting_value(item), "{item:?} read as saved");
+        app.run_action(Action::Settings).unwrap();
+        if let Dialog::Settings { selected, .. } = &mut app.dialog {
+            *selected = SettingItem::ALL.iter().position(|i| *i == item).unwrap();
+        }
+        // The side for `true`, wherever it is now.
+        if item.sides()[0].1 {
+            app.settings_select_left();
+        } else {
+            app.settings_select_right();
+        }
+        assert!(app.setting_value(item), "{item:?}");
+        app.settings_save();
+        let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+        assert!(saved.contains(&format!("{}=true", item.key())), "{saved}");
+    }
     state::test_dir::set(None);
     std::fs::remove_dir_all(&config).unwrap();
 }
@@ -4692,8 +4764,9 @@ fn an_all_gray_pane_menu_opens_and_says_why() {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
         terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
     };
-    app.open_menu_at(0);
-    let items = app.menu_bar()[0].items;
+    let left = app.menu_category_for('l').unwrap();
+    app.open_menu_at(left);
+    let items = app.menu_bar()[left].items;
     assert!(items.iter().all(|&a| !app.action_enabled(a)));
     for height in [24, 10, 6] {
         draw(&mut app, height);
@@ -4716,12 +4789,62 @@ fn an_all_gray_pane_menu_opens_and_says_why() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// Enter after a Space in the same dropdown only closes it; a new opening,
+/// or another menu reached with ←/→, applies on Enter again.
+#[test]
+fn enter_after_space_only_closes_the_menu() {
+    let (mut app, dir) = app_with_files("menu_space_enter", &[("a.txt", b"")]);
+    let left = app.menu_category_for('l').unwrap();
+    let pick = |app: &mut App, action: Action| {
+        app.menu_item = app.menu_bar()[app.menu_category]
+            .items
+            .iter()
+            .position(|&a| a == action)
+            .unwrap();
+    };
+    let brief = |side| Action::Pane(side, PaneItem::Brief);
+    let full = Action::Pane(Side::Left, PaneItem::Full);
+
+    app.open_menu_at(left);
+    pick(&mut app, brief(Side::Left));
+    app.menu_space().unwrap();
+    assert!(app.menu_open && app.left.view.brief);
+    pick(&mut app, full);
+    app.menu_enter().unwrap();
+    assert!(!app.menu_open);
+    assert!(app.left.view.brief, "Enter applied nothing");
+
+    app.open_menu_at(left);
+    pick(&mut app, full);
+    app.menu_enter().unwrap();
+    assert!(!app.menu_open && !app.left.view.brief);
+
+    // ← and → switch to another menu: its Enter applies.
+    app.open_menu_at(left);
+    pick(&mut app, brief(Side::Left));
+    app.menu_space().unwrap();
+    app.menu_right();
+    app.menu_left();
+    assert_eq!(app.menu_category, left);
+    pick(&mut app, full);
+    app.menu_enter().unwrap();
+    assert!(!app.menu_open && !app.left.view.brief);
+
+    // Space elsewhere (Options' Settings) applies nothing, so Enter does.
+    app.open_menu_at(app.menu_category_for('o').unwrap());
+    app.menu_space().unwrap();
+    assert!(!app.menu_space_applied);
+    app.menu_enter().unwrap();
+    assert!(!app.menu_open && app.dialog_is_settings());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn pane_menus_stay_on_while_editing() {
     let (mut app, dir) = app_with_files("pane_menus_editing", &[("a.txt", b"")]);
     app.run_action(Action::Edit).unwrap();
     assert!(app.editor_has_focus());
-    assert_eq!(app.menu_bar()[0].title, "Left");
+    assert_eq!(app.menu_bar()[4].title, "Left");
     assert!(app.action_enabled(Action::Pane(Side::Left, PaneItem::Brief)));
     assert!(app.action_enabled(Action::Pane(Side::Right, PaneItem::Sort(SortKey::Size))));
     app.run_action(Action::Pane(Side::Right, PaneItem::Brief))
@@ -4943,4 +5066,101 @@ fn the_tree_is_remembered_and_grey_in_an_archive() {
     state::test_dir::set(None);
     std::fs::remove_dir_all(&config).unwrap();
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// One marked file is enough for Rename Selected: its name alone goes to
+/// $EDITOR, and the edit renames it after the same confirmation.
+#[test]
+fn rename_selected_works_on_a_single_marked_file() {
+    let (mut app, dir) = app_with_files("rename_one", &[("a.txt", b"a"), ("b.txt", b"b")]);
+    assert!(
+        !app.action_enabled(Action::RenameSelected),
+        "nothing marked"
+    );
+    select(&mut app, "a.txt");
+    app.active_pane().toggle_mark_selected();
+    assert!(app.action_enabled(Action::RenameSelected));
+    app.run_action(Action::RenameSelected).unwrap();
+    let Some(ExternalRequest::RenameSelected {
+        list_file,
+        dir: in_dir,
+        names,
+    }) = app.external_request.take()
+    else {
+        panic!("no editor asked for");
+    };
+    assert_eq!(names, ["a.txt"]);
+    assert_eq!(std::fs::read_to_string(&list_file).unwrap(), "a.txt\n");
+    std::fs::write(&list_file, "c.txt\n").unwrap();
+    app.finish_bulk_rename(&list_file, in_dir, &names, true);
+    assert!(matches!(app.dialog, Dialog::ConfirmRenameSelected { .. }));
+    app.confirm_dialog().unwrap();
+    assert!(dir.join("c.txt").exists() && !dir.join("a.txt").exists());
+    assert!(dir.join("b.txt").exists());
+    assert!(app.active_pane_ref().marked.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_full_path_prompt_is_off_by_default_and_remembered() {
+    let config = own_settings_dir("full_path_prompt");
+    // A fresh config, and one from before the setting: the folder name.
+    assert!(!App::new().unwrap().full_path_prompt);
+    std::fs::write(
+        config.join("settings"),
+        "column_headers=true\npane_totals=true\n",
+    )
+    .unwrap();
+    assert!(!App::new().unwrap().full_path_prompt);
+    // Switched on in Settings and saved: on again next start.
+    let mut app = App::new().unwrap();
+    app.run_action(Action::Settings).unwrap();
+    if let Dialog::Settings { selected, .. } = &mut app.dialog {
+        *selected = SettingItem::ALL
+            .iter()
+            .position(|i| *i == SettingItem::FullPathPrompt)
+            .unwrap();
+    }
+    app.settings_select_left();
+    assert!(app.full_path_prompt);
+    app.settings_save();
+    let saved = std::fs::read_to_string(config.join("settings")).unwrap();
+    assert!(
+        saved.lines().any(|l| l == "full_path_prompt=true"),
+        "{saved}"
+    );
+    assert!(App::new().unwrap().full_path_prompt);
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+}
+
+/// Space on any menu switch, not only the Left/Right menus': Options >
+/// Wrap Lines ticks with the menu left open; on a plain item it does nothing.
+#[test]
+fn space_ticks_wrap_lines_in_options_and_keeps_the_menu_open() {
+    let (mut app, dir) = app_with_files("menu_space_wrap", &[("a.txt", b"x\n")]);
+    app.quick_view = true;
+    let options = app.menu_category_for('o').unwrap();
+    app.open_menu_at(options);
+    let item = |app: &App, action: Action| {
+        app.menu_bar()[app.menu_category]
+            .items
+            .iter()
+            .position(|&a| a == action)
+            .unwrap()
+    };
+    app.menu_item = item(&app, Action::WrapLines);
+    let before = app.wrap_lines;
+    app.menu_space().unwrap();
+    assert!(app.menu_open);
+    assert_ne!(app.wrap_lines, before);
+    app.menu_enter().unwrap();
+    assert!(!app.menu_open);
+    assert_ne!(app.wrap_lines, before, "Enter only closed the menu");
+
+    app.open_menu_at(options);
+    app.menu_item = item(&app, Action::Settings);
+    app.menu_space().unwrap();
+    assert!(app.menu_open && !app.dialog_is_settings());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1382,8 +1382,14 @@ fn click_dialog(app: &mut App, pos: Position) -> Result<()> {
     match (&mut app.dialog, hit) {
         (Dialog::Settings { .. }, DialogHit::Button(0)) => app.settings_save(),
         (Dialog::Settings { .. }, DialogHit::Button(_)) => app.settings_cancel(),
-        (Dialog::Settings { selected, .. }, DialogHit::Setting { row, side }) => {
+        (
+            Dialog::Settings {
+                selected, button, ..
+            },
+            DialogHit::Setting { row, side },
+        ) => {
             *selected = row;
+            *button = None;
             if side == 0 {
                 app.settings_select_left();
             } else {
@@ -1597,10 +1603,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         match code {
             KeyCode::Up => app.settings_move_up(),
             KeyCode::Down => app.settings_move_down(),
+            KeyCode::Tab => app.settings_tab(true),
+            KeyCode::BackTab => app.settings_tab(false),
+            KeyCode::Left | KeyCode::Right if app.settings_button_focused() => {
+                app.settings_other_button()
+            }
             KeyCode::Char(' ') => app.settings_toggle_selected(),
             KeyCode::Left => app.settings_select_left(),
             KeyCode::Right => app.settings_select_right(),
-            KeyCode::Enter => app.settings_save(),
+            KeyCode::Enter => app.settings_enter(),
             KeyCode::Esc | KeyCode::F(9) => app.settings_cancel(),
             _ => {}
         }
@@ -1664,7 +1675,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
             KeyCode::Right => app.menu_right(),
             KeyCode::Up => app.menu_up(),
             KeyCode::Down => app.menu_down(),
-            KeyCode::Enter => app.confirm_menu_selection()?,
+            KeyCode::Enter => app.menu_enter()?,
             KeyCode::Char(' ') => app.menu_space()?,
             KeyCode::F(9) => app.close_menu(),
             // The mnemonic letter switches category even while the menu

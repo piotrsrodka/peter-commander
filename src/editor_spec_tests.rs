@@ -1261,6 +1261,13 @@ fn pseudo_random_key_storm_never_panics_or_corrupts() {
 
 // ------------------------------------------------------------- wrapping
 
+fn options_menu_index(app: &App) -> usize {
+    app.menu_bar()
+        .iter()
+        .position(|c| c.title == "Options")
+        .expect("Options menu while editing")
+}
+
 fn edit_menu_index(app: &App) -> usize {
     app.menu_bar()
         .iter()
@@ -1275,16 +1282,11 @@ fn edit_menu_exists_only_while_editing() {
     f.press(K::F(4));
     let idx = edit_menu_index(&f.app);
     let items = f.app.menu_bar()[idx].items;
-    for a in [
-        Action::WrapLines,
-        Action::SelectAll,
-        Action::Find,
-        Action::FindNext,
-    ] {
+    for a in [Action::SelectAll, Action::Find, Action::FindNext] {
         assert!(items.contains(&a), "{a:?} missing from Edit");
     }
     assert_eq!(f.app.menu_shortcut(Action::Find), Some("Ctrl+F"));
-    let file = &f.app.menu_bar()[1];
+    let file = &f.app.menu_bar()[0];
     assert_eq!(file.title, "File");
     assert!(file.items.contains(&Action::Save));
     assert_eq!(f.app.menu_shortcut(Action::Save), Some("Ctrl+S"));
@@ -1321,7 +1323,7 @@ fn menu_select_all_and_save_work() {
     choose(&mut f, e, Action::SelectAll);
     assert_eq!(f.ed().selected_text().as_deref(), Some("abc\ndef"));
     f.typ("q");
-    choose(&mut f, 1, Action::Save);
+    choose(&mut f, 0, Action::Save);
     assert_eq!(f.disk(), b"q");
     assert!(!f.ed().is_modified());
 }
@@ -1331,7 +1333,7 @@ fn wrap_lines_soft_wraps_and_up_down_move_by_screen_row() {
     let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj";
     let mut f = fx("wrap", &format!("{long}\nshort"));
     f.press(K::F(4)); // full screen, simpler geometry
-    let e = edit_menu_index(&f.app);
+    let e = options_menu_index(&f.app);
     choose(&mut f, e, Action::WrapLines);
     assert!(f.app.wrap_lines);
     f.draw(20, 10);

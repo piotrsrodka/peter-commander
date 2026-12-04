@@ -34,12 +34,42 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Recorded again by whichever is drawn.
     app.preview_title = Rect::default();
     app.editor_title = Rect::default();
+    app.menu_bar_free = Rect::default();
     if app.editor.as_ref().is_some_and(|editor| editor.full_screen) {
         draw_full_screen_editor(frame, app);
     } else {
         draw_panels(frame, app);
     }
-    if let Some((message, _)) = &app.flash {
+    // On the menu bar if it's to go there and fits, from a cell past the
+    // last title; in the focus mode editor, with no bar, at the right end
+    // of its top border, over the title; else on the bottom row as any
+    // other.
+    let focus_editor = app.menu_bar_free.width == 0
+        && !app.menu_open
+        && app.editor_focus_mode
+        && app.editor.as_ref().is_some_and(|editor| editor.full_screen);
+    let top = if focus_editor {
+        // Inside the border's corners.
+        let area = frame.area();
+        Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(2),
+            height: area.height.min(1),
+            ..area
+        }
+    } else {
+        Rect {
+            x: app.menu_bar_free.x + 1,
+            width: app.menu_bar_free.width.saturating_sub(1),
+            ..app.menu_bar_free
+        }
+    };
+    let at_top = app.flash_at_top && usize::from(top.width) >= MENU_BAR_FLASH_MIN;
+    if let Some((message, _)) = &app.flash
+        && at_top
+    {
+        draw_menu_bar_flash(frame, top, message, app.classic_style, focus_editor);
+    } else if let Some((message, _)) = &app.flash {
         let area = frame.area();
         let row = Rect {
             y: area.bottom().saturating_sub(1),
@@ -51,6 +81,54 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.fn_key_tiles.retain(|(rect, _)| !rect.intersects(row));
     }
     draw_overlays(frame, app);
+}
+
+/// The fewest cells a flash on the menu bar (or the focus mode editor's
+/// top border) takes: "Copied: …" and a path's last few characters. With
+/// less room it goes to the bottom row.
+const MENU_BAR_FLASH_MIN: usize = 20;
+
+/// A flash from a click at the top (`App::flash_on_menu_bar`) on the menu
+/// bar, right of its titles, highlighted as a selected title is, and only
+/// as wide as its text — at the left of `area`, or with `at_right` its
+/// right (the focus mode editor's top border).
+fn draw_menu_bar_flash(
+    frame: &mut Frame,
+    area: Rect,
+    message: &str,
+    classic_style: bool,
+    at_right: bool,
+) {
+    let style = if classic_style {
+        Style::default()
+            .fg(classic::MENU_BAR_SELECTED_FG)
+            .bg(classic::MENU_BAR_SELECTED_BG)
+    } else {
+        Style::default().fg(Color::White).bg(Color::Blue)
+    };
+    let text = format!(
+        " {} ",
+        fit_flash(message, usize::from(area.width).saturating_sub(2))
+    );
+    let width = (Span::raw(&text).width() as u16).min(area.width);
+    let x = if at_right {
+        area.right() - width
+    } else {
+        area.x
+    };
+    frame.render_widget(Paragraph::new(text).style(style), Rect { x, width, ..area });
+}
+
+/// `message` in `width` cells: too long, what follows its `: ` gives way
+/// from the left, as a long path in a title does (`Copied: …/src/main.rs`).
+fn fit_flash(message: &str, width: usize) -> String {
+    match message.split_once(": ") {
+        Some((head, tail)) if Span::raw(message).width() > width => {
+            let room = width.saturating_sub(Span::raw(head).width() + 2);
+            format!("{head}: {}", fit_path_title(tail, room))
+        }
+        _ => message.to_string(),
+    }
 }
 
 /// A flash message (`App::flash`) on the screen's bottom row — over the
@@ -65,14 +143,7 @@ fn draw_flash(frame: &mut Frame, row: Rect, message: &str, classic_style: bool) 
     } else {
         Style::default().fg(Color::Black).bg(Color::Cyan)
     };
-    let width = row.width.saturating_sub(2) as usize;
-    let text = match message.split_once(": ") {
-        Some((head, tail)) if Span::raw(message).width() > width => {
-            let room = width.saturating_sub(Span::raw(head).width() + 2);
-            format!("{head}: {}", fit_path_title(tail, room))
-        }
-        _ => message.to_string(),
-    };
+    let text = fit_flash(message, row.width.saturating_sub(2) as usize);
     frame.render_widget(Clear, row);
     frame.render_widget(Paragraph::new(format!(" {text}")).style(style), row);
 }
@@ -518,7 +589,9 @@ fn draw_overlays(frame: &mut Frame, app: &mut App) {
             app.job.as_ref(),
             app.dialog_cancel_focused,
         ),
-        Dialog::Settings { selected, .. } => draw_settings_dialog(frame, app, *selected),
+        Dialog::Settings {
+            selected, button, ..
+        } => draw_settings_dialog(frame, app, *selected, *button),
         Dialog::ConfirmChange(confirm) => {
             draw_change_confirm_dialog(frame, app.classic_style, confirm, app.dialog_cancel_focused)
         }
@@ -678,9 +751,10 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+G        Go to line     12, or 12:5 for line and column",
             "In Find, typing searches as you go (case doesn't matter);",
             "Enter keeps the match selected, Esc clears it; F3 goes on.",
-            "Wrap Lines (Edit or Options) wraps long lines, F3's as well.",
+            "Options > Wrap Lines wraps long lines, F3's as well.",
             "Code is coloured as in F3 (Settings: Syntax highlighting).",
-            "Settings: Line numbers shows them down the left, F3's too.",
+            "Settings: Line numbers shows them down the left, F3's too,",
+            "and lights up the cursor's line.",
             "Command > Open Editor: a new, untitled text. Line endings",
             "are kept (a stray CR shows as \u{240d}). Settings: External editor",
             "sends F4 to $EDITOR; Focus mode hides the bar full screen.",
@@ -694,22 +768,24 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Typed on: Left/Right (Ctrl: by word), Home/End, Del edit it.",
             "Esc clears it, or closes F3's view. A paste never runs it:",
             "only its first line goes in, to check and run with Enter.",
+            "Its prompt is that directory's name; Settings: Full path prompt.",
             "",
             "Left/Right menus, for that pane: Full or Brief (no columns),",
             "Tree, the Size/Date/Time columns, the sort (Name, Extension,",
             "Time, Size; the same again reverses it) and Re-read. Space",
-            "there applies an item and keeps the menu open. Each pane",
-            "keeps its own for the next start. A column header sorts",
-            "too; sorted by type, Name's says Type and reverses it.",
+            "there applies an item and keeps the menu open (Enter then",
+            "only closes it). Each pane keeps its own for the next start.",
+            "A column header sorts too; sorted by type, Name's says Type",
+            "and reverses it.",
             "",
-            "File > Rename Selected (two or more marked) edits the names in",
+            "File > Rename Selected (one or more marked) edits the names in",
             "$EDITOR, one per line, and asks before renaming.",
             "",
             "Copy/Move show a progress window: Esc or [ Background ] lets it",
             "run while you work; Ctrl+B shows it again.",
             "",
             "Tab onto the F3 preview: see the Quick view page.",
-            "Mouse: scroll a pane or the preview, click the menu or a key.",
+            "Mouse: see the Mouse page.",
         ],
     ),
     (
@@ -814,6 +890,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "F8        Discard       Asks first: undo its changes (staged:",
             "                        back to HEAD); new files go to the trash",
             "Esc       Back          The listing as it was (Ctrl+G as well)",
+            "After Enter, the next Ctrl+G brings the view back as it was.",
             "",
             "F3 on a changed file in the listing shows its diff with HEAD.",
             "Ctrl+D in a diff: readable (no +/-, coloured text, a line",
@@ -843,6 +920,34 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "in the directory of the row under the cursor. Quick search",
             "goes by the names shown. Open directories stay open after a",
             "reload; an archive is always listed flat (Tree is gray there).",
+        ],
+    ),
+    (
+        "Mouse",
+        &[
+            "With Settings: App mouse clicks (Terminal mouse: the terminal's",
+            "own, to select text):",
+            "",
+            "Click     A row: the cursor goes there, the pane gets the keys",
+            "Double    Opens the row, as Enter; a text file (a script too)",
+            "          in the editor, as F4",
+            "Right     Marks the row, as Insert; the cursor stays put",
+            "Wheel     Scrolls the list or view under it; the cursor and",
+            "          the keyboard stay where they are",
+            "Header    Sorts by that column, again the other way",
+            "Title     A click on the path in a title copies it",
+            "Split     Drag the border between the two sides (20 columns",
+            "          each at least), kept for the next start;",
+            "          Options > Equal Panes puts it back at 50/50",
+            "",
+            "The menu bar, its items and the F-key bar take clicks, and",
+            "so do dialogs' buttons and fields, Settings' switches and",
+            "this box's footer. In the editor a click places the cursor,",
+            "Shift+click or a drag selects. A click on the command line",
+            "moves its cursor; one on the quick view gives it the keys.",
+            "Tree: a click on \u{25b8}/\u{25be} opens or closes the directory.",
+            "The pointer turns to a hand over what takes a click, where",
+            "the terminal can (OSC 22).",
         ],
     ),
 ];
@@ -994,6 +1099,9 @@ enum DialogLine<'a> {
         fill_bg: Color,
     },
     Centered(Line<'a>),
+    /// A divider inside a section, as the ones between sections but with a
+    /// title centred in it (`──── Appearance ────`).
+    Rule(&'a str),
     /// A line with parts that take clicks: each `(span, hit)` names one of
     /// the line's own spans by index, or the whole line (a field's bar) for
     /// `None`. The frame records where they land as it draws them.
@@ -1012,6 +1120,8 @@ impl DialogLine<'_> {
                 content.iter().map(Span::width).sum::<usize>() + 2 * DIALOG_PAD
             }
             DialogLine::Clickable(line, _) => line.natural_width(),
+            // The title with a stretch of line on each side.
+            DialogLine::Rule(title) => Span::raw(*title).width() + 8,
         }
     }
 }
@@ -1114,21 +1224,38 @@ fn draw_dialog_box(
     // On a screen too short for the whole box, the outer pad goes first,
     // then lines of the middle sections, so the frame, the heading and the
     // buttons/footer stay whole.
+    // A section after the first that opens with a titled divider takes
+    // that as its divider, instead of a plain one above it.
+    let ruled = |idx: usize, section: &[DialogLine]| {
+        idx > 0 && matches!(section.first(), Some(DialogLine::Rule(_)))
+    };
+    let ruled_count = sections
+        .iter()
+        .enumerate()
+        .filter(|(idx, section)| ruled(*idx, section))
+        .count();
     let screen_height = frame.area().height;
     let kept = fit_sections(
         &sections.iter().map(Vec::len).collect::<Vec<_>>(),
-        screen_height.saturating_sub(2) as usize,
+        screen_height.saturating_sub(2) as usize + ruled_count,
     );
     let sections: Vec<Vec<DialogLine>> = sections
         .into_iter()
         .zip(kept)
-        .filter(|(_, keep)| *keep > 0)
         .map(|(mut section, keep)| {
+            let cut = keep < section.len();
             section.truncate(keep);
+            // A titled divider cut off from what it heads goes too.
+            if cut && matches!(section.last(), Some(DialogLine::Rule(_))) {
+                section.pop();
+            }
             section
         })
+        .filter(|section| !section.is_empty())
         .collect();
-    let divider_count = sections.len().saturating_sub(1);
+    let divider_count = (1..sections.len())
+        .filter(|&idx| !ruled(idx, &sections[idx]))
+        .count();
     let content_height: usize = sections.iter().map(Vec::len).sum();
     let box_height = ((content_height + divider_count + 2) as u16).min(screen_height);
     let pad_y = if box_height + 2 * OUTER_PAD_Y <= screen_height {
@@ -1165,7 +1292,7 @@ fn draw_dialog_box(
     // the box's inside; placed on the screen once the box is.
     let mut hit_cells: Vec<(u16, usize, usize, DialogHit)> = Vec::new();
     for (idx, section) in sections.into_iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && !ruled(idx, &section) {
             divider_rows.push(lines.len() as u16);
             lines.push(divider.clone());
         }
@@ -1178,6 +1305,16 @@ fn draw_dialog_box(
             // padding first, so where a span lands is the sum of the
             // widths before it — the same numbers the click goes by.
             let line = match dialog_line {
+                DialogLine::Rule(title) => {
+                    divider_rows.push(lines.len() as u16);
+                    let title = format!(" {title} ");
+                    let before = inner_width.saturating_sub(Span::raw(&title).width()) / 2;
+                    let after = inner_width.saturating_sub(before + Span::raw(&title).width());
+                    Line::from(Span::styled(
+                        format!("{}{title}{}", "─".repeat(before), "─".repeat(after)),
+                        Style::default().fg(pal.border_fg),
+                    ))
+                }
                 DialogLine::Text(mut line) => {
                     line.spans.insert(
                         0,
@@ -2223,7 +2360,7 @@ fn draw_input_dialog(
 const SETTING_GIT_NOT_FOUND: &str = "(git not found)";
 
 const SETTINGS_HINT: &str =
-    "\u{2191}/\u{2193} move   \u{2190}/\u{2192}/Space toggle   Enter save   Esc cancel";
+    "\u{2191}/\u{2193}/Tab move   \u{2190}/\u{2192}/Space toggle   Enter save   Esc cancel";
 
 /// Each setting is shown as a two-way switch — "left label [ ]----[x] right
 /// label" — rather than a single generic checkbox, so both what's on and
@@ -2233,16 +2370,29 @@ const SETTINGS_HINT: &str =
 /// highlighted bar, like the fields in the other dialogs.
 const SWITCH_TRACK: &str = "----";
 
-fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> DialogTiles {
+/// `button` is the focused button (0 Save, 1 Cancel); while it's set no
+/// switch is highlighted, and while it isn't no button is.
+fn draw_settings_dialog(
+    frame: &mut Frame,
+    app: &App,
+    selected: usize,
+    button: Option<usize>,
+) -> DialogTiles {
     let pal = dialog_palette(app.classic_style);
-    // The preset's group sits indented under it; the switches still line
-    // up in one column for every row.
-    let indent = |item: &SettingItem| if item.in_info_preset_group() { 2 } else { 0 };
     let left_col_width = SettingItem::ALL
         .iter()
-        .map(|item| indent(item) + item.sides()[0].0.chars().count())
+        .map(|item| item.sides()[0].0.chars().count())
         .max()
         .unwrap_or(0);
+    // With the preset selected, its group is highlighted with it: what
+    // Left/Right there switches.
+    let selected = if button.is_some() {
+        None
+    } else {
+        Some(selected)
+    };
+    let preset_selected =
+        selected.and_then(|idx| SettingItem::ALL.get(idx)) == Some(&SettingItem::InfoPreset);
 
     // Git status greyed for want of git says so after its right label;
     // a switch greyed by another one (shading with no line numbers) is
@@ -2281,14 +2431,10 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> Dialog
         // Split at the middle of the track: a click on either half picks
         // that side, as Left/Right do.
         let (track_left, track_right) = SWITCH_TRACK.split_at(SWITCH_TRACK.len() / 2);
-        let indent = indent(item);
-        let label_width = left_col_width - indent;
-        let left = format!(
-            " {:indent$}{left_label:<label_width$} {left_box}{track_left}",
-            ""
-        );
+        let left = format!(" {left_label:<left_col_width$} {left_box}{track_left}");
         let right = format!("{track_right}{right_box} {right_label:<right_col_width$} ");
-        let (mut style, fill_bg) = if idx == selected {
+        let highlighted = Some(idx) == selected || (preset_selected && item.in_info_preset_group());
+        let (mut style, fill_bg) = if highlighted {
             (
                 Style::default()
                     .bg(pal.field_bg)
@@ -2314,35 +2460,50 @@ fn draw_settings_dialog(frame: &mut Frame, app: &App, selected: usize) -> Dialog
         let side = |side| (Some(side), DialogHit::Setting { row: idx, side });
         DialogLine::Clickable(Box::new(line), vec![side(0), side(1)])
     };
-    // The preset with its group above a divider, then the other settings.
-    // A blank line around each where the screen has room; 80x24 takes the
-    // box without them.
-    let (preset, settings): (Vec<_>, Vec<_>) = SettingItem::ALL
-        .iter()
-        .enumerate()
-        .partition(|(_, item)| **item == SettingItem::InfoPreset || item.in_info_preset_group());
-    let compact_height = SettingItem::ALL.len() + 7;
-    let roomy = usize::from(frame.area().height) >= compact_height + 4;
-    let padded = |lines: Vec<DialogLine<'static>>| {
-        if roomy {
-            let mut padded = vec![DialogLine::Text(Line::from(""))];
-            padded.extend(lines);
-            padded.push(DialogLine::Text(Line::from("")));
-            padded
-        } else {
-            lines
+    // The preset with its group, then the other settings in groups under
+    // titled dividers. A blank line around each group where the screen has
+    // room; 80x24 takes the box without them, the hint then written into
+    // the divider over the buttons to save two rows.
+    let mut groups: Vec<Vec<(usize, &SettingItem)>> = Vec::new();
+    for (idx, item) in SettingItem::ALL.iter().enumerate() {
+        match groups.last_mut() {
+            Some(group) if item.group_title().is_none() => group.push((idx, item)),
+            _ => groups.push(vec![(idx, item)]),
         }
-    };
-
-    let sections = vec![
-        padded(preset.into_iter().map(row).collect()),
-        padded(settings.into_iter().map(row).collect()),
-        vec![DialogLine::Centered(Line::from(Span::styled(
+    }
+    let titles = groups.len() - 1;
+    // Rows, titled dividers, the hint's divider, buttons and the border.
+    let compact_height = SettingItem::ALL.len() + titles + 1 + 1 + 2;
+    // Two blank lines a group, and the hint on a line of its own between
+    // two dividers.
+    let roomy_height = compact_height + 2 * groups.len() + 2;
+    let roomy = usize::from(frame.area().height) >= roomy_height;
+    let mut settings = Vec::new();
+    for group in groups {
+        if let Some(title) = group[0].1.group_title() {
+            settings.push(DialogLine::Rule(title));
+        }
+        if roomy {
+            settings.push(DialogLine::Text(Line::from("")));
+        }
+        settings.extend(group.into_iter().map(row));
+        if roomy {
+            settings.push(DialogLine::Text(Line::from("")));
+        }
+    }
+    let buttons = button_row(
+        &[("Save", button == Some(0)), ("Cancel", button == Some(1))],
+        &pal,
+    );
+    let sections = if roomy {
+        let hint = DialogLine::Centered(Line::from(Span::styled(
             SETTINGS_HINT,
             Style::default().fg(pal.fg),
-        )))],
-        vec![button_row(&[("Save", true), ("Cancel", false)], &pal)],
-    ];
+        )));
+        vec![settings, vec![hint], vec![buttons]]
+    } else {
+        vec![settings, vec![DialogLine::Rule(SETTINGS_HINT), buttons]]
+    };
     draw_dialog_frame(frame, app.classic_style, "Settings", sections, false)
 }
 
@@ -2387,6 +2548,11 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(bar_bg));
     frame.render_widget(bar, area);
+    app.menu_bar_free = Rect {
+        x,
+        width: area.right().saturating_sub(x),
+        ..area
+    };
 
     // A job sent to the background keeps a small readout at the right end
     // of the menu bar (Command > Show Progress, or Ctrl+B, brings the window back).
@@ -2396,6 +2562,7 @@ fn draw_menu_bar(frame: &mut Frame, area: Rect, app: &mut App) {
         let percent = (job_fraction(&job.progress()) * 100.0) as u32;
         let label = format!(" {} {percent}%  Ctrl+B ", job.kind.verb());
         let width = (label.chars().count() as u16).min(area.width);
+        app.menu_bar_free.width = app.menu_bar_free.width.saturating_sub(width);
         let style = if app.classic_style {
             Style::default()
                 .fg(classic::MENU_BAR_SELECTED_FG)
@@ -2893,11 +3060,16 @@ fn fit_name(name: &str, width: usize) -> String {
     }
 }
 
-/// The command line's prompt: the directory commands run in, as just its
-/// own name on a screen 48 columns wide or less, so there's room to type.
-fn command_prompt(cwd: &Path, width: u16) -> String {
+/// The command line's prompt: the directory commands run in. With
+/// `full_path` its whole path, as just its own name on a screen 48 columns
+/// wide or less, so there's room to type; without, always just its name —
+/// `~` for `home`, `/` for the root.
+fn command_prompt(cwd: &Path, width: u16, full_path: bool, home: Option<&Path>) -> String {
+    if !full_path && home == Some(cwd) {
+        return "~> ".to_string();
+    }
     let shown = match cwd.file_name() {
-        Some(name) if width <= 48 => name.to_string_lossy(),
+        Some(name) if !full_path || width <= 48 => name.to_string_lossy(),
         _ => cwd.to_string_lossy(),
     };
     format!("{shown}> ")
@@ -2970,7 +3142,8 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) -> Option<(Rect, 
             Style::default().fg(Color::DarkGray),
         ));
     } else {
-        let prompt = command_prompt(cwd, area.width);
+        let home = dirs::home_dir();
+        let prompt = command_prompt(cwd, area.width, app.full_path_prompt, home.as_deref());
         let text_x = u16::from(!app.classic_style) + Span::raw(prompt.as_str()).width() as u16;
         spans.push(Span::styled(
             prompt,
@@ -3065,6 +3238,9 @@ mod classic {
     /// slightly lighter blue behind its text.
     pub const CURRENT_LINE_NUMBER_FG: Color = DIR_FG;
     pub const CURRENT_LINE_BG: Color = Color::Rgb(0x10, 0x10, 0xD0);
+    /// Behind the bracket at the editor's cursor and its partner: a teal
+    /// blue, apart from the cursor-line band's, under the cyan text.
+    pub const MATCHING_BRACKET_BG: Color = Color::Rgb(0x00, 0x55, 0xAA);
     /// The shaded line numbers' column: a deeper blue than the panel's.
     pub const GUTTER_BG: Color = Color::Rgb(0, 0, 0x80);
     /// Syntax colours on the blue, beside the turquoise of plain text:
@@ -4865,6 +5041,19 @@ fn current_line_bg(classic_style: bool) -> Color {
     }
 }
 
+/// The bracket at the editor's cursor and its partner: a tint behind them
+/// (lighter than the cursor-line band, which leaves it be) and bold, the
+/// text keeping its own colour. Quiet next to the selection and the find
+/// matches, which win over it.
+fn matching_bracket_style(classic_style: bool) -> Style {
+    let bg = if classic_style {
+        classic::MATCHING_BRACKET_BG
+    } else {
+        MATCHING_BRACKET_BG
+    };
+    Style::default().bg(bg).add_modifier(Modifier::BOLD)
+}
+
 /// A syntax colour from the palette in use. On the classic blue, the DOS
 /// palette's light colours (fixed RGB, as all of `classic`); with the
 /// terminal's theme, its own named colours, so they follow the theme.
@@ -4935,6 +5124,11 @@ const SELECTION_BG: Color = MARKED_FG;
 /// dark grey, just off a dark background (fixed, as `DarkGray` is far too
 /// strong in many themes).
 const CURRENT_LINE_BG: Color = Color::Rgb(0x30, 0x30, 0x30);
+
+/// Behind the bracket at the editor's cursor and its partner, with the
+/// terminal's colours: a grey a few steps up from the cursor-line band, so
+/// it shows on it too, still dark enough under the theme's light text.
+const MATCHING_BRACKET_BG: Color = Color::Rgb(0x55, 0x55, 0x55);
 
 /// The shaded line numbers' column, with the terminal's colours: a step
 /// darker than the cursor-line band, so text, numbers and band read as
@@ -5118,10 +5312,11 @@ fn draw_editor(
         (Some(top), Some(bottom)) => editor.syntax_colours(top.line, bottom.line),
         _ => crate::syntax::Visible::default(),
     };
+    let brackets = editor.bracket_pair(syntax);
     let text_look = (look, &colours, classic_style);
     let lines: Vec<Line> = rows
         .iter()
-        .map(|row| editor_row_line(editor, row, text_area.width as usize, text_look))
+        .map(|row| editor_row_line(editor, row, text_area.width as usize, text_look, brackets))
         .collect();
     frame.render_widget(Paragraph::new(lines).style(look.text), text_area);
     // The band goes only where the text's own background is, so the
@@ -5241,12 +5436,14 @@ fn fit_path_title(path: &str, width: usize) -> String {
 /// horizontal scroll, with the selection and find matches highlighted and a
 /// selected line break as one highlighted cell after the text. The rest is
 /// in its syntax colour from `colours`, if it has one (on the palette of
-/// `classic_style`).
+/// `classic_style`), the bracket at the cursor and its partner (`brackets`)
+/// marked under it.
 fn editor_row_line(
     editor: &Editor,
     row: &ScreenRow,
     cols: usize,
     (look, colours, classic_style): (EditorLook, &crate::syntax::Visible, bool),
+    brackets: Option<(Pos, Pos)>,
 ) -> Line<'static> {
     // Shared by every screen row of the line, and kept between frames.
     let layout = editor.line_layout(row.line);
@@ -5270,11 +5467,17 @@ fn editor_row_line(
             look.found
         } else {
             // Only the colour: the classic background stays.
-            colours
+            let style = colours
                 .category(row.line, col)
                 .map_or(look.text, |category| {
                     look.text.patch(syntax_style(category, classic_style))
-                })
+                });
+            let pos = Pos::new(row.line, col);
+            if brackets.is_some_and(|(at, partner)| at == pos || partner == pos) {
+                style.patch(matching_bracket_style(classic_style))
+            } else {
+                style
+            }
         }
     };
     let line_break =

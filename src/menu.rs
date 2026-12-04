@@ -272,7 +272,7 @@ const RIGHT: MenuCategory = MenuCategory {
     items: &RIGHT_ITEMS,
 };
 
-pub const MENU_BAR: &[MenuCategory] = &[LEFT, FILE, OPTIONS, COMMAND, RIGHT];
+pub const MENU_BAR: &[MenuCategory] = &[FILE, OPTIONS, COMMAND, LEFT, RIGHT];
 
 /// The menu bar while the built-in editor is open: only what makes sense
 /// there — the File and Command items for the panes would act on the
@@ -283,7 +283,6 @@ pub const MENU_BAR: &[MenuCategory] = &[LEFT, FILE, OPTIONS, COMMAND, RIGHT];
 /// Command as everywhere else. Every title still starts with its own
 /// letter, for the Alt+letter shortcuts.
 pub const EDITOR_MENU_BAR: &[MenuCategory] = &[
-    LEFT,
     EDITOR_FILE,
     EDIT,
     OPTIONS,
@@ -296,6 +295,7 @@ pub const EDITOR_MENU_BAR: &[MenuCategory] = &[
             Action::Quit,
         ],
     },
+    LEFT,
     RIGHT,
 ];
 
@@ -307,12 +307,7 @@ const EDITOR_FILE: MenuCategory = MenuCategory {
 
 const EDIT: MenuCategory = MenuCategory {
     title: "Edit",
-    items: &[
-        Action::WrapLines,
-        Action::SelectAll,
-        Action::Find,
-        Action::FindNext,
-    ],
+    items: &[Action::SelectAll, Action::Find, Action::FindNext],
 };
 
 /// Options in `pce`: only what the editor on its own can use.
@@ -419,7 +414,6 @@ mod tests {
                 Action::SaveAs,
                 Action::Rename,
                 Action::Close,
-                Action::WrapLines,
                 Action::SelectAll,
                 Action::Find,
                 Action::FindNext,
@@ -453,7 +447,7 @@ mod tests {
             pce.items,
             [Action::Settings, Action::Separator, Action::WrapLines]
         );
-        assert_eq!(menu_bar(true)[2].title, "Edit");
+        assert_eq!(menu_bar(true)[1].title, "Edit");
         assert_eq!(Action::Quit.shortcut(), Some("F10"));
     }
 
@@ -462,14 +456,14 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_flank_the_menu_bar() {
+    fn left_and_right_end_the_menu_bar() {
         assert_eq!(
             titles(menu_bar(false)),
-            ["Left", "File", "Options", "Command", "Right"]
+            ["File", "Options", "Command", "Left", "Right"]
         );
         assert_eq!(
             titles(menu_bar(true)),
-            ["Left", "File", "Edit", "Options", "Command", "Right"]
+            ["File", "Edit", "Options", "Command", "Left", "Right"]
         );
         assert_eq!(titles(PCE_MENU_BAR), ["File", "Edit", "Options", "Command"]);
         // The same items, each for its own pane.

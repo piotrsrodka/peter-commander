@@ -515,6 +515,142 @@ impl LineLayout {
     }
 }
 
+/// How many lines either way of a bracket its partner is looked for: past
+/// that it counts as unmatched (and isn't marked), so moving about a big
+/// file stays instant.
+pub const BRACKET_WINDOW: usize = 10_000;
+
+/// Extensions of markup files, where `<` and `>` pair up as the brackets
+/// of tags. Anywhere else they're comparisons, shifts, arrows and
+/// generics too often to pair reliably, so they aren't brackets there.
+const ANGLE_BRACKET_EXTENSIONS: &[&str] = &[
+    "html", "htm", "xhtml", "shtml", "xml", "svg", "xsd", "xsl", "xslt", "xaml", "vue", "astro",
+    "svelte", "csproj", "fsproj", "vbproj", "vcxproj", "props", "targets", "nuspec", "resx",
+    "config", "plist", "rss", "atom", "kml", "gpx", "wsdl", "xul",
+];
+
+/// Whether `<` and `>` are brackets in a file called `name` whose first
+/// line is `first_line`: a markup file by its extension, or one that
+/// starts like XML or HTML (`<?xml`, `<!DOCTYPE`).
+pub fn angle_brackets_for(name: &str, first_line: &str) -> bool {
+    let by_extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ANGLE_BRACKET_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        });
+    let start = first_line.trim_start().trim_start_matches('\u{feff}');
+    let starts_with = |prefix: &str| {
+        start
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    by_extension || starts_with("<?xml") || starts_with("<!doctype")
+}
+
+/// The bracket `c` is: its partner, and whether the partner comes after it.
+fn bracket_partner(c: char, angle: bool) -> Option<(char, bool)> {
+    match c {
+        '(' => Some((')', true)),
+        '[' => Some((']', true)),
+        '{' => Some(('}', true)),
+        ')' => Some(('(', false)),
+        ']' => Some(('[', false)),
+        '}' => Some(('{', false)),
+        '<' if angle => Some(('>', true)),
+        '>' if angle => Some(('<', false)),
+        _ => None,
+    }
+}
+
+/// Where a bracket is, as far as pairing goes: brackets pair only with
+/// those in the same kind of place, so a `)` in a comment or a string
+/// doesn't close a `(` in the code. Without syntax colours all is code.
+fn bracket_context(category: Option<crate::syntax::Category>) -> u8 {
+    use crate::syntax::Category;
+    match category {
+        Some(Category::Comment) => 1,
+        Some(Category::String) => 2,
+        _ => 0,
+    }
+}
+
+/// The bracket at `cursor` — the one under it, else the one just before
+/// it — and its partner, if it has one within `BRACKET_WINDOW` lines.
+/// Brackets of the same kind nest; those `category` (what the syntax
+/// colours say a character is) puts somewhere else than the first — code,
+/// a comment, a string — are passed over. `angle`: `<` and `>` count too.
+pub fn matching_brackets(
+    lines: &[String],
+    cursor: Pos,
+    angle: bool,
+    category: impl Fn(Pos) -> Option<crate::syntax::Category>,
+) -> Option<(Pos, Pos)> {
+    let line = lines.get(cursor.line)?;
+    let (at, own, partner, forward) = [Some(cursor.col), cursor.col.checked_sub(1)]
+        .into_iter()
+        .flatten()
+        .find_map(|col| {
+            let c = line.chars().nth(col)?;
+            let (partner, forward) = bracket_partner(c, angle)?;
+            Some((Pos::new(cursor.line, col), c, partner, forward))
+        })?;
+    let context = bracket_context(category(at));
+    let mut depth = 0usize;
+    // Whether the bracket `c` at `pos` is the partner, counting nesting.
+    let mut is_partner = |pos: Pos, c: char| {
+        if (c != own && c != partner) || bracket_context(category(pos)) != context {
+            return false;
+        }
+        if c == own {
+            depth += 1;
+            false
+        } else if depth == 0 {
+            true
+        } else {
+            depth -= 1;
+            false
+        }
+    };
+    if forward {
+        let last = at.line.saturating_add(BRACKET_WINDOW).min(lines.len() - 1);
+        for (number, text) in lines.iter().enumerate().take(last + 1).skip(at.line) {
+            let skip = if number == at.line { at.col + 1 } else { 0 };
+            for (col, c) in text.chars().enumerate().skip(skip) {
+                let pos = Pos::new(number, col);
+                if is_partner(pos, c) {
+                    return Some((at, pos));
+                }
+            }
+        }
+    } else {
+        let first = at.line.saturating_sub(BRACKET_WINDOW);
+        for number in (first..=at.line).rev() {
+            let text = &lines[number];
+            let chars: Vec<char> = if number == at.line {
+                text.chars().take(at.col).collect()
+            } else {
+                text.chars().collect()
+            };
+            for (col, &c) in chars.iter().enumerate().rev() {
+                let pos = Pos::new(number, col);
+                if is_partner(pos, c) {
+                    return Some((at, pos));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The last `matching_brackets` worked out by the editor: for which state
+/// of the text (`text_gen`), cursor and syntax setting, whether the syntax
+/// colours were still coming then (it's worked out again till they've
+/// come), and the pair.
+type BracketCache = ((u64, Pos, bool), bool, Option<(Pos, Pos)>);
+
 /// The layouts worked out so far, all for one state of the text (see
 /// `Editor::text_gen`) and one wrap width.
 #[derive(Default)]
@@ -736,6 +872,8 @@ pub struct Editor {
     layout: RefCell<LayoutCache>,
     /// The text case-folded for search, as of `text_gen`.
     folded: RefCell<Option<(u64, Rc<Vec<String>>)>>,
+    /// The bracket at the cursor and its partner, as last worked out.
+    brackets: Cell<Option<BracketCache>>,
     /// The text's syntax colours, worked out in the background and told
     /// of every edit (see `splice`).
     syntax: crate::syntax::Highlight,
@@ -862,6 +1000,7 @@ impl Editor {
             text_gen: 0,
             layout: RefCell::default(),
             folded: RefCell::default(),
+            brackets: Cell::new(None),
             syntax: crate::syntax::Highlight::default(),
             untitled: false,
             new_file: false,
@@ -972,6 +1111,38 @@ impl Editor {
     /// No syntax colours wanted (the setting off): stops working them out.
     pub fn forget_syntax(&mut self) {
         self.syntax.forget();
+    }
+
+    /// The bracket at the cursor (under it, else just before it) and its
+    /// partner, to be marked; `None` off a bracket, or for one without a
+    /// partner. With `syntax` on, brackets in comments and strings pair
+    /// only among themselves, as far as the colours have been worked out
+    /// (they aren't asked for here). Worked out again only when the
+    /// cursor or the text moves on — or the colours were still coming.
+    pub fn bracket_pair(&self, syntax: bool) -> Option<(Pos, Pos)> {
+        let key = (self.text_gen, self.cursor, syntax);
+        if let Some((cached, false, pair)) = self.brackets.get()
+            && cached == key
+        {
+            return pair;
+        }
+        let line = self.cursor.line;
+        let colours = if syntax && !self.untitled {
+            self.syntax.known(
+                line.saturating_sub(BRACKET_WINDOW),
+                line.saturating_add(BRACKET_WINDOW),
+            )
+        } else {
+            crate::syntax::Visible::default()
+        };
+        let first_line = self.lines.first().map_or("", String::as_str);
+        let angle = !self.untitled && angle_brackets_for(&self.file_name(), first_line);
+        let pair = matching_brackets(&self.lines, self.cursor, angle, |pos| {
+            colours.category(pos.line, pos.col)
+        });
+        let provisional = syntax && self.syntax.is_pending();
+        self.brackets.set(Some((key, provisional, pair)));
+        pair
     }
 
     pub fn file_name(&self) -> String {
@@ -1707,8 +1878,16 @@ impl Editor {
             Motion::WordLeft => self.word_left(self.cursor),
             Motion::WordRight => self.word_right(self.cursor),
             // Home/End stay on the whole line even when it's wrapped, as in
-            // Notepad with Word Wrap on.
-            Motion::Home => Pos::new(line, 0),
+            // Notepad with Word Wrap on. Home goes to the first character
+            // past the indent, and from there (or with no indent) to the
+            // line's start, as in VS Code.
+            Motion::Home => {
+                let indent = self.lines[line]
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                Pos::new(line, if self.cursor.col == indent { 0 } else { indent })
+            }
             Motion::End => Pos::new(line, self.line_len(line)),
             Motion::DocStart => Pos::default(),
             Motion::DocEnd => self.doc_end(),
@@ -2518,6 +2697,34 @@ mod tests {
     }
 
     #[test]
+    fn home_goes_past_the_indent_then_to_the_line_start() {
+        let mut ed = editor("  \t  code here\nplain\n   ");
+        ed.cursor = Pos::new(0, 10);
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(0, 5));
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(0, 0));
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(0, 5));
+        // Inside the indent: to its end first.
+        ed.cursor = Pos::new(0, 2);
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(0, 5));
+        // No indent: the line's start, and it stays there.
+        ed.cursor = Pos::new(1, 3);
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(1, 0));
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(1, 0));
+        // Only blanks: between their end and the start.
+        ed.cursor = Pos::new(2, 1);
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(2, 3));
+        press(&mut ed, KeyCode::Home);
+        assert_eq!(ed.cursor(), Pos::new(2, 0));
+    }
+
+    #[test]
     fn horizontal_scroll_follows_the_cursor() {
         let mut ed = editor(&"x".repeat(100));
         press(&mut ed, KeyCode::End);
@@ -2959,5 +3166,183 @@ mod tests {
     fn find_matches_do_not_overlap() {
         let ed = editor("aaaa");
         assert_eq!(ed.find_all("aa").0.len(), 2);
+    }
+
+    /// The pair `matching_brackets` finds in `text` from `cursor`, with
+    /// no syntax colours.
+    fn brackets_in(text: &str, cursor: Pos, angle: bool) -> Option<(Pos, Pos)> {
+        let lines: Vec<String> = text.split('\n').map(String::from).collect();
+        matching_brackets(&lines, cursor, angle, |_| None)
+    }
+
+    /// An editor on `text` as the file `name`, its cursor at `line`, `col`
+    /// (from 0).
+    fn editor_at(name: &str, text: &str, line: usize, col: usize) -> Editor {
+        let mut ed = Editor::from_bytes(PathBuf::from(name), text.as_bytes()).unwrap();
+        ed.go_to(line + 1, col + 1);
+        ed
+    }
+
+    #[test]
+    fn brackets_match_across_lines_both_ways() {
+        let text = "fn a() {\n    b[1];\n}";
+        let p = Pos::new;
+        assert_eq!(brackets_in(text, p(0, 7), false), Some((p(0, 7), p(2, 0))));
+        assert_eq!(brackets_in(text, p(2, 0), false), Some((p(2, 0), p(0, 7))));
+        assert_eq!(brackets_in(text, p(1, 5), false), Some((p(1, 5), p(1, 7))));
+        // Off any bracket: nothing.
+        assert_eq!(brackets_in(text, p(1, 2), false), None);
+    }
+
+    #[test]
+    fn brackets_count_nesting_of_their_own_kind() {
+        let p = |col| Pos::new(0, col);
+        let text = "((a)(b))";
+        assert_eq!(brackets_in(text, p(0), false), Some((p(0), p(7))));
+        assert_eq!(brackets_in(text, p(7), false), Some((p(7), p(0))));
+        assert_eq!(brackets_in(text, p(1), false), Some((p(1), p(3))));
+        assert_eq!(brackets_in(text, p(6), false), Some((p(6), p(4))));
+        // Another kind in between neither nests nor closes.
+        let text = "{ ( } ) }";
+        assert_eq!(brackets_in(text, p(0), false), Some((p(0), p(4))));
+        assert_eq!(brackets_in(text, p(2), false), Some((p(2), p(6))));
+    }
+
+    #[test]
+    fn the_bracket_under_the_cursor_wins_over_the_one_before_it() {
+        let p = |col| Pos::new(0, col);
+        // Just after `)`: that one.
+        assert_eq!(brackets_in("(ab)", p(4), false), Some((p(3), p(0))));
+        assert_eq!(brackets_in("(ab) x", p(4), false), Some((p(3), p(0))));
+        // Between `)` and `(`: the `(` under the cursor.
+        assert_eq!(brackets_in("()(x)", p(2), false), Some((p(2), p(4))));
+        // At the start of a line nothing comes before.
+        assert_eq!(
+            brackets_in("x\n(y)", Pos::new(1, 0), false).unwrap().1,
+            Pos::new(1, 2)
+        );
+    }
+
+    #[test]
+    fn an_unmatched_bracket_has_no_pair() {
+        let p = |col| Pos::new(0, col);
+        assert_eq!(brackets_in("(ab", p(0), false), None);
+        assert_eq!(brackets_in("ab)", p(2), false), None);
+        assert_eq!(brackets_in("(]", p(0), false), None);
+        assert_eq!(brackets_in("", p(0), false), None);
+        // Nor does the editor mark one.
+        let ed = editor_at("a.rs", "f(x", 0, 1);
+        assert_eq!(ed.bracket_pair(false), None);
+    }
+
+    #[test]
+    fn angle_brackets_pair_only_in_markup() {
+        let p = |col| Pos::new(0, col);
+        assert_eq!(brackets_in("<a>", p(0), false), None);
+        assert_eq!(brackets_in("<a <b>>", p(0), true), Some((p(0), p(6))));
+        assert!(angle_brackets_for("index.html", ""));
+        assert!(angle_brackets_for("Page.HTM", ""));
+        assert!(angle_brackets_for("icon.svg", ""));
+        assert!(angle_brackets_for("App.vue", ""));
+        assert!(angle_brackets_for("Peter.csproj", ""));
+        assert!(angle_brackets_for("data", "<?xml version=\"1.0\"?>"));
+        assert!(angle_brackets_for("page", "  <!DOCTYPE html>"));
+        assert!(!angle_brackets_for("main.rs", "fn main() {}"));
+        assert!(!angle_brackets_for("a.ts", "let x: Array<number> = [];"));
+        assert!(!angle_brackets_for("Makefile", ""));
+
+        let html = editor_at("page.html", "<div>x</div>", 0, 0);
+        assert_eq!(html.bracket_pair(false), Some((p(0), p(4))));
+        let rust = editor_at("main.rs", "a<b>", 0, 1);
+        assert_eq!(rust.bracket_pair(false), None);
+        // An untitled text has no name to tell markup by.
+        let mut untitled = Editor::untitled();
+        untitled.insert_text("<a>");
+        untitled.go_to(1, 1);
+        assert_eq!(untitled.bracket_pair(false), None);
+    }
+
+    #[test]
+    fn brackets_pair_only_with_those_in_the_same_kind_of_place() {
+        use crate::syntax::Category;
+        let p = |col| Pos::new(0, col);
+        // `f(")")  // )`: a string at 2..=4, a comment from 8 on.
+        let lines = vec![r#"f(")")  // )"#.to_string()];
+        let category = |pos: Pos| match pos.col {
+            2..=4 => Some(Category::String),
+            8.. => Some(Category::Comment),
+            _ => None,
+        };
+        assert_eq!(
+            matching_brackets(&lines, p(1), false, category),
+            Some((p(1), p(5)))
+        );
+        assert_eq!(
+            matching_brackets(&lines, p(5), false, category),
+            Some((p(5), p(1)))
+        );
+        // The one in the string finds nothing in the string to pair with,
+        // nor in the code or the comment.
+        assert_eq!(matching_brackets(&lines, p(3), false, category), None);
+        // Without the colours, plain counting.
+        assert_eq!(
+            matching_brackets(&lines, p(1), false, |_| None),
+            Some((p(1), p(3)))
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn the_editor_skips_brackets_its_syntax_colours_put_in_strings() {
+        let mut ed = editor_at("main.rs", "fn main() { f(\")\"); }", 0, 13);
+        // The first frame works the screen's colours out at once.
+        let _ = ed.syntax_colours(0, 0);
+        assert_eq!(
+            ed.bracket_pair(true),
+            Some((Pos::new(0, 13), Pos::new(0, 17)))
+        );
+        // The setting off: plain counting.
+        ed.forget_syntax();
+        assert_eq!(
+            ed.bracket_pair(false),
+            Some((Pos::new(0, 13), Pos::new(0, 15)))
+        );
+    }
+
+    #[test]
+    fn brackets_are_looked_for_only_so_many_lines_away() {
+        let gap = |lines: usize| "\n".repeat(lines);
+        // The partner `BRACKET_WINDOW` lines down is found, one more isn't.
+        let near = format!("({})", gap(BRACKET_WINDOW));
+        let far = format!("({})", gap(BRACKET_WINDOW + 1));
+        let start = Pos::new(0, 0);
+        assert_eq!(
+            brackets_in(&near, start, false),
+            Some((start, Pos::new(BRACKET_WINDOW, 0)))
+        );
+        assert_eq!(brackets_in(&far, start, false), None);
+        // Upwards alike.
+        let end = Pos::new(BRACKET_WINDOW, 0);
+        assert_eq!(brackets_in(&near, end, false), Some((end, start)));
+        let end = Pos::new(BRACKET_WINDOW + 1, 0);
+        assert_eq!(brackets_in(&far, end, false), None);
+    }
+
+    #[test]
+    fn the_bracket_pair_follows_the_cursor_and_the_text() {
+        let mut ed = editor_at("a.rs", "(a) [b]", 0, 0);
+        assert_eq!(
+            ed.bracket_pair(false),
+            Some((Pos::new(0, 0), Pos::new(0, 2)))
+        );
+        ed.go_to(1, 5);
+        assert_eq!(
+            ed.bracket_pair(false),
+            Some((Pos::new(0, 4), Pos::new(0, 6)))
+        );
+        // An edit that unbalances it: gone.
+        ed.go_to(1, 7);
+        press(&mut ed, KeyCode::Delete);
+        assert_eq!(ed.bracket_pair(false), None);
     }
 }

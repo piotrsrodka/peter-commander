@@ -271,7 +271,11 @@ pub enum Dialog {
     /// (or newly staged) file. Cancel is the default.
     ConfirmChange(ChangeConfirm),
     Settings {
+        /// The switch with the cursor, kept while a button has the focus.
         selected: usize,
+        /// The focused button, if one has the focus: 0 Save, 1 Cancel.
+        /// `None` while a switch has it (no button highlighted then).
+        button: Option<usize>,
         /// Values as they were when the dialog opened, so Esc can revert
         /// toggles made during this session instead of just closing.
         original: Vec<bool>,
@@ -299,33 +303,50 @@ pub enum SettingItem {
     LineNumbers,
     ShadedGutter,
     ReadableDiffs,
+    FullPathPrompt,
 }
 
 impl SettingItem {
     pub const ALL: &'static [SettingItem] = &[
-        // The preset, then its group (`INFO_PRESET_GROUP`, in its order)
-        // drawn indented under it, then the rest below a divider.
+        // The preset, then its group (`INFO_PRESET_GROUP`, in its order),
+        // then the rest in titled groups (see `group_title`). In the
+        // preset's group the left side is Full's; elsewhere it's pc's own,
+        // built-in or "more", and the right the terminal's, an outside
+        // program's or "less".
         SettingItem::InfoPreset,
         SettingItem::ColumnHeaders,
         SettingItem::PaneTotals,
+        SettingItem::FullPathPrompt,
         SettingItem::GitStatus,
         SettingItem::LineNumbers,
         SettingItem::ReadableDiffs,
-        SettingItem::ShadedGutter,
-        SettingItem::WaitAfterShellCommand,
         SettingItem::HideHiddenFiles,
-        SettingItem::InternalPreview,
-        SettingItem::BuiltinEditor,
         SettingItem::EditorFocusMode,
-        SettingItem::MouseCapture,
+        // Appearance
         SettingItem::ClassicStyle,
-        SettingItem::StartLeftInCwd,
-        SettingItem::UseTrash,
         // Not offered in a build without the colours (the `syntax`
         // feature); what was saved is kept as it was.
         #[cfg(feature = "syntax")]
         SettingItem::SyntaxHighlight,
+        SettingItem::ShadedGutter,
+        // Behaviour
+        SettingItem::InternalPreview,
+        SettingItem::BuiltinEditor,
+        SettingItem::MouseCapture,
+        SettingItem::UseTrash,
+        SettingItem::StartLeftInCwd,
+        SettingItem::WaitAfterShellCommand,
     ];
+
+    /// The title of the group this setting opens in the Settings dialog,
+    /// drawn as a divider above it.
+    pub fn group_title(&self) -> Option<&'static str> {
+        match self {
+            SettingItem::ClassicStyle => Some("Appearance"),
+            SettingItem::InternalPreview => Some("Behaviour"),
+            _ => None,
+        }
+    }
 
     /// One of the switches "Full info / Minimum info" moves together.
     pub fn in_info_preset_group(&self) -> bool {
@@ -345,27 +366,23 @@ impl SettingItem {
             SettingItem::HideHiddenFiles => {
                 [("Show hidden files", false), ("Hide hidden files", true)]
             }
-            SettingItem::InternalPreview => {
-                [("External pager (F3)", false), ("Built-in preview", true)]
-            }
-            SettingItem::BuiltinEditor => {
-                [("Built-in editor (F4)", true), ("External editor", false)]
-            }
+            SettingItem::InternalPreview => [("Built-in preview", true), ("External pager", false)],
+            SettingItem::BuiltinEditor => [("Built-in editor", true), ("External editor", false)],
             SettingItem::EditorFocusMode => {
                 [("Regular editor view", false), ("Focus mode editor", true)]
             }
-            SettingItem::MouseCapture => [("Terminal mouse", false), ("App mouse clicks", true)],
+            SettingItem::MouseCapture => [("App mouse clicks", true), ("Terminal mouse", false)],
             SettingItem::ClassicStyle => [
-                ("Terminal theme colors", false),
                 ("Classic NC colors", true),
+                ("Terminal theme colors", false),
             ],
             SettingItem::StartLeftInCwd => [
                 ("Restore last session", false),
                 ("Start in launch dir", true),
             ],
             SettingItem::UseTrash => [
-                ("F8 deletes permanently", false),
                 ("F8 moves to trash", true),
+                ("F8 deletes permanently", false),
             ],
             SettingItem::ColumnHeaders => [("Show column headers", true), ("No headers", false)],
             SettingItem::PaneTotals => [("Show status bars", true), ("Plain panes", false)],
@@ -373,9 +390,12 @@ impl SettingItem {
             SettingItem::SyntaxHighlight => [("Syntax highlighting", true), ("Plain text", false)],
             SettingItem::LineNumbers => [("Line numbers", true), ("No line numbers", false)],
             SettingItem::ShadedGutter => {
-                [("Numbers by a line", false), ("Numbers on a shade", true)]
+                [("Numbers on a shade", true), ("Numbers by a line", false)]
             }
             SettingItem::ReadableDiffs => [("Git diff (+/-)", false), ("Readable diff", true)],
+            SettingItem::FullPathPrompt => {
+                [("Full path prompt", true), ("Folder name prompt", false)]
+            }
         }
     }
 
@@ -401,18 +421,22 @@ impl SettingItem {
             SettingItem::LineNumbers => "line_numbers",
             SettingItem::ShadedGutter => "shaded_line_numbers",
             SettingItem::ReadableDiffs => "readable_diffs",
+            SettingItem::FullPathPrompt => "full_path_prompt",
         }
     }
 }
 
 /// What "Full info / Minimum info" switches, each with its Full value
 /// (Minimum is the other one). Nothing else follows it.
-pub const INFO_PRESET_GROUP: [(SettingItem, bool); 5] = [
+pub const INFO_PRESET_GROUP: [(SettingItem, bool); 8] = [
     (SettingItem::ColumnHeaders, true),
     (SettingItem::PaneTotals, true),
+    (SettingItem::FullPathPrompt, true),
     (SettingItem::GitStatus, true),
     (SettingItem::LineNumbers, true),
     (SettingItem::ReadableDiffs, false),
+    (SettingItem::HideHiddenFiles, false),
+    (SettingItem::EditorFocusMode, false),
 ];
 
 /// Wrap Lines, for the editor and the quick view alike: kept with the
@@ -560,6 +584,10 @@ pub struct App {
     pub menu_open: bool,
     pub menu_category: usize,
     pub menu_item: usize,
+    /// Space has applied an item of the dropdown now open (see
+    /// `menu_space`): Enter then only closes it, rather than applying the
+    /// item under the cursor once more. Cleared as a dropdown opens.
+    pub menu_space_applied: bool,
     /// The first row the open dropdown shows, when it's taller than the
     /// screen: a place in `menu_view`, kept in step with `menu_item` while
     /// drawing and moved by the mouse wheel.
@@ -680,7 +708,7 @@ pub struct App {
     /// The "Focus mode editor" setting: the full-screen editor hides the
     /// menu bar until F9 or Alt+letter calls it up.
     pub editor_focus_mode: bool,
-    /// Edit > Wrap Lines, for every file the built-in editor opens.
+    /// Options > Wrap Lines, for every file the built-in editor opens.
     pub wrap_lines: bool,
     /// The format Pack offers first: the one it made last.
     pub pack_format: Format,
@@ -754,6 +782,9 @@ pub struct App {
     /// Ctrl+D switches the view (the panes' `readable_diff`) for the
     /// session only, leaving this — and so what's saved — as it is.
     pub readable_diffs: bool,
+    /// Whether the command line's prompt is the active pane's whole path
+    /// (else just its folder's name: `~` at home, `/` at the root).
+    pub full_path_prompt: bool,
     /// Cells the quick view's line numbers took in the last drawn frame
     /// (0 for none), left of `preview_visible_width`.
     pub preview_gutter: usize,
@@ -833,6 +864,12 @@ pub struct App {
     /// A short message on the screen's bottom row (`flash`), and until
     /// when: it goes by itself, or with the next key or click.
     pub flash: Option<(String, Instant)>,
+    /// The flash goes on the menu bar, right of its titles, instead: for
+    /// what a click at the top of the screen said (see `flash_on_menu_bar`).
+    pub flash_at_top: bool,
+    /// The menu bar's free stretch right of its titles (and left of a
+    /// background job's readout), as last drawn; empty without the bar.
+    pub menu_bar_free: Rect,
     /// Where the path in the quick view's and the editor's titles was
     /// drawn, for a click to copy it (empty while they aren't shown).
     pub preview_title: Rect,
@@ -966,6 +1003,10 @@ impl App {
             .get(SettingItem::ReadableDiffs.key())
             .copied()
             .unwrap_or(true);
+        let full_path_prompt = saved_settings
+            .get(SettingItem::FullPathPrompt.key())
+            .copied()
+            .unwrap_or(false);
         let mut app = App {
             left: if editor_only {
                 Pane::unlisted(left_dir)
@@ -982,6 +1023,7 @@ impl App {
             menu_open: false,
             menu_category: 0,
             menu_item: 0,
+            menu_space_applied: false,
             menu_scroll: 0,
             menu_view: Vec::new(),
             menu_view_rows: 0,
@@ -1043,6 +1085,7 @@ impl App {
             line_numbers,
             shaded_gutter,
             readable_diffs,
+            full_path_prompt,
             preview_gutter: 0,
             // Tests choose for themselves, whatever the host has.
             git_available: cfg!(test) || crate::git::available(),
@@ -1072,6 +1115,8 @@ impl App {
             last_refresh_check: None,
             pending_notice: None,
             flash: None,
+            flash_at_top: false,
+            menu_bar_free: Rect::default(),
             preview_title: Rect::default(),
             editor_title: Rect::default(),
             editor_only,
@@ -1170,6 +1215,15 @@ impl App {
         logging::log_info(&message);
         self.status_message = message.clone();
         self.flash = Some((message, Instant::now() + FLASH_FOR));
+        self.flash_at_top = false;
+    }
+
+    /// `flash` on the menu bar, right of its last title, where the eye is
+    /// after a click on a path in a title (the bottom row when the bar isn't
+    /// shown or has no room).
+    pub fn flash_on_menu_bar(&mut self, message: String) {
+        self.flash(message);
+        self.flash_at_top = true;
     }
 
     /// The flash message gone once its time is up at `now`.
@@ -1394,8 +1448,8 @@ impl App {
             // a name-only listing for those.
             Action::View => entry.is_some(),
             Action::Edit => selection_is_file,
-            // One item is plain F2 Rename; bulk needs at least two marked.
-            Action::RenameSelected => self.active_pane_ref().marked.len() >= 2,
+            // Works on the marks, one or more; with none it's plain F2.
+            Action::RenameSelected => !self.active_pane_ref().marked.is_empty(),
             Action::ShowProgress => self.job.is_some(),
             Action::HexView => self.preview_hex_switchable(),
             // Only where there's something it wraps: the quick view or the
@@ -1482,7 +1536,7 @@ impl App {
         }
     }
 
-    /// Edit > Wrap Lines or Options > Wrap Lines, while the quick view shows
+    /// Options > Wrap Lines, while the quick view shows
     /// text: the same line stays at the top, though the rows above it now
     /// count differently.
     fn rescroll_preview_for_wrap(&mut self, was_wrapped: bool, scroll: usize) -> usize {
@@ -2767,12 +2821,12 @@ impl App {
         self.quick_search = None;
     }
 
-    /// File > Rename Selected: the marked items (two or more — one is just F2)
-    /// go one name per line into a temp file that `main` opens in $EDITOR.
+    /// File > Rename Selected: the marked items (one or more) go one name
+    /// per line into a temp file that `main` opens in $EDITOR.
     fn request_bulk_rename(&mut self) {
         let pane = self.active_pane_ref();
         let items = pane.marked_items();
-        if items.len() < 2 {
+        if items.is_empty() {
             return;
         }
         // Each name is renamed where it is: in the tree, they have to be
@@ -3050,14 +3104,14 @@ impl App {
         self.menu_open = false;
         self.menu_category = 0;
         self.menu_item = 0;
+        self.menu_space_applied = false;
         self.menu_scroll = 0;
         self.menu_view.clear();
         self.menu_bar_tiles.clear();
         self.menu_item_tiles.clear();
     }
 
-    /// F9: the menu bar, on File (Left comes before it, as in Norton
-    /// Commander, but File is what F9 is for most often).
+    /// F9: the menu bar, on File, what F9 is for most often.
     pub fn open_menu(&mut self) {
         self.open_menu_at(self.menu_category_for('f').unwrap_or(0));
     }
@@ -3069,6 +3123,7 @@ impl App {
         self.menu_open = true;
         self.menu_category = category.min(self.menu_bar().len() - 1);
         self.menu_item = 0;
+        self.menu_space_applied = false;
         self.menu_scroll = 0;
         self.menu_view.clear();
         self.snap_menu_item_to_enabled();
@@ -3076,6 +3131,7 @@ impl App {
 
     pub fn close_menu(&mut self) {
         self.menu_open = false;
+        self.menu_space_applied = false;
     }
 
     pub fn menu_left(&mut self) {
@@ -3085,6 +3141,7 @@ impl App {
             self.menu_category -= 1;
         }
         self.menu_item = 0;
+        self.menu_space_applied = false;
         self.menu_scroll = 0;
         self.menu_view.clear();
         self.snap_menu_item_to_enabled();
@@ -3093,6 +3150,7 @@ impl App {
     pub fn menu_right(&mut self) {
         self.menu_category = (self.menu_category + 1) % self.menu_bar().len();
         self.menu_item = 0;
+        self.menu_space_applied = false;
         self.menu_scroll = 0;
         self.menu_view.clear();
         self.snap_menu_item_to_enabled();
@@ -3181,18 +3239,33 @@ impl App {
         }
     }
 
-    /// Space in the pulldown: an item of the Left/Right menus (a column,
-    /// Tree, Full/Brief or a sort) is applied with the menu left open, the
-    /// pane changing behind it at once. Re-read and other menus' items
-    /// take Enter.
+    /// Space in the pulldown: an item drawn with a switch — `[x]` or `(*)`:
+    /// a column, Tree, Full/Brief, a sort, Wrap Lines, Hex View — is
+    /// applied with the menu left open, the view changing behind it at
+    /// once. Re-read and the other items take Enter.
     pub fn menu_space(&mut self) -> Result<()> {
         let action = self.menu_bar()[self.menu_category].items[self.menu_item];
-        if matches!(action, Action::Pane(_, item) if item != PaneItem::Reread)
-            && self.action_enabled(action)
-        {
+        let is_switch = matches!(
+            self.menu_shortcut(action),
+            Some("[x]" | "[ ]" | "(*)" | "( )")
+        );
+        if is_switch && self.action_enabled(action) {
+            self.menu_space_applied = true;
             self.run_action(action)?;
         }
         Ok(())
+    }
+
+    /// Enter in the pulldown: the item under the cursor, the menu closing.
+    /// Once Space has applied something in this dropdown, though, Enter is
+    /// the "done" after it and only closes the menu — applying the item
+    /// again would undo a switch just ticked with Space.
+    pub fn menu_enter(&mut self) -> Result<()> {
+        if self.menu_space_applied {
+            self.close_menu();
+            return Ok(());
+        }
+        self.confirm_menu_selection()
     }
 
     pub fn confirm_menu_selection(&mut self) -> Result<()> {
@@ -3293,6 +3366,7 @@ impl App {
                     .collect();
                 self.dialog = Dialog::Settings {
                     selected: 0,
+                    button: None,
                     original,
                 };
             }
@@ -3339,6 +3413,7 @@ impl App {
             SettingItem::LineNumbers => self.line_numbers,
             SettingItem::ShadedGutter => self.shaded_gutter,
             SettingItem::ReadableDiffs => self.readable_diffs,
+            SettingItem::FullPathPrompt => self.full_path_prompt,
         }
     }
 
@@ -3363,6 +3438,7 @@ impl App {
             SettingItem::SyntaxHighlight => self.syntax_highlight = value,
             SettingItem::LineNumbers => self.line_numbers = value,
             SettingItem::ShadedGutter => self.shaded_gutter = value,
+            SettingItem::FullPathPrompt => self.full_path_prompt = value,
             // The view follows a change made here, not one merely kept as
             // it was (Esc in Settings puts back every switch).
             SettingItem::ReadableDiffs => {
@@ -3401,19 +3477,95 @@ impl App {
         state::save_settings(&pairs);
     }
 
+    /// Up/Down go over the switches and the row of buttons, round:
+    /// Down past the last switch focuses Save, Down there the first switch;
+    /// Up from the buttons goes to the last switch, from the first to Save.
     pub fn settings_move_up(&mut self) {
-        if let Dialog::Settings { selected, .. } = &mut self.dialog {
-            *selected = if *selected == 0 {
-                SettingItem::ALL.len() - 1
+        if let Dialog::Settings {
+            selected, button, ..
+        } = &mut self.dialog
+        {
+            if button.take().is_some() {
+                *selected = SettingItem::ALL.len() - 1;
+            } else if *selected == 0 {
+                *button = Some(0);
             } else {
-                *selected - 1
-            };
+                *selected -= 1;
+            }
         }
     }
 
     pub fn settings_move_down(&mut self) {
-        if let Dialog::Settings { selected, .. } = &mut self.dialog {
-            *selected = (*selected + 1) % SettingItem::ALL.len();
+        if let Dialog::Settings {
+            selected, button, ..
+        } = &mut self.dialog
+        {
+            if button.take().is_some() {
+                *selected = 0;
+            } else if *selected + 1 == SettingItem::ALL.len() {
+                *button = Some(0);
+            } else {
+                *selected += 1;
+            }
+        }
+    }
+
+    /// Tab: from a switch to Save, then Cancel, then the first switch;
+    /// Shift+Tab back the same way, Save returning to the switch it was
+    /// entered from.
+    pub fn settings_tab(&mut self, forward: bool) {
+        if let Dialog::Settings {
+            selected, button, ..
+        } = &mut self.dialog
+        {
+            *button = match (*button, forward) {
+                (None, true) => Some(0),
+                (Some(0), true) => Some(1),
+                (Some(_), true) => {
+                    *selected = 0;
+                    None
+                }
+                (None, false) => Some(1),
+                (Some(0), false) => None,
+                (Some(_), false) => Some(0),
+            };
+        }
+    }
+
+    /// Whether a button (not a switch) has the focus.
+    pub fn settings_button_focused(&self) -> bool {
+        matches!(
+            self.dialog,
+            Dialog::Settings {
+                button: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Left/Right on the buttons: the other one, as in the other dialogs.
+    pub fn settings_other_button(&mut self) {
+        if let Dialog::Settings {
+            button: Some(button),
+            ..
+        } = &mut self.dialog
+        {
+            *button = 1 - *button;
+        }
+    }
+
+    /// Enter: Cancel with Cancel focused, otherwise Save (from a switch too).
+    pub fn settings_enter(&mut self) {
+        if matches!(
+            self.dialog,
+            Dialog::Settings {
+                button: Some(1),
+                ..
+            }
+        ) {
+            self.settings_cancel();
+        } else {
+            self.settings_save();
         }
     }
 
@@ -3430,7 +3582,12 @@ impl App {
     /// Toggles the selected switch in memory only — not persisted until
     /// `settings_save`, so `settings_cancel` can still revert it.
     pub fn settings_toggle_selected(&mut self) {
-        if let Dialog::Settings { selected, .. } = &self.dialog {
+        if let Dialog::Settings {
+            selected,
+            button: None,
+            ..
+        } = &self.dialog
+        {
             let item = SettingItem::ALL[*selected];
             if self.setting_disabled(item) {
                 return;
@@ -3453,7 +3610,12 @@ impl App {
     }
 
     fn settings_select_side(&mut self, side: usize) {
-        if let Dialog::Settings { selected, .. } = &self.dialog {
+        if let Dialog::Settings {
+            selected,
+            button: None,
+            ..
+        } = &self.dialog
+        {
             let item = SettingItem::ALL[*selected];
             if self.setting_disabled(item) {
                 return;
@@ -3591,7 +3753,7 @@ impl App {
     /// `path` to the clipboard, and a flash saying so.
     fn copy_path(&mut self, path: &Path) {
         let text = path.to_string_lossy().into_owned();
-        self.flash(format!("Copied: {text}"));
+        self.flash_on_menu_bar(format!("Copied: {text}"));
         self.clipboard.copy(text);
     }
 
@@ -4648,7 +4810,7 @@ impl App {
         }
     }
 
-    /// Edit > Wrap Lines, or Options > Wrap Lines: switches it for the open
+    /// Options > Wrap Lines: switches it for the open
     /// file and the quick view alike, and remembers it.
     fn toggle_wrap_lines(&mut self) {
         self.wrap_lines = !self.wrap_lines;
