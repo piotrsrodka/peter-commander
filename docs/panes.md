@@ -8,7 +8,8 @@ marks, quick search, file operations and the command line.
 ## The panes
 
 - Two panes side by side; Tab switches the active one. Alt+F1 points the
-  left pane at the right pane's directory, Alt+F2 the other way.
+  left pane at the right pane's directory, Alt+F2 the other way. Ctrl+U
+  swaps them (see [Swapping the panels](#swapping-the-panels)).
 - The panes (and the F3 [quick view](quick-view.md)) follow changes made on
   disk by other programs.
 - Each pane has a status row (Settings: status bars); in a git repository
@@ -79,9 +80,23 @@ stay as they're set). Directories open below themselves, indented, with
 ## Quick search
 
 Ctrl+F (or Command > Quick Search) jumps to a file by typing part of its
-name. Up/Down step through the matches, Backspace takes a letter back, Esc
+name, shown in a small `Search:` box on the active pane's bottom edge, as
+in Norton Commander. Up/Down step through the matches, Backspace takes a letter back, Esc
 or Enter ends the search. Any other key ends it and then does what it
-normally does (F5 copies the entry just found, say).
+normally does (F5 copies the entry just found, say). A click outside the
+box ends it too.
+
+## Swapping the panels
+
+Ctrl+U (or Command > Swap Panels) swaps the left and right sides, as in
+Norton Commander: each pane goes over with everything in it (directory,
+cursor, marks, Full/Brief/Tree, sort, Git Changes, an open archive), and so
+do the quick view or the editor beside it. The border between them
+mirrors, and the keyboard stays with the same pane. What each side keeps
+for the next start (its view, sort, the border) goes along. Not with the
+editor full screen, nor in `pce`; with the editor's keyboard (in its
+pane) Ctrl+U is the editor's, which does nothing with it: click the list
+first.
 
 ## File operations
 
@@ -104,8 +119,10 @@ normally does (F5 copies the entry just found, say).
   deletes for good. There is no trash on Android (Termux): F8 deletes
   there.
 - **Rename Selected** (File menu, one or more marked files): edits the
-  names together in your `$EDITOR`, one per line, and warns before anything
-  is overwritten.
+  names together, one per line, in the built-in editor full screen (or in
+  your `$EDITOR`, with Settings: External editor), and warns before
+  anything is overwritten. In the built-in editor, save the list (Ctrl+S)
+  and close it (Esc) to go on; closed without saving, nothing is renamed.
 - Compress and Decompress: see [Archives](archives.md).
 
 ## Opening files

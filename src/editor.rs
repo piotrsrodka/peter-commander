@@ -894,6 +894,9 @@ pub struct Editor {
     pub untitled: bool,
     /// Named, but not on disk yet (`pce new.txt`): the first save makes it.
     pub new_file: bool,
+    /// What the title shows in place of the path, for a file that's only
+    /// a means to an end (Rename Selected's list of names).
+    pub title: Option<String>,
     /// Which file on disk this is (device and inode), as opened or last
     /// saved — to notice it renamed, deleted or replaced under the editor,
     /// so a save can't silently land somewhere other than the user thinks.
@@ -1046,6 +1049,7 @@ impl Editor {
             new_file: false,
             disk_id: None,
             mode: None,
+            title: None,
         })
     }
 

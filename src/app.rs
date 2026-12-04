@@ -594,6 +594,17 @@ pub struct PreviewFind {
 /// row is in, or the commit it's a file of.
 type PreviewKey = (PathBuf, Option<crate::git_diff::Group>, Option<String>);
 
+/// File > Rename Selected with the built-in editor: the list of names open
+/// in it, full screen, for `App::finish_bulk_rename` once it closes —
+/// saved at least once, the list on disk is what's renamed to; never
+/// saved, nothing is.
+struct RenameSession {
+    list_file: PathBuf,
+    dir: PathBuf,
+    names: Vec<String>,
+    saved: bool,
+}
+
 /// What the other pane showed before F4 put the editor there, brought back
 /// when it closes: typically F3's quick view of the same file, scrolled
 /// where it was.
@@ -690,9 +701,13 @@ pub struct App {
     /// index — for a click to put the cursor in it. `None` when it wasn't
     /// drawn, or shows nothing to click into.
     pub command_line_hit: Option<(Rect, usize)>,
+    /// Where quick search's box was last drawn, on the active pane's
+    /// bottom edge (empty with no search), for a click in it to keep the
+    /// search going.
+    pub quick_search_box: Rect,
     /// While Command > Quick Search is active: what's been typed so far
-    /// (shown in place of the command line), the cursor jumping to the
-    /// first entry whose name contains it.
+    /// (shown in a small box on the active pane's bottom edge), the cursor
+    /// jumping to the first entry whose name contains it.
     pub quick_search: Option<String>,
     /// The Copy/Move running on a worker thread, if any (only one at a
     /// time).
@@ -783,6 +798,8 @@ pub struct App {
     /// F2 from the editor itself: the rename is of the edited file, which
     /// the editor then follows (renames from the list it doesn't).
     renaming_edited_file: bool,
+    /// Rename Selected's list of names, while the editor has it.
+    rename_session: Option<RenameSession>,
     /// What's been seen of the edited file on disk (see `check_edited_file`).
     watch: EditedFileWatch,
     /// Find in the quick view, for the file it shows.
@@ -1097,6 +1114,7 @@ impl App {
             error_dialog_is_notice: false,
             command_line: TextField::new(String::new()),
             command_line_hit: None,
+            quick_search_box: Rect::default(),
             quick_search: None,
             job: None,
             git_op: None,
@@ -1126,6 +1144,7 @@ impl App {
             list_focus: false,
             after_prompt: None,
             renaming_edited_file: false,
+            rename_session: None,
             watch: EditedFileWatch::default(),
             preview_find: None,
             preview_last_search: String::new(),
@@ -1522,6 +1541,7 @@ impl App {
             Action::WrapLines => self.quick_view || self.editor.is_some(),
             // `pce` has no panes.
             Action::EqualPanes => !self.editor_only && self.split != EQUAL_SPLIT,
+            Action::SwapPanels => self.can_swap_panels(),
             // An archive is always listed flat.
             Action::Pane(side, PaneItem::Tree) => !self.pane_ref(side).in_archive(),
             Action::Pane(..) => true,
@@ -1546,6 +1566,55 @@ impl App {
             | Action::OpenEditor
             | Action::Quit => true,
         }
+    }
+
+    /// Whether there are two sides to swap: not in `pce`, nor with the
+    /// editor on the whole screen.
+    pub fn can_swap_panels(&self) -> bool {
+        !self.editor_only
+            && !self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.full_screen)
+    }
+
+    /// Ctrl+U, as in Norton Commander: the left and right sides change
+    /// places with all they show — each pane with its directory, cursor,
+    /// marks, view, sort, Git Changes or archive, and the quick view or
+    /// the editor beside the active one — and the divider mirrors. The
+    /// keyboard stays with the same pane, now on the other side. What's
+    /// kept per side for the next start goes along.
+    pub fn swap_panels(&mut self) {
+        if !self.can_swap_panels() {
+            return;
+        }
+        std::mem::swap(&mut self.left, &mut self.right);
+        std::mem::swap(&mut self.left_list_state, &mut self.right_list_state);
+        self.toggle_active();
+        let flip = |side: &mut Side| {
+            *side = match side {
+                Side::Left => Side::Right,
+                Side::Right => Side::Left,
+            }
+        };
+        if let Some(job) = &mut self.job
+            && let Some((_, side)) = &mut job.reveal
+        {
+            flip(side);
+        }
+        if let Some(load) = &mut self.archive_load {
+            flip(&mut load.side);
+        }
+        self.last_click = None;
+        self.split_drag = None;
+        let mirrored = if self.split == EQUAL_SPLIT {
+            EQUAL_SPLIT
+        } else {
+            1000 - self.split
+        };
+        self.set_split(mirrored);
+        state::save_views(self.left.view, self.right.view);
+        self.save_state();
     }
 
     pub fn toggle_active(&mut self) {
@@ -2372,6 +2441,7 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        self.drop_rename_session();
         // A copying Trash can be minutes into one big item, and killing it
         // would leave a half copy in the trash: let it finish that item
         // with its window showing what's happening, then quit (`poll_job`).
@@ -3035,7 +3105,9 @@ impl App {
     }
 
     /// File > Rename Selected: the marked items (one or more) go one name
-    /// per line into a temp file that `main` opens in $EDITOR.
+    /// per line into a temp file, which the built-in editor opens (see
+    /// `edit_rename_list`) — or with the External editor setting, `main`
+    /// in $EDITOR.
     fn request_bulk_rename(&mut self) {
         let pane = self.active_pane_ref();
         let items = pane.marked_items();
@@ -3060,7 +3132,11 @@ impl App {
             );
             return;
         }
-        let list_file = env::temp_dir().join(format!("pc-bulk-rename-{}.txt", std::process::id()));
+        // One of its own each time: a list from before may still be open.
+        static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let list_file =
+            env::temp_dir().join(format!("pc-bulk-rename-{}-{nth}.txt", std::process::id()));
         if let Err(err) = std::fs::write(&list_file, bulk_rename::list_text(&names)) {
             self.set_error(format!(
                 "Rename selected: cannot write {}: {err}",
@@ -3068,11 +3144,71 @@ impl App {
             ));
             return;
         }
+        if self.builtin_editor && !self.editor_only {
+            self.edit_rename_list(RenameSession {
+                list_file,
+                dir,
+                names,
+                saved: false,
+            });
+            return;
+        }
         self.external_request = Some(ExternalRequest::RenameSelected {
             list_file,
             dir,
             names,
         });
+    }
+
+    /// Rename Selected with the built-in editor: the list of names in it,
+    /// full screen, until Esc — saved (Ctrl+S), the names are renamed as
+    /// after $EDITOR; never saved, nothing is. A file being edited with
+    /// unsaved changes isn't put aside for it: that's said instead.
+    fn edit_rename_list(&mut self, session: RenameSession) {
+        if self.editor.as_ref().is_some_and(Editor::is_modified) {
+            let _ = std::fs::remove_file(&session.list_file);
+            self.set_notice(
+                "Rename selected: save or close the file being edited first".to_string(),
+            );
+            return;
+        }
+        let mut editor = match Editor::open(&session.list_file) {
+            Ok(editor) => editor,
+            Err(message) => {
+                let _ = std::fs::remove_file(&session.list_file);
+                self.set_error(format!("Rename selected: {message}"));
+                return;
+            }
+        };
+        let count = session.names.len();
+        let items = if count == 1 { "item" } else { "items" };
+        editor.title = Some(format!(
+            "Rename {count} {items}: one name per line, Ctrl+S then Esc"
+        ));
+        self.install_editor(editor);
+        if let Some(editor) = &mut self.editor {
+            editor.full_screen = true;
+        }
+        self.rename_session = Some(session);
+    }
+
+    /// Rename Selected's editor closed: on to the renaming if the list was
+    /// saved, else it's all off.
+    fn end_rename_session(&mut self, session: RenameSession) {
+        if session.saved {
+            self.finish_bulk_rename(&session.list_file, session.dir, &session.names, true);
+        } else {
+            let _ = std::fs::remove_file(&session.list_file);
+            self.flash("Rename selected cancelled: the list was not saved".to_string());
+        }
+    }
+
+    /// Rename Selected's editor going without renaming anything (quitting,
+    /// or another file taking the editor): its list goes too.
+    fn drop_rename_session(&mut self) {
+        if let Some(session) = self.rename_session.take() {
+            let _ = std::fs::remove_file(&session.list_file);
+        }
     }
 
     /// After the editor closed: validate the edit and, if anything
@@ -3132,6 +3268,16 @@ impl App {
     /// pane's own directory, so the other pane is no business of theirs;
     /// Pack packs only files on disk, not what's inside an archive.
     pub fn ruled_out(&self, action: Action) -> Option<String> {
+        // Rename Selected's list stays where it was put.
+        if self.rename_session.is_some()
+            && self.editor_has_focus()
+            && matches!(action, Action::Rename | Action::SaveAs)
+        {
+            return Some(
+                "Not while renaming selected: save the list (Ctrl+S) and close it (Esc)"
+                    .to_string(),
+            );
+        }
         if matches!(
             action,
             Action::GitChanges
@@ -3501,7 +3647,9 @@ impl App {
     pub fn run_action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Open => self.open_selected()?,
-            Action::Rename if self.editor_has_focus() => self.request_rename_edited_file(),
+            Action::Rename if self.editor_has_focus() && self.ruled_out(action).is_none() => {
+                self.request_rename_edited_file()
+            }
             // A row of the Changes view, beside the editor or not.
             Action::Edit if !self.editor_has_focus() && self.active_pane_ref().in_changes() => {
                 self.edit_change()
@@ -3541,6 +3689,7 @@ impl App {
             Action::WrapLines => self.toggle_wrap_lines(),
             Action::HexView => self.toggle_preview_hex(),
             Action::EqualPanes => self.set_split(EQUAL_SPLIT),
+            Action::SwapPanels => self.swap_panels(),
             Action::SelectAll => self.apply_to_editor(EditorCommand::SelectAll),
             Action::Find => self.apply_to_editor(EditorCommand::Find),
             Action::FindNext => self.apply_to_editor(EditorCommand::FindNext),
@@ -4381,6 +4530,7 @@ impl App {
     /// keeping its full screen and what to go back to on closing), with the
     /// keyboard.
     fn install_editor(&mut self, mut editor: Editor) {
+        self.drop_rename_session();
         editor.set_wrap(self.wrap_lines);
         match &self.editor {
             Some(old) => editor.full_screen = old.full_screen,
@@ -4993,7 +5143,9 @@ impl App {
             EditorCommand::Close if editor.selection().is_some() => editor.deselect(),
             EditorCommand::Close => self.close_editor(),
             // `pce` has no pane to go back to.
-            EditorCommand::ToggleFullScreen if self.editor_only => {}
+            // Neither has Rename Selected's list, with nothing beside it.
+            EditorCommand::ToggleFullScreen
+                if self.editor_only || self.rename_session.is_some() => {}
             EditorCommand::ToggleFullScreen => {
                 editor.full_screen = !editor.full_screen;
                 self.list_focus = false;
@@ -5002,7 +5154,7 @@ impl App {
                 self.help_open = true;
                 self.help_page = EDITOR_HELP_PAGE;
             }
-            EditorCommand::Rename => self.request_rename_edited_file(),
+            EditorCommand::Rename => self.run_action(Action::Rename)?,
             EditorCommand::GotoLine => {
                 self.request_goto_line();
             }
@@ -5178,6 +5330,11 @@ impl App {
                 editor.mode = meta.as_ref().and_then(fs_ops::permission_bits);
                 editor.mark_saved();
                 editor.message = Some("Saved".to_string());
+                if let Some(session) = &mut self.rename_session
+                    && session.list_file == path
+                {
+                    session.saved = true;
+                }
                 self.watch = EditedFileWatch::default();
                 self.damaged_file = None;
                 self.set_status(format!("Saved {}", path.display()));
@@ -5245,6 +5402,15 @@ impl App {
         self.after_prompt = None;
         self.watch = EditedFileWatch::default();
         self.reset_menu();
+        let session = self.rename_session.take();
+        self.restore_view_before_editor();
+        if let Some(session) = session {
+            self.end_rename_session(session);
+        }
+    }
+
+    /// The pane the editor had shows again what it showed before it.
+    fn restore_view_before_editor(&mut self) {
         if let Some(view) = self.view_before_editor.take() {
             // A file entry, or a row of the Changes view (its diff).
             let subject_there = self.has_preview_subject();
@@ -5324,6 +5490,7 @@ impl App {
             AfterPrompt::QuickView => self.leave_for_quick_view(),
             AfterPrompt::Close => self.drop_editor(),
             AfterPrompt::Quit => {
+                self.drop_rename_session();
                 self.drop_editor();
                 // The file was the question; a running copy is still worth
                 // the usual warning.
@@ -5419,8 +5586,11 @@ impl App {
         self.run_stage(row, &root);
     }
 
-    /// F2's git commands for `row`; the cursor follows its file to the row
-    /// in the group it goes to, once git says where that is.
+    /// F2's git commands for `row`. The cursor stays in the group the file
+    /// was in, on the next file there (the one before, if it was the
+    /// last) — straight away, so F2 again goes on down the group — and
+    /// follows the file to its new group only when that one's left empty,
+    /// once git says where it is.
     fn run_stage(&mut self, row: git_diff::ChangeRow, root: &Path) {
         let action = git_diff::stage_action(&row);
         if self.run_change_commands(root, &row, action) {
@@ -5430,9 +5600,14 @@ impl App {
             };
             self.set_status(format!("{verb} {}", row.path));
             if let Some(changes) = &mut self.active_pane().changes {
+                let others = changes.neighbours_in_group(&row);
+                if let Some(next) = others.first() {
+                    changes.select_in_group(&next.clone(), row.group);
+                }
                 changes.follow = Some(crate::pane::Follow {
                     path: row.path.clone(),
                     group: action.lands_in(&row),
+                    stay: Some((row.group, others)),
                     since: Instant::now(),
                 });
             }

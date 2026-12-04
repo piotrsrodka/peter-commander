@@ -32,7 +32,7 @@ then **Unpushed**: the commits not on origin yet.
 |---|---|
 | F3 | The row's diff in colour: staged, unstaged, or a new file in full |
 | Enter | Goes to the file in its directory, in the listing; on a commit: its files (F3 shows a file's diff in it, `..` goes back) |
-| F2 | Stages the file under the cursor; on a staged one: unstages it |
+| F2 | Stages the file under the cursor; on a staged one: unstages it. The cursor stays in its group, on the next file (the one before, after the last), so F2 again goes on down the group; only a group left empty has it follow the file |
 | F4 | Edits the file, while it's there |
 | F8 | Asks, then discards the change (see below) |
 | Shift+F8 | As F8, but an untracked or new file is deleted for good |

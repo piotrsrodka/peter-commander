@@ -1448,6 +1448,15 @@ fn click_menu_bar(app: &mut App, pos: Position) -> bool {
 fn handle_mouse_click(app: &mut App, column: u16, row: u16) -> Result<()> {
     let pos = Position::new(column, row);
 
+    // A click in quick search's box leaves it be; anywhere else ends the
+    // search, then does what it does.
+    if app.quick_search.is_some() {
+        if app.quick_search_box.contains(pos) {
+            return Ok(());
+        }
+        app.end_quick_search();
+    }
+
     if click_menu_bar(app, pos) {
         return Ok(());
     }
@@ -1886,6 +1895,11 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         }
         KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.request_reveal_terminal();
+        }
+        // Whatever's typed on the command line stays as it is: it has no
+        // Ctrl+U of its own.
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.run_action(Action::SwapPanels)?;
         }
         KeyCode::Char('l') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.run_action(Action::ShowLogs)?;

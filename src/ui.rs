@@ -244,8 +244,8 @@ const PANE_STATUS_MIN_HEIGHT: u16 = 10;
 /// Lowest screen height with the panes' column headers.
 const PANE_HEADERS_MIN_HEIGHT: u16 = 7;
 /// Lowest screen height with the command line always at the bottom; below
-/// it the line shows only while there's something typed on it (or a quick
-/// search), over the panes' bottom row.
+/// it the line shows only while there's something typed on it, over the
+/// panes' bottom row.
 const COMMAND_LINE_MIN_HEIGHT: u16 = 6;
 
 /// Where the panel view's rows go on a screen this size: the shorter the
@@ -480,9 +480,21 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
         );
     }
 
+    // Over the listing's bottom edge, the command line below left as it is.
+    app.quick_search_box = match &app.quick_search {
+        Some(query) => {
+            let pane = match app.active {
+                Side::Left => panes[0],
+                Side::Right => panes[1],
+            };
+            draw_quick_search_box(frame, pane, query, app.classic_style, look.show_totals)
+        }
+        None => Rect::default(),
+    };
+
     app.command_line_hit = if layout.command_line_shown {
         draw_command_line(frame, layout.command_line, app)
-    } else if !app.command_line.is_empty() || app.quick_search.is_some() {
+    } else if !app.command_line.is_empty() {
         // Typing still goes to the command line; while it has something
         // on it, it shows over the panes' bottom row, like the menu bar
         // over their top one.
@@ -739,6 +751,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+F    Quick Search   Jump to a name by typing part of it",
             "Ctrl+B    Progress       Show a copy/move running in background",
             "Ctrl+O    Terminal       Reveal the terminal under the panels",
+            "Ctrl+U    Swap Panels    Left and right change places, all along",
             "Ctrl+L    Show Logs      Recent status and error messages",
             "Ctrl+Q    Quit           Same as F10",
             "Alt+F1    Left = Right   Point left pane at right pane's dir",
@@ -801,8 +814,9 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "A column header sorts too; sorted by type, Name's says Type",
             "and reverses it.",
             "",
-            "File > Rename Selected (one or more marked) edits the names in",
-            "$EDITOR, one per line, and asks before renaming.",
+            "File > Rename Selected (one or more marked): the names, one per",
+            "line, in the built-in editor (Settings: External editor: in",
+            "$EDITOR); saved and closed, it asks before renaming.",
             "",
             "Copy/Move show a progress window: Esc or [ Background ] lets it",
             "run while you work; Ctrl+B shows it again.",
@@ -906,8 +920,8 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "                        Then Unpushed: commits not on origin yet",
             "Enter     Go to file    The listing, in its directory, on it",
             "          (commit)      Its files; F3 shows a diff, .. goes back",
-            "F2        Stage         Stage the file; on a staged one: Unstage.",
-            "                        A conflict with markers left asks first",
+            "F2        Stage         Stage the file (staged: Unstage); the cursor",
+            "                        stays in its group; conflict markers: asks",
             "F3        Diff          Its diff: staged, unstaged or a new file",
             "F4        Edit          Edit the file, while it's there",
             "F8        Discard       Asks first: undo its changes (staged:",
@@ -1216,6 +1230,116 @@ fn draw_dialog_frame(
 
 /// `draw_dialog_frame` with an explicit palette (e.g. the red error box)
 /// and minimum outer width.
+/// The dialogs' frame, NC's double line in their colours — for
+/// `draw_dialog_box` and the small boxes placed elsewhere (quick search).
+fn dialog_frame(pal: &DialogPalette) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(pal.border_fg))
+        .style(Style::default().bg(pal.bg).fg(pal.fg))
+}
+
+/// The narrowest the quick search box's inside is, as long as the pane
+/// has room for it.
+const QUICK_SEARCH_MIN_INNER: u16 = 22;
+
+/// Quick search's box, as in Norton Commander: "Search:" and what's typed
+/// so far, in a small dialog frame sitting on the bottom edge of `pane`
+/// (its bottom border on the pane's), near its left end — over the
+/// pane's status row, with `over_status`; without one, the frame would
+/// hide the listing's last rows (the match, maybe), so the line alone goes
+/// on the bottom border instead. Too long a query shows its end, by the
+/// cursor; a narrow pane cuts the box to fit. Returns where it went.
+fn draw_quick_search_box(
+    frame: &mut Frame,
+    pane: Rect,
+    query: &str,
+    classic_style: bool,
+    over_status: bool,
+) -> Rect {
+    let pal = dialog_palette(classic_style);
+    let label = " Search: ";
+    let label_width = Span::raw(label).width() as u16;
+    let query_width = Span::raw(query).width() as u16;
+    // A cell for the cursor, and one of padding at the right.
+    let natural = (label_width + query_width + 2).max(QUICK_SEARCH_MIN_INNER);
+    let x = if pane.width >= QUICK_SEARCH_MIN_INNER + 6 {
+        pane.x + 2
+    } else {
+        pane.x
+    };
+    let width = (natural + 2).min(pane.right().saturating_sub(x));
+    let height = if over_status { 3 } else { 1 };
+    if width < 3 || pane.height < height {
+        return Rect::default();
+    }
+    let area = Rect {
+        x,
+        y: pane.bottom() - height,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let inner = if over_status {
+        let block = dialog_frame(&pal);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        // Between the border's own ends, in the dialogs' colours.
+        let inner = Rect {
+            x: area.x + 1,
+            width: area.width - 2,
+            ..area
+        };
+        let border = Style::default().fg(pal.border_fg).bg(pal.bg);
+        let buf = frame.buffer_mut();
+        buf[(area.x, area.y)]
+            .set_symbol("\u{2561}")
+            .set_style(border);
+        buf[(area.right() - 1, area.y)]
+            .set_symbol("\u{255e}")
+            .set_style(border);
+        frame.render_widget(
+            Paragraph::new("").style(Style::default().bg(pal.bg).fg(pal.fg)),
+            inner,
+        );
+        inner
+    };
+    let field_width = inner.width.saturating_sub(label_width + 1) as usize;
+    // The query's end, by the cursor at the end of it: `…` for the rest.
+    let room = field_width.saturating_sub(1);
+    let shown = if Span::raw(query).width() <= room {
+        query.to_string()
+    } else {
+        let mut tail = String::new();
+        let mut used = 1;
+        for c in query.chars().rev() {
+            let w = Span::raw(c.to_string()).width();
+            if used + w > room {
+                break;
+            }
+            used += w;
+            tail.insert(0, c);
+        }
+        format!("\u{2026}{tail}")
+    };
+    let field = Style::default().bg(pal.field_bg).fg(pal.field_fg);
+    let mut spans = vec![Span::raw(label)];
+    if field_width > 0 {
+        let used = Span::raw(shown.as_str()).width() + 1;
+        spans.push(Span::styled(shown, field));
+        spans.push(Span::styled(" ", field.add_modifier(Modifier::REVERSED)));
+        spans.push(Span::styled(
+            " ".repeat(field_width.saturating_sub(used)),
+            field,
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    area
+}
+
 fn draw_dialog_box(
     frame: &mut Frame,
     pal: &DialogPalette,
@@ -1305,12 +1429,7 @@ fn draw_dialog_box(
         height,
     };
 
-    let block = Block::default()
-        .title_top(Line::from(format!(" {title} ")).centered())
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(pal.border_fg))
-        .style(Style::default().bg(pal.bg).fg(pal.fg));
+    let block = dialog_frame(pal).title_top(Line::from(format!(" {title} ")).centered());
 
     let mut lines: Vec<Line> = Vec::new();
     let mut divider_rows: Vec<u16> = Vec::new();
@@ -3215,68 +3334,47 @@ fn draw_command_line(frame: &mut Frame, area: Rect, app: &App) -> Option<(Rect, 
     if !app.classic_style {
         spans.push(Span::styled(" ", indent_style));
     }
-    if let Some(query) = &app.quick_search {
-        spans.push(Span::styled(
-            "Quick search: ",
-            Style::default().fg(cwd_fg).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            query.as_str(),
-            Style::default().fg(typed_text_fg),
-        ));
-        spans.push(Span::styled(
-            "_",
-            Style::default()
-                .fg(typed_text_fg)
-                .add_modifier(Modifier::SLOW_BLINK),
-        ));
-        spans.push(Span::styled(
-            "   (\u{2191}/\u{2193} next match, Esc/Enter done)",
-            Style::default().fg(Color::DarkGray),
-        ));
+    let home = dirs::home_dir();
+    let prompt = command_prompt(cwd, area.width, app.full_path_prompt, home.as_deref());
+    let text_x = u16::from(!app.classic_style) + Span::raw(prompt.as_str()).width() as u16;
+    spans.push(Span::styled(
+        prompt,
+        Style::default().fg(cwd_fg).add_modifier(Modifier::BOLD),
+    ));
+    // What's typed, scrolled sideways to keep the cursor in view: a
+    // reversed cell, as in the dialogs' fields, while the keyboard is
+    // here and something is typed (nothing typed, the line looks as it
+    // always did).
+    let style = Style::default().fg(typed_text_fg);
+    let field = &app.command_line;
+    let chars: Vec<char> = field.text().chars().collect();
+    let cursor = field.cursor();
+    let room = area.width.saturating_sub(text_x) as usize;
+    let (start, end) = visible_chars(&chars, cursor, room.max(1));
+    let slice = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    let mut first_x = text_x;
+    if start > 0 {
+        spans.push(Span::styled("…", style));
+        first_x += 1;
+    }
+    if field.is_empty() || !app.command_line_has_keyboard() {
+        spans.push(Span::styled(slice(start, end), style));
     } else {
-        let home = dirs::home_dir();
-        let prompt = command_prompt(cwd, area.width, app.full_path_prompt, home.as_deref());
-        let text_x = u16::from(!app.classic_style) + Span::raw(prompt.as_str()).width() as u16;
-        spans.push(Span::styled(
-            prompt,
-            Style::default().fg(cwd_fg).add_modifier(Modifier::BOLD),
+        spans.push(Span::styled(slice(start, cursor), style));
+        let under = chars.get(cursor).map_or(" ".to_string(), char::to_string);
+        spans.push(Span::styled(under, style.add_modifier(Modifier::REVERSED)));
+        if end > cursor + 1 {
+            spans.push(Span::styled(slice(cursor + 1, end), style));
+        }
+    }
+    if end < chars.len() {
+        spans.push(Span::styled("…", style));
+    }
+    if !field.is_empty() && first_x < area.width {
+        hit = Some((
+            Rect::new(area.x + first_x, area.y, area.width - first_x, 1),
+            start,
         ));
-        // What's typed, scrolled sideways to keep the cursor in view: a
-        // reversed cell, as in the dialogs' fields, while the keyboard is
-        // here and something is typed (nothing typed, the line looks as it
-        // always did).
-        let style = Style::default().fg(typed_text_fg);
-        let field = &app.command_line;
-        let chars: Vec<char> = field.text().chars().collect();
-        let cursor = field.cursor();
-        let room = area.width.saturating_sub(text_x) as usize;
-        let (start, end) = visible_chars(&chars, cursor, room.max(1));
-        let slice = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
-        let mut first_x = text_x;
-        if start > 0 {
-            spans.push(Span::styled("…", style));
-            first_x += 1;
-        }
-        if field.is_empty() || !app.command_line_has_keyboard() {
-            spans.push(Span::styled(slice(start, end), style));
-        } else {
-            spans.push(Span::styled(slice(start, cursor), style));
-            let under = chars.get(cursor).map_or(" ".to_string(), char::to_string);
-            spans.push(Span::styled(under, style.add_modifier(Modifier::REVERSED)));
-            if end > cursor + 1 {
-                spans.push(Span::styled(slice(cursor + 1, end), style));
-            }
-        }
-        if end < chars.len() {
-            spans.push(Span::styled("…", style));
-        }
-        if !field.is_empty() && first_x < area.width {
-            hit = Some((
-                Rect::new(area.x + first_x, area.y, area.width - first_x, 1),
-                start,
-            ));
-        }
     }
     let line = Line::from(spans);
     let paragraph = if app.classic_style {
@@ -5306,20 +5404,20 @@ fn draw_editor(
     } else {
         "Editing"
     };
-    // An untitled text has no path to copy.
-    let title_hit = if editor.untitled {
+    // An untitled text has no path to copy, nor one with a title of its
+    // own instead (Rename Selected's list), which reads from the left.
+    let title_hit = if editor.untitled || editor.title.is_some() {
         Rect::default()
     } else {
         labelled_title_rect(area, &title, label)
     };
-    let mut block = titled_with_label(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style),
-        &title,
-        label,
-        area.width,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    let mut block = match &editor.title {
+        Some(own) => titled_from_the_left(block, own, label, area.width),
+        None => titled_with_label(block, &title, label, area.width),
+    };
     if classic_style {
         block = block.style(look.text);
     }
@@ -5486,6 +5584,43 @@ fn titled_with_label<'a>(block: Block<'a>, path: &str, label: &'a str, width: u1
             .title(title)
             .title_top(Line::from(label).right_aligned()),
         (title, false) => block.title(title),
+    }
+}
+
+/// `titled_with_label` for a title that isn't a path: cut at the right
+/// (`Rename 5 items: one na…`), as text is read from the left.
+fn titled_from_the_left<'a>(
+    block: Block<'a>,
+    title: &str,
+    label: &'a str,
+    width: u16,
+) -> Block<'a> {
+    let inside = width.saturating_sub(2) as usize;
+    let label_width = label.chars().count();
+    let (room, with_label) = if inside >= label_width + 1 + MIN_TITLE_PATH {
+        (inside - label_width - 1, true)
+    } else {
+        (inside, false)
+    };
+    let mut fitted = String::new();
+    let mut used = 0;
+    let full = Span::raw(title).width() <= room;
+    for c in title.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + usize::from(!full) > room {
+            break;
+        }
+        used += w;
+        fitted.push(c);
+    }
+    if !full && room > 0 {
+        fitted.push('…');
+    }
+    let block = block.title(fitted);
+    if with_label {
+        block.title_top(Line::from(label).right_aligned())
+    } else {
+        block
     }
 }
 

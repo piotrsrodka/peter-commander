@@ -102,6 +102,7 @@ All packages include `pce`. Details: [docs/install.md](https://github.com/piotrs
 | Ctrl+F | Quick search by name |
 | Ctrl+G | Git Changes |
 | Ctrl+O | Show the terminal and the last command's output |
+| Ctrl+U | Swap the left and right panels |
 | Alt+L / Alt+R | Left / Right pane menu: Full, Brief, Tree, columns, sort |
 | Typing | Goes to the command line; Enter runs it |
 

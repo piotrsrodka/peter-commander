@@ -64,6 +64,9 @@ pub enum Action {
     Settings,
     About,
     ShowTerminal,
+    /// Command > Swap Panels (Ctrl+U): the left and right sides change
+    /// places, all they show along.
+    SwapPanels,
     ShowLogs,
     QuickSearch,
     /// An item of the Left or Right menu, for that pane.
@@ -130,6 +133,7 @@ impl Action {
             Action::Settings => "Settings",
             Action::About => "About",
             Action::ShowTerminal => "Show Terminal",
+            Action::SwapPanels => "Swap Panels",
             Action::ShowLogs => "Show Logs",
             Action::QuickSearch => "Quick Search",
             Action::Pane(_, item) => item.label(),
@@ -169,6 +173,7 @@ impl Action {
             Action::DeletePermanently => Some("Shift+F8"),
             Action::SelectFile => Some("Insert"),
             Action::ShowTerminal => Some("Ctrl+O"),
+            Action::SwapPanels => Some("Ctrl+U"),
             Action::ShowLogs => Some("Ctrl+L"),
             Action::ShowProgress => Some("Ctrl+B"),
             Action::GitChanges => Some("Ctrl+G"),
@@ -249,6 +254,7 @@ const COMMAND: MenuCategory = MenuCategory {
         Action::GitPush,
         Action::Separator,
         Action::ShowTerminal,
+        Action::SwapPanels,
         Action::ShowLogs,
         Action::ShowProgress,
         Action::Separator,

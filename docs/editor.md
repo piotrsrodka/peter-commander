@@ -19,6 +19,12 @@ The built-in text editor (F4), and `pce`, the same editor on its own.
   editor).
 - Or edit in your `$EDITOR` instead (Settings: External editor sends F4
   there).
+- File > Rename Selected opens the list of marked names here, full screen
+  (see [Panes and files](panes.md#file-operations)): Ctrl+S, then Esc,
+  renames; closed without saving, nothing is.
+- With the file list beside it having the keyboard, Ctrl+U swaps the
+  sides, the editor along (see
+  [Swapping the panels](panes.md#swapping-the-panels)).
 
 ## Keys
 

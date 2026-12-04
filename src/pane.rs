@@ -340,19 +340,25 @@ pub struct ChangesView {
     /// The first row shown, kept from one frame to the next so the list
     /// scrolls only as the cursor needs (see `ui::draw_changes_pane`).
     pub offset: std::cell::Cell<usize>,
-    /// Where the cursor goes once a status asked after F2 comes: the file
-    /// it staged or unstaged, in the group it went to.
+    /// Where the cursor goes once a status asked after F2 comes: the next
+    /// file in the group it was in, or else the file it staged or
+    /// unstaged, in the group it went to.
     pub follow: Option<Follow>,
     /// The commit entered, listed in place of all the above.
     pub commit: Option<CommitView>,
 }
 
-/// A path for the Changes view's cursor to follow to its new row.
+/// A path for the Changes view's cursor to follow to its new row — or,
+/// with `stay`, the row to keep it on in the group it was in.
 #[derive(Debug, Clone)]
 pub struct Follow {
     pub path: String,
     /// The group it's looked for in first; any row of it else.
     pub group: Option<Group>,
+    /// F2: the group the file was in and its other files there, nearest
+    /// first (those after it, then those before) — the cursor goes onto the
+    /// first of them still in it, and follows `path` only once none is.
+    pub stay: Option<(Group, Vec<String>)>,
     /// Statuses asked before this are from before the change.
     pub since: std::time::Instant,
 }
@@ -529,6 +535,52 @@ impl ChangesView {
             .position(|row| row.path == path && Some(row.group) == group);
         if let Some(idx) = in_group.or_else(|| self.rows.iter().position(|row| row.path == path)) {
             self.selected = idx;
+        }
+    }
+
+    /// The cursor where `follow` says, now that the rows are from after
+    /// the change.
+    fn resolve_follow(&mut self, follow: &Follow) {
+        if let Some((group, others)) = &follow.stay {
+            let kept = others.iter().find_map(|path| {
+                self.rows
+                    .iter()
+                    .position(|row| row.group == *group && row.path == *path)
+            });
+            if let Some(idx) = kept {
+                self.selected = idx;
+                return;
+            }
+        }
+        self.select_path(&follow.path, follow.group);
+    }
+
+    /// The other files in `row`'s group, nearest first — those after it,
+    /// then those before — for F2 to keep the cursor there (`Follow`).
+    pub fn neighbours_in_group(&self, row: &ChangeRow) -> Vec<String> {
+        let in_group: Vec<&ChangeRow> = self.rows.iter().filter(|r| r.group == row.group).collect();
+        let Some(at) = in_group.iter().position(|r| r.path == row.path) else {
+            return Vec::new();
+        };
+        in_group[at + 1..]
+            .iter()
+            .chain(in_group[..at].iter().rev())
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    /// The cursor on `path`'s row in `group`, if it's listed; whether it is.
+    pub fn select_in_group(&mut self, path: &str, group: Group) -> bool {
+        match self
+            .rows
+            .iter()
+            .position(|row| row.group == group && row.path == path)
+        {
+            Some(idx) if self.commit.is_none() => {
+                self.selected = idx;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -796,7 +848,7 @@ impl Pane {
             Some(view) => {
                 changes.update(&view.status);
                 if let Some(follow) = changes.follow.take_if(|f| view.asked_at >= f.since) {
-                    changes.select_path(&follow.path, follow.group);
+                    changes.resolve_follow(&follow);
                 }
                 false
             }
@@ -2360,6 +2412,7 @@ mod tests {
         pane.changes.as_mut().unwrap().follow = Some(Follow {
             path: "b".into(),
             group: Some(Group::Staged),
+            stay: None,
             since: std::time::Instant::now(),
         });
         // `b` staged: its row is now the first, under Staged.

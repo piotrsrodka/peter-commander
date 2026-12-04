@@ -372,6 +372,28 @@ fn picture_shows_in_the_preview_pane_and_steps_aside_for_a_dialog() {
     app.about_open = true;
     terminal.draw(|frame| draw(frame, &mut app)).unwrap();
     assert!(!has_picture(terminal.backend().buffer()));
+
+    // Ctrl+U: the picture goes over to the left side with the quick view.
+    app.about_open = false;
+    app.swap_panels();
+    let on_the_left = |buf: &Buffer| {
+        let red = Color::Rgb(200, 40, 40);
+        (buf.area.top()..buf.area.bottom())
+            .any(|y| (0..40).any(|x| buf[(x, y)].bg == red || buf[(x, y)].fg == red))
+    };
+    let start = std::time::Instant::now();
+    loop {
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        if on_the_left(terminal.backend().buffer()) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "picture never moved");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !has_picture(terminal.backend().buffer()),
+        "gone from the right"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -781,17 +803,77 @@ fn below_six_rows_the_command_line_shows_only_while_typed_on() {
     assert_eq!(app.left_pane_area, Rect::new(0, 0, 40, 5));
     assert_eq!(app.pane_visible_lines, 3);
 
-    // Typing brings it back over the panes' bottom row, and so does a
-    // quick search.
+    // Typing brings it back over the panes' bottom row.
     app.command_line = crate::transfer::TextField::new("ls".to_string());
     let rows = short_screen(&mut app, 5);
     assert!(is_command_line(&rows[4]), "{rows:#?}");
     assert!(!rows[4].contains('\u{2514}'), "{rows:#?}");
     assert_eq!(app.pane_visible_lines, 3);
+    // A quick search has its own box: with no status row to sit on, just
+    // its line, on the pane's bottom border, the listing left in sight.
     app.command_line.clear();
     app.quick_search = Some("a".to_string());
     let rows = short_screen(&mut app, 5);
-    assert!(rows[4].contains("Quick search: a"), "{rows:#?}");
+    assert!(!rows.iter().any(|row| is_command_line(row)), "{rows:#?}");
+    assert!(rows[4].contains("\u{2561} Search: a"), "{rows:#?}");
+    assert!(rows[2].contains("a.txt"), "{rows:#?}");
+    assert_eq!(app.quick_search_box.height, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Quick search's box, NC style: on the active pane's bottom edge near
+/// its left end, in either pane, the command line left showing the prompt.
+#[test]
+fn quick_search_is_a_box_on_the_active_pane_s_bottom_edge() {
+    let (mut app, dir) = short_screen_app("quick_search_box");
+    app.quick_search = Some("a.t".to_string());
+    let rows = short_screen(&mut app, 24);
+    let pane = app.left_pane_area;
+    let bottom = usize::from(pane.bottom() - 1);
+    // The box's frame: its bottom on the pane's, from the third column.
+    let top: Vec<char> = rows[bottom - 2].chars().collect();
+    assert_eq!(top[2], '\u{2554}', "{rows:#?}");
+    assert!(
+        rows[bottom - 1].contains("\u{2551} Search: a.t "),
+        "{rows:#?}"
+    );
+    let line: Vec<char> = rows[bottom - 1].chars().collect();
+    assert_eq!(line[2], '\u{2551}', "{rows:#?}");
+    let edge: Vec<char> = rows[bottom].chars().collect();
+    assert_eq!(edge[0], '\u{2514}', "the pane's corner stays: {rows:#?}");
+    assert_eq!(edge[2], '\u{255a}', "{rows:#?}");
+    assert_eq!(app.quick_search_box.y, pane.bottom() - 3);
+    assert_eq!(app.quick_search_box.x, pane.x + 2);
+    assert!(app.quick_search_box.right() <= pane.right());
+    // The command line shows the prompt as ever.
+    assert!(is_command_line(&rows[22]), "{rows:#?}");
+    assert!(!rows[22].contains("Search"), "{rows:#?}");
+
+    // In the right pane, classic colours: there, in the dialogs' frame.
+    app.active = Side::Right;
+    app.classic_style = true;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let right = app.right_pane_area;
+    assert_eq!(app.quick_search_box.x, right.x + 2);
+    let buf = terminal.backend().buffer();
+    let corner = &buf[(right.x + 2, right.bottom() - 3)];
+    assert_eq!(corner.symbol(), "\u{2554}");
+    assert_eq!(corner.fg, crate::ui::classic::DIALOG_BORDER_FG);
+
+    // A long query shows its end; a narrow screen cuts the box to the pane.
+    app.quick_search = Some("x".repeat(60));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 24)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let right = app.right_pane_area;
+    let shown = app.quick_search_box;
+    assert!(
+        shown.width > 0 && shown.right() <= right.right(),
+        "{shown:?} {right:?}"
+    );
+    let text = buffer_text(terminal.backend().buffer());
+    let row = text.lines().nth(usize::from(shown.y + 1)).unwrap();
+    assert!(row.contains("Search: \u{2026}x"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -4750,4 +4832,28 @@ fn git_push_asks_in_the_nc_frame_and_shows_push_on_the_menu_bar_while_it_runs() 
     assert!(top.trim_end().ends_with("Pull\u{2026}"), "{top}");
     assert!(app.menu_bar_free.right() < 80, "the readout isn't free");
     app.git_op = None;
+}
+
+/// An editor with a title of its own (Rename Selected's list) shows it in
+/// place of the path, cut at the right when it doesn't fit.
+#[test]
+fn an_editor_title_of_its_own_reads_from_the_left() {
+    let (mut app, dir) = short_screen_app("editor_own_title");
+    let mut editor = Editor::open(&dir.join("a.txt")).unwrap();
+    editor.title = Some("Rename 2 items: one name per line, Ctrl+S then Esc".to_string());
+    editor.full_screen = true;
+    app.editor = Some(editor);
+    let rows = short_screen(&mut app, 12);
+    assert!(
+        rows[1].contains("Rename 2 items: one name per line, Ctrl+S then Esc"),
+        "{rows:#?}"
+    );
+    assert!(!rows[1].contains("a.txt"), "{rows:#?}");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 12)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    let top = text.lines().nth(1).unwrap();
+    assert!(top.contains("Rename 2 it"), "{text}");
+    assert!(top.contains('\u{2026}'), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

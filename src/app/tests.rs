@@ -3212,6 +3212,90 @@ fn f2_stages_and_unstages_and_the_cursor_follows_the_file() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+fn selected_change(app: &App) -> (crate::git_diff::Group, String) {
+    let row = app.left.selected_change().unwrap();
+    (row.group, row.path.clone())
+}
+
+/// F2 keeps the cursor in the group the file was in, on the next file
+/// there (the one before, after the last), both ways; only a group left
+/// empty has it follow the file.
+#[test]
+fn f2_keeps_the_cursor_in_its_group() {
+    use crate::git_diff::Group::{Changes, Staged};
+    let files = [
+        ("a.txt", "a\n"),
+        ("b.txt", "b\n"),
+        ("c.txt", "c\n"),
+        ("d.txt", "d\n"),
+    ];
+    let Some((mut app, base)) = real_repo("pc_test_git_stage_stay", &files) else {
+        return;
+    };
+    for (path, _) in files {
+        std::fs::write(base.join(path), "changed\n").unwrap();
+    }
+    rows_now(&mut app, &base);
+    select_change(&mut app, Changes, "a.txt");
+    // Staged one after another, the cursor never moved by hand.
+    app.run_action(Action::Rename).unwrap();
+    assert_eq!(selected_change(&app), (Changes, "b.txt".into()), "at once");
+    rows_now(&mut app, &base);
+    assert_eq!(selected_change(&app), (Changes, "b.txt".into()));
+    app.run_action(Action::Rename).unwrap();
+    // Twice before git's status comes: still down the group.
+    app.run_action(Action::Rename).unwrap();
+    assert_eq!(
+        rows_now(&mut app, &base),
+        [
+            "Staged M a.txt",
+            "Staged M b.txt",
+            "Staged M c.txt",
+            "Changes M d.txt"
+        ]
+    );
+    assert_eq!(selected_change(&app), (Changes, "d.txt".into()));
+
+    // Unstaged from Staged: the cursor stays in Staged.
+    select_change(&mut app, Staged, "b.txt");
+    app.run_action(Action::Rename).unwrap();
+    rows_now(&mut app, &base);
+    assert_eq!(selected_change(&app), (Staged, "c.txt".into()));
+    // The last of its group: onto the one before.
+    app.run_action(Action::Rename).unwrap();
+    assert_eq!(
+        rows_now(&mut app, &base),
+        [
+            "Staged M a.txt",
+            "Changes M b.txt",
+            "Changes M c.txt",
+            "Changes M d.txt"
+        ]
+    );
+    assert_eq!(selected_change(&app), (Staged, "a.txt".into()));
+    // The group left empty: the file is followed.
+    app.run_action(Action::Rename).unwrap();
+    rows_now(&mut app, &base);
+    assert_eq!(selected_change(&app), (Changes, "a.txt".into()));
+
+    // A conflict staged after its confirmation: the same.
+    std::fs::write(
+        base.join("b.txt"),
+        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> x\n",
+    )
+    .unwrap();
+    rows_now(&mut app, &base);
+    select_change(&mut app, Changes, "b.txt");
+    let changes = app.left.changes.as_mut().unwrap();
+    changes.rows[changes.selected].letter = 'U';
+    app.run_action(Action::Rename).unwrap();
+    app.confirm_dialog().unwrap();
+    rows_now(&mut app, &base);
+    assert_eq!(selected_change(&app), (Changes, "c.txt".into()));
+    assert!(app.error_dialog.is_none(), "{:?}", app.error_dialog);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn f2_unstages_an_added_file_before_the_first_commit() {
     use crate::git_diff::Group;
@@ -5073,6 +5157,7 @@ fn the_tree_is_remembered_and_grey_in_an_archive() {
 #[test]
 fn rename_selected_works_on_a_single_marked_file() {
     let (mut app, dir) = app_with_files("rename_one", &[("a.txt", b"a"), ("b.txt", b"b")]);
+    app.builtin_editor = false;
     assert!(
         !app.action_enabled(Action::RenameSelected),
         "nothing marked"
@@ -5098,6 +5183,220 @@ fn rename_selected_works_on_a_single_marked_file() {
     assert!(dir.join("c.txt").exists() && !dir.join("a.txt").exists());
     assert!(dir.join("b.txt").exists());
     assert!(app.active_pane_ref().marked.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Marks `names` in the left pane and opens Rename Selected on them.
+fn rename_selected_in_builtin_editor(app: &mut App, names: &[&str]) {
+    for name in names {
+        select(app, name);
+        app.active_pane().toggle_mark_selected();
+    }
+    app.run_action(Action::RenameSelected).unwrap();
+    assert!(app.external_request.is_none(), "no $EDITOR");
+}
+
+fn rename_list_file(app: &App) -> PathBuf {
+    app.editor
+        .as_ref()
+        .expect("the list in the editor")
+        .path
+        .clone()
+}
+
+/// With the built-in editor, Rename Selected's list opens in it full
+/// screen; saved and closed, the same confirmation as after $EDITOR.
+#[test]
+fn rename_selected_edits_the_list_in_the_builtin_editor() {
+    let (mut app, dir) = app_with_files(
+        "rename_builtin",
+        &[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")],
+    );
+    rename_selected_in_builtin_editor(&mut app, &["a.txt", "b.txt"]);
+    let editor = app.editor.as_ref().unwrap();
+    assert!(editor.full_screen);
+    assert_eq!(
+        editor.title.as_deref(),
+        Some("Rename 2 items: one name per line, Ctrl+S then Esc")
+    );
+    let list_file = rename_list_file(&app);
+    assert_eq!(
+        std::fs::read_to_string(&list_file).unwrap(),
+        "a.txt\nb.txt\n"
+    );
+    // F4 doesn't leave full screen, F2 and Save As don't move the list.
+    app.editor_key(KeyCode::F(4), KeyModifiers::NONE).unwrap();
+    assert!(app.editor.as_ref().unwrap().full_screen);
+    assert!(!app.action_enabled(Action::SaveAs));
+    assert!(!app.action_enabled(Action::Rename));
+    app.editor_key(KeyCode::F(2), KeyModifiers::NONE).unwrap();
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(
+        app.error_dialog
+            .take()
+            .unwrap()
+            .contains("renaming selected")
+    );
+    // "a.txt" -> "x.txt", saved, closed: asked, then renamed.
+    app.editor_key(KeyCode::Delete, KeyModifiers::NONE).unwrap();
+    keys(&mut app, "x");
+    app.editor_key(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        .unwrap();
+    app.editor_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+    assert!(app.editor.is_none());
+    assert!(matches!(app.dialog, Dialog::ConfirmRenameSelected { .. }));
+    assert!(!list_file.exists(), "the list is gone");
+    app.confirm_dialog().unwrap();
+    assert!(dir.join("x.txt").exists() && !dir.join("a.txt").exists());
+    assert!(dir.join("b.txt").exists() && dir.join("c.txt").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Closed without saving — Esc on the untouched list, or Don't Save — the
+/// rename is off, its list gone; Save in the prompt goes on with it.
+#[test]
+fn rename_selected_in_the_builtin_editor_needs_a_save() {
+    let (mut app, dir) = app_with_files("rename_builtin_unsaved", &[("a.txt", b"a")]);
+    rename_selected_in_builtin_editor(&mut app, &["a.txt"]);
+    assert_eq!(
+        app.editor.as_ref().unwrap().title.as_deref(),
+        Some("Rename 1 item: one name per line, Ctrl+S then Esc")
+    );
+    let list_file = rename_list_file(&app);
+    app.editor_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+    assert!(app.editor.is_none());
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(!list_file.exists());
+    assert!(app.flash.as_ref().unwrap().0.contains("cancelled"));
+    assert!(dir.join("a.txt").exists());
+
+    // Edited, then Esc: Don't Save calls it off.
+    rename_selected_in_builtin_editor(&mut app, &[]);
+    let list_file = rename_list_file(&app);
+    keys(&mut app, "z");
+    app.editor_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+    assert!(app.dialog_is_unsaved_changes());
+    app.step_unsaved_focus(true);
+    app.activate_unsaved_button();
+    assert!(app.editor.is_none());
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(!list_file.exists());
+    assert!(dir.join("a.txt").exists());
+
+    // Edited, then Esc: Save goes on to the confirmation.
+    rename_selected_in_builtin_editor(&mut app, &[]);
+    let list_file = rename_list_file(&app);
+    keys(&mut app, "z");
+    app.editor_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+    app.activate_unsaved_button();
+    assert!(app.editor.is_none());
+    assert!(!list_file.exists());
+    let Dialog::ConfirmRenameSelected { plan, .. } = &app.dialog else {
+        panic!("no confirmation");
+    };
+    assert_eq!(plan.renames.len(), 1);
+    app.confirm_dialog().unwrap();
+    assert!(dir.join("za.txt").exists());
+
+    // Saved, edited on, then Don't Save: what was saved is renamed to.
+    select(&mut app, "za.txt");
+    rename_selected_in_builtin_editor(&mut app, &["za.txt"]);
+    keys(&mut app, "s");
+    app.editor_key(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        .unwrap();
+    keys(&mut app, "q");
+    app.editor_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+    assert!(app.dialog_is_unsaved_changes());
+    app.step_unsaved_focus(true);
+    app.activate_unsaved_button();
+    assert!(matches!(app.dialog, Dialog::ConfirmRenameSelected { .. }));
+    app.confirm_dialog().unwrap();
+    assert!(dir.join("sza.txt").exists() && !dir.join("za.txt").exists());
+
+    // A file being edited with unsaved changes isn't put aside for it.
+    app.run_action(Action::Edit).unwrap();
+    keys(&mut app, "x");
+    app.set_list_focus(true);
+    select(&mut app, "sza.txt");
+    app.active_pane().toggle_mark_selected();
+    app.run_action(Action::RenameSelected).unwrap();
+    assert!(app.error_dialog.take().unwrap().contains("first"));
+    assert!(
+        app.editor.as_ref().unwrap().title.is_none(),
+        "still the file"
+    );
+    assert!(app.editor.as_ref().unwrap().is_modified());
+    app.editor = None;
+
+    // Quitting with the list open: nothing renamed, the list gone.
+    rename_selected_in_builtin_editor(&mut app, &[]);
+    let list_file = rename_list_file(&app);
+    app.editor_key(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        .unwrap();
+    app.quit();
+    assert!(!list_file.exists());
+    assert!(matches!(app.dialog, Dialog::None));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Ctrl+U: the sides change places with all they show, the divider
+/// mirrored, the keyboard with the same pane; and what's kept per side
+/// for the next start goes along.
+#[test]
+fn swap_panels_swaps_everything_between_the_sides() {
+    use crate::pane::SortKey;
+    let config = own_settings_dir("swap");
+    let (mut app, dir) = app_with_files("swap_panels", &[("a.txt", b"a"), ("b.txt", b"bb")]);
+    app.right = Pane::new(dir.join("sub"), false).unwrap();
+    select(&mut app, "b.txt");
+    app.active_pane().toggle_mark_selected();
+    app.run_action(Action::Pane(Side::Left, PaneItem::Brief))
+        .unwrap();
+    app.run_action(Action::Pane(Side::Left, PaneItem::Sort(SortKey::Size)))
+        .unwrap();
+    select(&mut app, "a.txt");
+    app.set_split(300);
+    app.quick_view = true;
+    assert!(app.action_enabled(Action::SwapPanels));
+    assert_eq!(app.menu_shortcut(Action::SwapPanels), Some("Ctrl+U"));
+
+    app.run_action(Action::SwapPanels).unwrap();
+    assert_eq!(app.active, Side::Right);
+    assert_eq!(app.right.real_dir(), dir.as_path());
+    assert_eq!(app.left.real_dir(), dir.join("sub").as_path());
+    assert!(app.right.view.brief && !app.left.view.brief);
+    assert_eq!(app.right.sort_key, SortKey::Size);
+    assert!(app.right.marked.contains("b.txt"));
+    assert_eq!(app.right.selected_entry().unwrap().name, "a.txt");
+    assert_eq!(app.split, 700);
+    // The quick view stays beside the same pane: now on the left.
+    assert!(app.quick_view);
+    let (views, split) = (state::load_views().unwrap(), state::load_split());
+    assert!(views.1.brief && !views.0.brief);
+    assert_eq!(split, Some(700));
+    assert_eq!(state::load_sorts().unwrap().1.0, SortKey::Size);
+
+    // And back; equal panes stay equal.
+    app.set_split(EQUAL_SPLIT);
+    app.swap_panels();
+    assert_eq!(app.active, Side::Left);
+    assert_eq!(app.left.real_dir(), dir.as_path());
+    assert_eq!(app.split, EQUAL_SPLIT);
+
+    // The editor beside the list goes along; on the whole screen there's
+    // nothing to swap.
+    app.quick_view = false;
+    app.run_action(Action::Edit).unwrap();
+    assert!(app.editor.is_some());
+    app.swap_panels();
+    assert_eq!(app.active, Side::Right);
+    assert!(app.editor.is_some());
+    app.editor.as_mut().unwrap().full_screen = true;
+    assert!(!app.action_enabled(Action::SwapPanels));
+    app.swap_panels();
+    assert_eq!(app.active, Side::Right);
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

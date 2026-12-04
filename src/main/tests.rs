@@ -712,6 +712,48 @@ fn typed(app: &mut App, text: &str) {
     }
 }
 
+/// A click in quick search's box keeps the search; one anywhere else —
+/// the menu bar, an F-key, a pane — ends it first.
+#[test]
+fn a_click_outside_the_quick_search_box_ends_the_search() {
+    let (mut app, dir) = app_on_a_file("quick_search_clicks", "x\n", false);
+    let draw = |app: &mut App| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    };
+    let down = MouseEventKind::Down(MouseButton::Left);
+    ctrl(&mut app, 'f');
+    typed(&mut app, "a");
+    draw(&mut app);
+    let search = app.quick_search_box;
+    assert!(search.width > 0);
+    mouse(&mut app, down, search.x + 3, search.y + 1);
+    assert_eq!(app.quick_search.as_deref(), Some("a"));
+    // The menu bar: the menu opens, the search is over.
+    mouse(&mut app, down, 3, 0);
+    assert!(app.menu_open && app.quick_search.is_none());
+    app.close_menu();
+    // An F-key: F7's dialog, the search over.
+    ctrl(&mut app, 'f');
+    draw(&mut app);
+    let (mkdir, _) = *app
+        .fn_key_tiles
+        .iter()
+        .find(|(_, action)| *action == Some(Action::MkDir))
+        .unwrap();
+    mouse(&mut app, down, mkdir.x, mkdir.y);
+    assert!(app.quick_search.is_none());
+    assert!(matches!(app.dialog, Dialog::TextInput { .. }));
+    app.cancel_dialog();
+    // A pane.
+    ctrl(&mut app, 'f');
+    draw(&mut app);
+    mouse(&mut app, down, 50, 5);
+    assert!(app.quick_search.is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn ctrl_g_toggles_the_changes_view_and_enter_and_esc_leave_it() {
     let base = std::env::temp_dir().join("pc_test_ctrl_g");
@@ -1766,6 +1808,45 @@ fn pce_on(dir_name: &str, name: &str, text: Option<&str>) -> (App, PathBuf) {
     let mut app = App::editor_only(editor).unwrap();
     app.clipboard = clipboard::Clipboard::internal();
     (app, dir)
+}
+
+/// Ctrl+U swaps the sides from the list, whatever's typed on the command
+/// line (which stays), the editor beside it going along; with the
+/// editor's keyboard it's the editor's (which has no Ctrl+U), and `pce`
+/// has no sides to swap.
+#[test]
+fn ctrl_u_swaps_the_panels_from_the_list_and_the_editor_but_not_in_pce() {
+    let (mut app, dir) = app_on_a_file("ctrl_u", "x\n", false);
+    let right_dir = app.right.real_dir().to_path_buf();
+    typed(&mut app, "ls");
+    ctrl(&mut app, 'u');
+    assert_eq!(app.active, app::Side::Right);
+    assert_eq!(app.right.real_dir(), dir.as_path());
+    assert_eq!(app.left.real_dir(), right_dir.as_path());
+    assert_eq!(app.command_line.text(), "ls");
+    app.command_line.clear();
+    // The editor in its pane: its keys, nothing swapped; from the list
+    // beside it, swapped, the editor along.
+    app.run_action(Action::Edit).unwrap();
+    assert!(app.editor_has_focus());
+    ctrl(&mut app, 'u');
+    assert_eq!(app.active, app::Side::Right);
+    assert_eq!(app.editor.as_ref().unwrap().to_bytes(), b"x\n");
+    to_the_list(&mut app);
+    ctrl(&mut app, 'u');
+    assert_eq!(app.active, app::Side::Left);
+    assert_eq!(app.left.real_dir(), dir.as_path());
+    assert!(app.editor.is_some() && app.list_focus);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let (mut pce, dir) = pce_on("ctrl_u", "a.txt", Some("x\n"));
+    let before = pce.split;
+    ctrl(&mut pce, 'u');
+    assert_eq!(pce.split, before);
+    assert_eq!(pce.active, app::Side::Left);
+    assert_eq!(pce.editor.as_ref().unwrap().to_bytes(), b"x\n");
+    assert!(!pce.action_enabled(Action::SwapPanels));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

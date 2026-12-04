@@ -36,6 +36,7 @@ the help pages).
 | Ctrl+F | Quick Search: jump to a name by typing part of it |
 | Ctrl+G | [Git Changes](git.md#git-changes) |
 | Ctrl+O | Show the terminal under the panels (previous command output) |
+| Ctrl+U | Swap Panels: left and right change places (see [Swapping the panels](panes.md#swapping-the-panels)) |
 | Ctrl+B | Show a copy or move running in the background |
 | Ctrl+L | Show Logs: recent status and error messages |
 | Ctrl+Q | Quit, as F10 |
@@ -95,6 +96,7 @@ See [Tree view](panes.md#tree-view).
 
 ## Quick search
 
+The search shows in a small box on the active pane's bottom edge.
 Up/Down step through matches, Backspace takes a letter back, Esc or Enter
 ends it; any other key ends it and does its usual job.
 

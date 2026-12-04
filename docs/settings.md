@@ -72,6 +72,8 @@ Syntax highlighting isn't offered in a build without the `syntax` feature.
   you left it; otherwise in the current directory. The right pane always
   starts where you left it. See [Starting](usage.md#where-the-panes-start).
 - **Mouse:** see [Mouse](mouse.md).
+- **F4:** File > Rename Selected goes by it too: its list of names opens in
+  the built-in editor, or in `$EDITOR`.
 
 ## Not in the dialog
 
