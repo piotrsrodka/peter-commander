@@ -1,7 +1,8 @@
 name: Release Assets
 
 # Builds the Windows binaries (peter-commander.exe, and the pce.exe launcher
-# that runs it from beside it) and attaches them to a GitHub Release —
+# that runs it from beside it) and the Debian/Ubuntu .deb packages (amd64,
+# arm64), and attaches them to a GitHub Release —
 # triggered automatically when a release is published, or manually
 # (workflow_dispatch) to backfill an existing release.
 
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach the Windows binary to"
+        description: "Release tag to attach the Windows binary and .deb packages to"
         required: true
 
 env:
@@ -33,3 +34,39 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: gh release upload ${{ github.event.release.tag_name || inputs.tag }} target/release/peter-commander.exe target/release/pce.exe --clobber
+
+  # Built on Ubuntu 22.04 (glibc 2.35), so the package also installs on
+  # Debian 12 and Ubuntu 22.04, not only on the newest releases.
+  deb-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.release.tag_name || inputs.tag }}
+    # Tags from before the packaging existed (v0.14.0 and older) lack the
+    # [package.metadata.deb] section: take it from the default branch.
+    - name: Add .deb metadata if the tag lacks it
+      run: |
+        if ! grep -q '^\[package\.metadata\.deb\]' Cargo.toml; then
+          git fetch --depth=1 origin ${{ github.event.repository.default_branch }}
+          echo >> Cargo.toml
+          git show FETCH_HEAD:Cargo.toml \
+            | awk '/^\[/ { on = ($0 == "[package.metadata.deb]") } on' >> Cargo.toml
+          grep -q '^\[package\.metadata\.deb\]' Cargo.toml
+        fi
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Install cargo-deb
+      run: cargo install cargo-deb --locked
+    - name: Build .deb
+      run: cargo deb --locked
+    - name: Upload to GitHub Release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: gh release upload ${{ github.event.release.tag_name || inputs.tag }} target/debian/*.deb --clobber
