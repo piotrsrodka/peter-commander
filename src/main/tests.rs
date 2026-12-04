@@ -2740,7 +2740,10 @@ fn a_copied_path_shows_on_the_menu_bar_right_of_its_titles() {
         assert!(inside(&top).ends_with(&flash), "{top:?}");
     } else {
         assert!(top.contains(" Copied: \u{2026}"), "{top:?}");
-        assert!(inside(&top).ends_with("/a.txt "), "{top:?}");
+        assert!(
+            inside(&top).ends_with(&format!("{}a.txt ", std::path::MAIN_SEPARATOR)),
+            "{top:?}"
+        );
     }
     // In the menu bar's highlight, not the border's.
     let buf = terminal.backend().buffer();

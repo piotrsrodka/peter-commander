@@ -4389,7 +4389,8 @@ fn a_changed_file_says_what_the_quick_view_shows_of_it() {
     assert!(!text.contains("Diff with HEAD"), "{text}");
     assert!(text.contains("Preview"), "{text}");
     assert!(text.contains("2 lines"), "the file's own status: {text}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Best effort: on Windows the preview's reader may still hold the file.
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The left pane's row `row` of `rows`, as words, column lines left out.
