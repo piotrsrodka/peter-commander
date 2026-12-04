@@ -504,6 +504,20 @@ impl LineLayout {
         width_of(&self.chars, start, col)
     }
 
+    /// The character nearest to column `x` of screen row `row` (as the
+    /// editor's click finds it): past the row's end, its end.
+    pub fn col_at(&self, row: usize, x: usize) -> usize {
+        let row = row.min(self.starts.len() - 1);
+        let start = self.starts[row];
+        let end = self
+            .starts
+            .get(row + 1)
+            .copied()
+            .unwrap_or(self.chars.len());
+        let last_row = row + 1 == self.starts.len();
+        col_in_row(&self.chars, (start, end), self.seek(start, x), x, last_row)
+    }
+
     /// Where to start looking for column `x` of the screen row beginning at
     /// character `start`: a character at or before the one there, and the
     /// column it begins at.
@@ -1211,7 +1225,6 @@ impl Editor {
         }
     }
 
-    #[cfg(test)]
     pub fn lines(&self) -> &[String] {
         &self.lines
     }
@@ -1277,6 +1290,58 @@ impl Editor {
         self.anchor = None;
         self.merge = None;
         self.message = None;
+    }
+
+    /// The selection from `anchor` to `cursor` (none if they're the same
+    /// place), each held to the text — for a view with no cursor of its
+    /// own, the quick view's mouse selection.
+    pub fn select_between(&mut self, anchor: Pos, cursor: Pos) {
+        self.merge = None;
+        self.message = None;
+        self.anchor = Some(self.clamp_pos(anchor));
+        self.cursor = self.clamp_pos(cursor);
+        self.goal_x = None;
+    }
+
+    /// The cursor at `pos` (held to the text), the selection gone — or,
+    /// with `extend`, stretched from where it started (the cursor, if
+    /// nothing was selected) to there: a click and a Shift+click or drag.
+    pub fn select_to(&mut self, pos: Pos, extend: bool) {
+        let anchor = if extend {
+            self.anchor.unwrap_or(self.cursor)
+        } else {
+            pos
+        };
+        self.select_between(anchor, pos);
+    }
+
+    /// The word (or run of symbols, or of spaces) at `pos`, as Ctrl+←/→
+    /// see them: where it starts and ends. At a line's end, the run before.
+    pub fn word_at(&self, pos: Pos) -> (Pos, Pos) {
+        let pos = self.clamp_pos(pos);
+        let layout = self.line_layout(pos.line);
+        let chars = &layout.chars;
+        if chars.is_empty() {
+            return (pos, pos);
+        }
+        let at = pos.col.min(chars.len() - 1);
+        let kind = class(chars[at]);
+        let mut start = at;
+        while start > 0 && class(chars[start - 1]) == kind {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < chars.len() && class(chars[end]) == kind {
+            end += 1;
+        }
+        (Pos::new(pos.line, start), Pos::new(pos.line, end))
+    }
+
+    fn clamp_pos(&self, pos: Pos) -> Pos {
+        if pos.line >= self.lines.len() {
+            return self.doc_end();
+        }
+        Pos::new(pos.line, pos.col.min(self.line_len(pos.line)))
     }
 
     pub fn selected_text(&self) -> Option<String> {

@@ -41,6 +41,10 @@ pub struct TextPreview {
     /// Shared on with syntax colouring and find, which know the text by it.
     pub lines: Arc<Vec<String>>,
     pub stats: TextStats,
+    /// The text ends with a line break, which `lines` don't keep: a copy
+    /// running to the end gets it back, as the editor's. Never for a cut
+    /// text, whose end isn't the file's.
+    pub ends_with_newline: bool,
 }
 
 impl std::ops::Deref for TextPreview {
@@ -1042,7 +1046,12 @@ fn content_of(buf: &[u8], size: u64, text_size: Option<u64>, cut: bool) -> Previ
             (false, _) => None,
         },
     };
-    PreviewContent::Text(Arc::new(TextPreview { lines, stats }))
+    let ends_with_newline = !cut && text.ends_with('\n');
+    PreviewContent::Text(Arc::new(TextPreview {
+        lines,
+        stats,
+        ends_with_newline,
+    }))
 }
 
 /// Lists `path`'s contents as names only (directories first, then files,

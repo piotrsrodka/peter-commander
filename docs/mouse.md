@@ -15,11 +15,16 @@ The mouse works with Settings: **App mouse clicks** (on by default).
 | Wheel | Scrolls the list or view under it; the cursor and the keyboard stay where they are |
 | Column header | Sorts by that column, again the other way |
 | Path in a title | Copies the path (said on the menu bar, by the titles) |
-| Border between the panes | Drag to resize them (20 columns each at least), kept for the next start; Options > Equal Panes puts it back at 50/50 |
+| Border between the panes | Drag to resize them (20 columns each at least), kept for the next start; a double click on it (or Options > Equal Panes) puts it back at 50/50, kept as well |
 
 - The menu bar, its items and the F-key bar take clicks, and so do dialogs'
   buttons and fields, the Settings switches and the help box's footer.
 - In the editor a click places the cursor, Shift+click or a drag selects.
+- In the quick view's text a drag selects, a double click selects a word,
+  Shift+click stretches the selection and a plain click lets go of it
+  (see [Selecting and copying text](quick-view.md#selecting-and-copying-text)).
+- In [Two Columns](panes.md#two-columns) clicks go by the column they're
+  in, and the wheel scrolls a column a notch.
 - A click on the command line moves its cursor; one on the quick view gives
   it the keyboard.
 - Tree view: a click on `▸`/`▾` opens or closes the directory.

@@ -29,14 +29,14 @@ the help pages).
 | Tab | Switch the active pane (or onto the quick view beside it, or back to the editor) |
 | Up / Down | Move the selection |
 | Home / End | Top / bottom of the listing |
-| PgUp / PgDn | Move by one screenful |
+| PgUp / PgDn | Move by one screenful (in Two Columns: both columns) |
 | Enter | Open the entry, or run the command line if something is typed (see [Opening files](panes.md#opening-files)) |
 | Insert | Mark / unmark the entry and move down |
-| ← / → | In [tree view](panes.md#tree-view): close / open a directory |
+| ← / → | In [Two Columns](panes.md#two-columns): the same row of the column before / after; in [tree view](panes.md#tree-view): close / open a directory |
 | Ctrl+F | Quick Search: jump to a name by typing part of it |
 | Ctrl+G | [Git Changes](git.md#git-changes) |
 | Ctrl+O | Show the terminal under the panels (previous command output) |
-| Ctrl+U | Swap Panels: left and right change places (see [Swapping the panels](panes.md#swapping-the-panels)) |
+| Ctrl+U | Swap Panels: left and right change places, also from the editor in its pane (see [Swapping the panels](panes.md#swapping-the-panels)) |
 | Ctrl+B | Show a copy or move running in the background |
 | Ctrl+L | Show Logs: recent status and error messages |
 | Ctrl+Q | Quit, as F10 |
@@ -75,8 +75,10 @@ buttons, Enter presses the focused one, Esc cancels.
 | F5 | Hex: go to `0x1A40`, `1A40h`, `6720` or `50%` |
 | Ctrl+G | Go to a line (in hex: an offset) |
 | Ctrl+D | Readable diff ↔ git's own (also with the keyboard on the pane) |
+| Ctrl+A | Select all the text (see [Selecting and copying text](quick-view.md#selecting-and-copying-text)) |
+| Ctrl+C | Copy the selected text |
 | F4 | Edit the file shown |
-| Esc | Close the quick view |
+| Esc | Let go of a selection, else close the quick view |
 | Tab | Keyboard back to the pane |
 
 ## Editor

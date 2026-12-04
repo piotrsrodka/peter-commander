@@ -1070,11 +1070,11 @@ fn the_shortened_menu_keeps_a_grayed_out_selection() {
     assert_eq!(view, [3]);
     let view = menu_view(items, |a| a != Action::Separator, 6, 100);
     assert_eq!(view, (0..items.len()).collect::<Vec<_>>());
-    // 7: the separator after Time.
-    assert_eq!(items[7], Action::Separator);
-    let view = menu_view(items, |a| a != Action::Separator, 7, items.len() - 1);
+    // 8: the separator after Time.
+    assert_eq!(items[8], Action::Separator);
+    let view = menu_view(items, |a| a != Action::Separator, 8, items.len() - 1);
     assert_eq!(view.len(), items.len() - 2, "the selected line stays");
-    assert!(view.contains(&7));
+    assert!(view.contains(&8));
 }
 
 #[test]
@@ -1805,6 +1805,7 @@ fn the_status_of_a_diff_a_cut_text_and_a_listing() {
             cut: true,
             encoding: None,
         },
+        ends_with_newline: false,
     }));
     assert_eq!(preview_status(&text), ["20,971+ lines", "1+ words"]);
     let entry = |name: &str, is_dir| DirEntryPreview {
@@ -3270,6 +3271,119 @@ const GIT_SAMPLE: &[u8] = b"# branch.oid abc\0# branch.head master\0# branch.ab 
 1 .M N... 1 1 1 a a a.rs\0? new.txt\0! target/\0! x.log\0";
 
 #[test]
+fn the_changes_view_shows_its_branch_in_yellow_and_its_marker_plain() {
+    use ratatui::backend::TestBackend;
+    let dir = std::env::temp_dir().join("pc_ui_changes_branch");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut status = crate::git::parse_status(GIT_SAMPLE);
+    status.root = dir.join("myrepo");
+    let mut pane = Pane::new(dir.clone(), false).unwrap();
+    pane.git.set_view(&dir, status, "");
+    pane.open_changes();
+    for (classic_style, is_active) in [(false, true), (false, false), (true, true), (true, false)] {
+        let look = PaneLook {
+            classic_style,
+            show_totals: true,
+            show_headers: true,
+            show_git: true,
+            columns_width: u16::MAX,
+        };
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(50, 10)).unwrap();
+        let mut state = ListState::default();
+        terminal
+            .draw(|frame| {
+                draw_pane(frame, frame.area(), &pane, is_active, &mut state, look);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let text = buffer_text(&buf);
+        let lines: Vec<&str> = text.lines().collect();
+        let yellow = if classic_style {
+            super::classic::MENU_BAR_HOTKEY_FG
+        } else {
+            Color::Yellow
+        };
+        let find = |row: usize, what: &str| {
+            let at = lines[row]
+                .find(what)
+                .unwrap_or_else(|| panic!("{what}: {text}"));
+            lines[row][..at].chars().count() as u16
+        };
+        let border = buf[(0, 0)].style();
+        let plain = |x: u16| {
+            let cell = &buf[(x, 0)];
+            assert_eq!(
+                (cell.fg, cell.modifier),
+                (border.fg.unwrap(), border.add_modifier),
+                "{classic_style} {is_active} {x}: {text}"
+            );
+        };
+        // Title: the name plain, the branch (with its count) bold yellow.
+        plain(find(0, "myrepo (master \u{2191}2)"));
+        let branch = find(0, "master");
+        for x in branch..branch + "master \u{2191}2".chars().count() as u16 {
+            let cell = &buf[(x, 0)];
+            assert_eq!(cell.fg, yellow, "{classic_style} {x}: {text}");
+            assert!(cell.modifier.contains(Modifier::BOLD));
+        }
+        plain(branch + 9);
+        // The marker as the border around it, not picked out.
+        let marker = find(0, "[Git Changes]");
+        for x in marker..marker + "[Git Changes]".len() as u16 {
+            plain(x);
+        }
+        // The status row's branch as on the listing's.
+        let row = lines.len() - 2;
+        let branch = find(row, "master");
+        assert_eq!(buf[(branch, row as u16)].fg, yellow, "{text}");
+        assert!(buf[(branch, row as u16)].modifier.contains(Modifier::BOLD));
+        let counts = find(row, "1 modified");
+        assert_ne!(buf[(counts, row as u16)].fg, yellow, "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_changes_title_keeps_what_s_left_of_the_branch_yellow() {
+    let style = super::branch_style(false);
+    let spans = |line: Line| -> Vec<(String, bool)> {
+        line.spans
+            .into_iter()
+            .map(|span| (span.content.into_owned(), span.style == style))
+            .collect()
+    };
+    assert_eq!(
+        spans(super::branch_title_line(
+            "repo (main \u{2191}1)",
+            Some("main \u{2191}1"),
+            style
+        )),
+        [
+            ("repo (".to_string(), false),
+            ("main \u{2191}1".to_string(), true),
+            (")".to_string(), false)
+        ]
+    );
+    assert_eq!(
+        spans(super::branch_title_line(
+            "\u{2026}ain)",
+            Some("main"),
+            style
+        )),
+        [
+            ("\u{2026}".to_string(), false),
+            ("ain".to_string(), true),
+            (")".to_string(), false)
+        ]
+    );
+    assert_eq!(
+        spans(super::branch_title_line("repo", None, style)),
+        [("repo".to_string(), false)]
+    );
+}
+
+#[test]
 fn the_changes_view_lists_groups_under_headers_and_keeps_names_in_sight() {
     use ratatui::backend::TestBackend;
     let dir = std::env::temp_dir().join("pc_ui_changes");
@@ -3348,6 +3462,133 @@ fn the_changes_view_lists_groups_under_headers_and_keeps_names_in_sight() {
 }
 
 #[test]
+fn relative_dates_are_worded_as_git_words_them() {
+    let now = 1_800_000_000;
+    let ago = |secs: i64| relative_date(now, now - secs);
+    assert_eq!(ago(0), "just now");
+    assert_eq!(ago(59), "just now");
+    assert_eq!(ago(-3600), "just now", "a date ahead of the clock");
+    assert_eq!(ago(60), "1 minute ago");
+    assert_eq!(ago(45 * 60), "45 minutes ago");
+    assert_eq!(ago(2 * 3600), "2 hours ago");
+    assert_eq!(ago(3600 + 1800 - 1), "90 minutes ago");
+    assert_eq!(ago(30 * 3600), "30 hours ago");
+    assert_eq!(ago(3 * 86_400), "3 days ago");
+    assert_eq!(ago(86_400 * 2), "2 days ago");
+    assert_eq!(ago(20 * 86_400), "3 weeks ago");
+    assert_eq!(ago(100 * 86_400), "3 months ago");
+    assert_eq!(ago(365 * 86_400), "1 year ago");
+    assert_eq!(ago(3 * 365 * 86_400), "3 years ago");
+}
+
+#[test]
+fn history_is_listed_last_with_dates_and_its_commits_entered_as_unpushed_ones() {
+    use crate::git::{Commit, HistoryCommit};
+    use ratatui::backend::TestBackend;
+    let dir = std::env::temp_dir().join("pc_ui_history");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let commit = |short: &str, subject: &str| Commit {
+        hash: format!("{short}0000"),
+        short: short.into(),
+        parent: Some("p".into()),
+        subject: subject.into(),
+    };
+    let mut status = crate::git::parse_status(
+        b"# branch.oid abc\0# branch.head master\0# branch.upstream origin/master\0\
+# branch.ab +1 -0\0",
+    );
+    status.root = dir.join("myrepo");
+    status.unpushed = vec![commit("d1cd579", "Unpushed one")];
+    status.head_oid = None;
+    let mut pane = Pane::new(dir.clone(), false).unwrap();
+    pane.git.set_view(&dir, status.clone(), "");
+    pane.open_changes();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old = |short: &str, subject: &str, days: i64| HistoryCommit {
+        commit: commit(short, subject),
+        time: now - days * 86_400,
+    };
+    status.head_oid = Some("abc".into());
+    let changes = pane.changes.as_mut().unwrap();
+    changes.set_history(
+        &status,
+        vec![
+            old("8c6c905", "Pushed one", 3),
+            old("1234567", "A much longer subject that gets cut short", 400),
+        ],
+        false,
+    );
+    let look = PaneLook {
+        classic_style: false,
+        show_totals: true,
+        show_headers: true,
+        show_git: true,
+        columns_width: u16::MAX,
+    };
+    let draw = |pane: &Pane| {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(50, 10)).unwrap();
+        let mut state = ListState::default();
+        terminal
+            .draw(|frame| {
+                draw_pane(frame, frame.area(), pane, true, &mut state, look);
+            })
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    };
+    let text = draw(&pane);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].starts_with("\u{2502} Unpushed (1)"), "{text}");
+    assert!(lines[2].contains("d1cd579 Unpushed one"), "{text}");
+    // `+`: there's more to read.
+    assert!(lines[3].starts_with("\u{2502} History (2+)"), "{text}");
+    // The date at the right, the subject cut before it.
+    assert!(
+        lines[4].starts_with("\u{2502} \u{25b8} 8c6c905 Pushed one "),
+        "{text}"
+    );
+    assert!(lines[4].ends_with("3 days ago \u{2502}"), "{text}");
+    assert!(
+        lines[5].contains("1234567 A much longer subject th\u{2026} "),
+        "{text}"
+    );
+    assert!(lines[5].ends_with("1 year ago \u{2502}"), "{text}");
+    assert_eq!(pane.changes.as_ref().unwrap().shown_height.get(), 6);
+
+    // The cursor goes on into it, and a History commit is entered as an
+    // unpushed one is.
+    pane.move_to_bottom();
+    let changes = pane.changes.as_mut().unwrap();
+    assert_eq!(changes.selected, 2);
+    assert_eq!(changes.selected_commit().unwrap().short, "1234567");
+    assert!(changes.enter_commit(&dir));
+    let view = changes.commit.as_ref().unwrap();
+    assert!(view.from_history);
+    assert_eq!(view.commit.short, "1234567");
+    changes.leave_commit();
+    assert_eq!(changes.selected, 2);
+
+    // All read: the count without `+`.
+    changes.set_history(&status, vec![old("8c6c905", "Pushed one", 3)], true);
+    assert!(draw(&pane).contains("History (1)"));
+    // Nothing changed or unpushed: said so, above History.
+    pane.changes.as_mut().unwrap().commits.clear();
+    let text = draw(&pane);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].starts_with("\u{2502} No changes"), "{text}");
+    assert!(lines[2].starts_with("\u{2502} History (1)"), "{text}");
+    // No commits at all: no History.
+    status.head_oid = None;
+    let changes = pane.changes.as_mut().unwrap();
+    changes.set_history(&status, Vec::new(), true);
+    assert!(!draw(&pane).contains("History"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn unpushed_commits_are_listed_below_and_one_is_entered_like_a_directory() {
     use crate::git::{Commit, Kind};
     use crate::git_diff::CommitFile;
@@ -3372,6 +3613,8 @@ fn unpushed_commits_are_listed_below_and_one_is_entered_like_a_directory() {
         commit("d1cd579", "Short one"),
         commit("8c6c905", "Colour files of similar languages alike"),
     ];
+    // No History read here: there's no repo for git to read it from.
+    status.head_oid = None;
     let mut pane = Pane::new(dir.clone(), false).unwrap();
     pane.git.set_view(&dir, status, "");
     pane.open_changes();
@@ -3636,9 +3879,15 @@ fn git_markers_end_the_name_column_and_ignored_entries_dim() {
     assert!(!text.lines().next().unwrap().contains("master"), "{text}");
     let status = "master \u{2191}2 \u{b7} 1 modified \u{b7} 1 untracked";
     assert!(text.contains(status), "{text}");
-    // Plain text there, not the marked files' bold yellow.
+    // The branch in NC's bold yellow, the counts in plain text.
     let (row, counts_y) = row_with(&buf, status);
     let x = row.chars().position(|c| c == 'm').unwrap() as u16;
+    assert_eq!(buf[(x, counts_y)].fg, Color::Yellow);
+    assert!(buf[(x, counts_y)].modifier.contains(Modifier::BOLD));
+    let x = row
+        .find("1 modified")
+        .map(|at| row[..at].chars().count())
+        .unwrap() as u16;
     assert_eq!(buf[(x, counts_y)].fg, Color::Reset);
     assert!(!buf[(x, counts_y)].modifier.contains(Modifier::BOLD));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -4856,4 +5105,27 @@ fn an_editor_title_of_its_own_reads_from_the_left() {
     assert!(top.contains("Rename 2 it"), "{text}");
     assert!(top.contains('\u{2026}'), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_branch_stands_out_in_the_git_status_row() {
+    let yellow = Style::default().fg(Color::Yellow);
+    let line = branch_status_line("git: main \u{2191}2 \u{b7} 1 modified".to_string(), yellow);
+    let spans: Vec<(&str, Style)> = line
+        .spans
+        .iter()
+        .map(|span| (span.content.as_ref(), span.style))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("git: ", Style::default()),
+            ("main \u{2191}2", yellow),
+            (" \u{b7} 1 modified", Style::default()),
+        ]
+    );
+    // Without the label, or the counters, the branch is still the one lit.
+    let line = branch_status_line("ma\u{2026}".to_string(), yellow);
+    assert_eq!(line.spans[1].content, "ma\u{2026}");
+    assert_eq!(line.spans[1].style, yellow);
 }

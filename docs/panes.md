@@ -19,7 +19,7 @@ marks, quick search, file operations and the command line.
   row, column names and command line give their rows to the files one by
   one (F9 still opens the menu, and a long menu scrolls).
 - Drag the border between the panes to resize them (see [Mouse](mouse.md));
-  Options > Equal Panes puts it back at 50/50.
+  a double click on it (or Options > Equal Panes) puts it back at 50/50.
 
 ## Left and Right menus
 
@@ -27,6 +27,7 @@ As in Norton Commander, the Left and Right menus (Alt+L, Alt+R, or F9) set
 how that pane lists its entries:
 
 - **Full** or **Brief** (names only, in one column);
+- **Two Columns** (see [below](#two-columns)): Brief's names in two;
 - **Tree** (see [below](#tree-view));
 - the **Size**, **Date** and **Time** columns, each on or off;
 - sort by **Name**, **Extension** (type), **Time** or **Size**; picking the
@@ -45,10 +46,34 @@ menu switch, e.g. Options > Wrap Lines); Enter after that only closes it.
 A click on a column header sorts by it, and again the other way. Sorted by
 type, the Name header says `Type ↑` and a click there reverses that sort.
 
+## Two Columns
+
+Left/Right > Two Columns (a switch, `[x]`) lays Brief out as Norton
+Commander did: the names run down the first column, then on down the
+second, the pane's width split between them by a line. A name longer than
+its column is cut with `…`. It's greyed out in Full and in the tree, which
+keep one column (the switch is kept for when the pane is Brief and flat
+again), and a pane too narrow for two columns of 8 shows one.
+
+| Key | In Two Columns |
+|---|---|
+| ↑ / ↓ | Through the list in order: from the bottom of a column to the top of the next |
+| ← / → | The same row of the column before / after; past the end of the list, its last entry (← at the start: the first) |
+| PgUp / PgDn | A page: both columns' rows |
+| Home / End | Top / bottom of the listing |
+
+The list scrolls a whole column at a time: when the cursor goes past the
+second column, the columns move one to the left (the second becomes the
+first), and the other way back; the wheel moves it a column a notch.
+Clicks, double clicks and right clicks go by the column they're in; the
+line between the columns takes none. Marks, quick search and the git
+markers work as in one column. With text on the command line, ←/→ are
+its own.
+
 ## Tree view
 
 Left/Right > Tree lists the pane as a tree, with Full or Brief (the columns
-stay as they're set). Directories open below themselves, indented, with
+stay as they're set; Two Columns waits for the flat listing). Directories open below themselves, indented, with
 `▸`/`▾` before them.
 
 | Key | In the tree |
@@ -93,10 +118,10 @@ Norton Commander: each pane goes over with everything in it (directory,
 cursor, marks, Full/Brief/Tree, sort, Git Changes, an open archive), and so
 do the quick view or the editor beside it. The border between them
 mirrors, and the keyboard stays with the same pane. What each side keeps
-for the next start (its view, sort, the border) goes along. Not with the
-editor full screen, nor in `pce`; with the editor's keyboard (in its
-pane) Ctrl+U is the editor's, which does nothing with it: click the list
-first.
+for the next start (its view, sort, the border) goes along. It works with
+the keyboard in the editor beside the list too: the editor keeps it, and
+its text, cursor, selection, undo and unsaved changes stay as they were.
+Not with the editor full screen, nor in `pce`.
 
 ## File operations
 

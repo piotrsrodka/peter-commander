@@ -21,6 +21,30 @@ colours, a hex view, images, directories and diffs.
 - A click on the path in its title copies the path; a click on the view
   gives it the keyboard.
 
+## Selecting and copying text
+
+In the text of a file (not in hex, a diff or a picture) the mouse selects,
+as in the editor:
+
+- a drag selects from where it started to the pointer;
+- a double click selects a word;
+- Shift+click stretches the selection to there;
+- a plain click, Esc, or another file lets go of it; scrolling keeps it.
+
+With the keyboard on the quick view, Ctrl+A selects all the text (of a big
+file, the first 1 MB it shows) and Ctrl+C copies the selection the way the
+editor's Ctrl+C does (the desktop's clipboard on Wayland, through
+`wl-copy`), with a flash on the bottom row: `Copied 12 lines`, or within
+one line `Copied 34 chars`; with nothing selected, `Nothing selected`.
+A selection running to the end of a file that ends with a line break
+copies that line break too, as the editor does (not for a big file's
+first 1 MB, which isn't its end).
+The selection is only of the text: never the line numbers, the other pane
+or the find bar, and wrapped lines and tabs count as the text they show.
+There's no keyboard cursor; while the find bar is open the mouse doesn't
+select (the match is the selection there). The terminal's own Shift+drag
+selection works as always.
+
 ## Find
 
 With the keyboard on the quick view, Ctrl+F finds in the text:

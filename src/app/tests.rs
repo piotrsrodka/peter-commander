@@ -4295,7 +4295,8 @@ fn app_with_unpushed(name: &str) -> (App, PathBuf, String) {
 
 /// Into the (only) unpushed commit, and onto its file.
 fn onto_the_commits_file(app: &mut App) {
-    app.left.move_to_bottom();
+    let changes = app.left.changes.as_mut().unwrap();
+    changes.selected = changes.rows.len();
     app.run_action(Action::Open).unwrap();
     poll_until(app, |app| {
         !app.left.changes.as_ref().unwrap().is_reading_commit()
@@ -4759,6 +4760,7 @@ fn left_and_right_menus_act_on_their_own_pane() {
             date: true,
             time: false,
             tree: false,
+            two_columns: false,
         }
     );
     // Brief and back keeps it so; Full from none ticked is all three.
@@ -5845,4 +5847,184 @@ fn git_commit_asks_for_a_message_commits_what_s_staged_and_the_view_follows() {
         change_rows(app).is_empty() && commit_subjects(app) == ["Three files"]
     });
     remove(name);
+}
+
+/// Two Columns: a switch in the Left/Right menu (Space ticks it with the
+/// menu open), for that pane, kept in `views` for the next start.
+#[test]
+fn two_columns_is_a_switch_kept_for_the_next_start() {
+    let config = own_settings_dir("two_columns");
+    let (mut app, dir) = app_with_files("two_columns_switch", &[("a.txt", b"")]);
+    let two = Action::Pane(Side::Right, PaneItem::TwoColumns);
+    app.run_action(Action::Pane(Side::Right, PaneItem::Brief))
+        .unwrap();
+    assert_eq!(app.menu_shortcut(two), Some("[ ]"));
+    // Space on it with the Right menu open.
+    let right = app.menu_category_for('r').unwrap();
+    app.open_menu_at(right);
+    while app.menu_bar()[app.menu_category].items[app.menu_item] != two {
+        app.menu_down();
+    }
+    app.menu_space().unwrap();
+    assert!(app.menu_open);
+    assert!(app.right.view.two_columns && !app.left.view.two_columns);
+    assert_eq!(app.menu_shortcut(two), Some("[x]"));
+    let saved = std::fs::read_to_string(config.join("views")).unwrap();
+    assert!(saved.lines().nth(1).unwrap().ends_with(" two"), "{saved}");
+    let again = App::new().unwrap();
+    assert!(again.right.view.two_columns && again.right.view.brief);
+    assert!(!again.left.view.two_columns);
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A copy's flash: characters within a line, else the lines it spans, a
+/// last one only begun at its start not counted.
+#[test]
+fn copied_note_counts_chars_in_a_line_and_lines_across() {
+    use crate::app::copied_note;
+    use crate::editor::Pos;
+    assert_eq!(
+        copied_note(Pos::new(0, 2), Pos::new(0, 36), &"x".repeat(34)),
+        "Copied 34 chars"
+    );
+    assert_eq!(
+        copied_note(Pos::new(3, 0), Pos::new(3, 1), "ż"),
+        "Copied 1 char"
+    );
+    assert_eq!(
+        copied_note(Pos::new(0, 4), Pos::new(11, 2), ""),
+        "Copied 12 lines"
+    );
+    assert_eq!(
+        copied_note(Pos::new(0, 0), Pos::new(1, 0), "a\n"),
+        "Copied 1 line"
+    );
+}
+
+/// The Changes view's History once git has given what it was asked for:
+/// its subjects.
+fn history_now(app: &mut App) -> Vec<String> {
+    poll_until(app, |app| {
+        let history = &app.left.changes.as_ref().unwrap().history;
+        !history.is_reading()
+    });
+    let changes = app.left.changes.as_ref().unwrap();
+    let history = &changes.history.commits;
+    history.iter().map(|h| h.commit.subject.clone()).collect()
+}
+
+#[test]
+fn history_leaves_out_the_unpushed_commits_and_reads_again_when_head_moves() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_changes_history";
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    commit_all(&work, "pushed");
+    push(&work);
+    // Someone else pushes; this branch, fetched, is one ahead and one
+    // behind: neither the unpushed nor origin's new commit is History.
+    let other = clone_origin(name, "other");
+    commit_all(&other, "theirs");
+    git(&other, &["push", "-q", "origin", "HEAD"]);
+    commit_all(&work, "mine");
+    git(&work, &["fetch", "-q"]);
+
+    let mut app = app_with_panes(&work, &work);
+    changes_now(&mut app, &work);
+    assert_eq!(commit_subjects(&app), ["mine"]);
+    assert_eq!(history_now(&mut app), ["pushed", "first"]);
+    let changes = app.left.changes.as_ref().unwrap();
+    assert!(changes.history.done, "fewer than a page: all of it");
+
+    // Enter on History's last commit: in, as on an unpushed one.
+    app.left.move_to_bottom();
+    let changes = app.left.changes.as_ref().unwrap();
+    assert_eq!(changes.selected_commit().unwrap().subject, "first");
+    app.run_action(Action::Open).unwrap();
+    poll_until(&mut app, |app| {
+        !app.left.changes.as_ref().unwrap().is_reading_commit()
+    });
+    let view = app.left.changes.as_ref().unwrap().commit.as_ref().unwrap();
+    assert_eq!(view.commit.subject, "first");
+    let files: Vec<&str> = view.file_list().iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(files, ["a.txt"]);
+
+    // A new commit: History read again from the top, the commit entered
+    // kept, and `..` back onto it.
+    commit_all(&work, "newer");
+    changes_now(&mut app, &work);
+    assert_eq!(commit_subjects(&app), ["newer", "mine"]);
+    assert_eq!(history_now(&mut app), ["pushed", "first"]);
+    let changes = app.left.changes.as_mut().unwrap();
+    assert!(changes.commit.is_some(), "a History commit isn't left");
+    changes.leave_commit();
+    assert_eq!(changes.selected_commit().unwrap().subject, "first");
+    remove(name);
+}
+
+#[test]
+fn history_reads_the_next_page_near_the_end_and_none_without_commits() {
+    use crate::git::test_repo::*;
+    if !has_git() {
+        return;
+    }
+    let name = "pc_test_changes_history_pages";
+    // Never pushed: no upstream, so all of HEAD's history.
+    let work = with_origin(name, &[("a.txt", "a\n")]);
+    for n in 1..=crate::git::HISTORY_PAGE + 4 {
+        git(
+            &work,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                &format!("c{n}"),
+            ],
+        );
+    }
+    let mut app = app_with_panes(&work, &work);
+    changes_now(&mut app, &work);
+    let first = history_now(&mut app);
+    assert_eq!(first.len(), crate::git::HISTORY_PAGE, "one page at first");
+    assert_eq!(first[0], format!("c{}", crate::git::HISTORY_PAGE + 4));
+    let changes = app.left.changes.as_ref().unwrap();
+    assert!(!changes.history.done);
+    assert!(commit_subjects(&app).is_empty());
+
+    // Near the end: the rest.
+    app.left.move_to_bottom();
+    app.left.changes.as_mut().unwrap().poll_history_for_test();
+    let all = history_now(&mut app);
+    assert_eq!(all.len(), crate::git::HISTORY_PAGE + 5);
+    assert_eq!(all.last().map(String::as_str), Some("first"));
+    let changes = app.left.changes.as_ref().unwrap();
+    assert!(changes.history.done);
+    // The cursor stayed where it was.
+    assert_eq!(changes.selected, crate::git::HISTORY_PAGE - 1);
+    remove(name);
+
+    // No commits yet: no History, and nothing asked.
+    let empty = std::env::temp_dir().join("pc_test_changes_history_empty");
+    let _ = std::fs::remove_dir_all(&empty);
+    std::fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q"]);
+    std::fs::write(empty.join("new.txt"), "x\n").unwrap();
+    let mut app = app_with_panes(&empty, &empty);
+    changes_now(&mut app, &empty);
+    let changes = app.left.changes.as_ref().unwrap();
+    assert!(!changes.history.is_shown() && !changes.history.is_reading());
+    assert!(changes.history.commits.is_empty());
+    let _ = std::fs::remove_dir_all(&empty);
 }

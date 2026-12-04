@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use anyhow::Result;
 
 use crate::archive::{self, Archive};
-use crate::git::{Commit, RepoStatus};
+use crate::git::{Commit, HISTORY_PAGE, HistoryCommit, RepoStatus};
 use crate::git_diff::{self, ChangeRow, CommitFile, Group};
 
 /// Whether `path` counts as "executable" — the same thing Enter checks to
@@ -144,7 +144,9 @@ impl SortKey {
 /// are switched on (a pane too narrow for them still drops some). Brief
 /// is no more than Full with no column: `size`, `date` and `time` are
 /// then the columns Full brings back (none: all three). Tree lists the
-/// directories' contents below them, either way.
+/// directories' contents below them, either way. Two Columns lays Brief's
+/// names out in two columns, as Norton Commander's Brief did: kept in Full
+/// and in the tree, which ignore it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneView {
     pub brief: bool,
@@ -152,6 +154,7 @@ pub struct PaneView {
     pub date: bool,
     pub time: bool,
     pub tree: bool,
+    pub two_columns: bool,
 }
 
 impl Default for PaneView {
@@ -162,6 +165,7 @@ impl Default for PaneView {
             date: true,
             time: true,
             tree: false,
+            two_columns: false,
         }
     }
 }
@@ -324,7 +328,8 @@ impl Location {
 
 /// Ctrl+G: the repo's changes listed in the pane instead of its directory,
 /// as VS Code's Source Control lists them (see `git_diff::change_rows`),
-/// then the branch's commits not pushed yet. A commit is entered like a
+/// then the branch's commits not pushed yet, then the rest of its history
+/// (read a page at a time, see `History`). A commit is entered like a
 /// directory (`CommitView`). The directory listing stays as it was behind
 /// it, cursor and all, for Esc to go back to.
 #[derive(Debug, Default)]
@@ -332,8 +337,10 @@ pub struct ChangesView {
     pub rows: Vec<ChangeRow>,
     /// The unpushed commits, newest first, listed after `rows`.
     pub commits: Vec<Commit>,
-    /// Into `rows`, then on into `commits`; the group headers between
-    /// them aren't rows.
+    /// HEAD's other commits, listed after `commits`.
+    pub history: History,
+    /// Into `rows`, then on into `commits` and `history`; the group
+    /// headers between them aren't rows.
     pub selected: usize,
     /// The status the rows are from: a new one rebuilds them.
     built_from: Option<Arc<RepoStatus>>,
@@ -346,6 +353,154 @@ pub struct ChangesView {
     pub follow: Option<Follow>,
     /// The commit entered, listed in place of all the above.
     pub commit: Option<CommitView>,
+    /// How many rows the list showed last time it was drawn: the next
+    /// page of History is asked for once the cursor is that near its end.
+    pub shown_height: std::cell::Cell<usize>,
+}
+
+/// The Changes view's History: HEAD's commits but for the unpushed ones
+/// listed above it, newest first, read with `git log` on a thread of its
+/// own `HISTORY_PAGE` at a time — the first page as soon as there's a
+/// status, each next one once the cursor gets near the end.
+#[derive(Debug, Default)]
+pub struct History {
+    pub commits: Vec<HistoryCommit>,
+    /// What the commits are read for; a status with another HEAD or other
+    /// unpushed commits reads them again from the top.
+    key: Option<HistoryKey>,
+    /// How many commits git has given so far, the unpushed ones it gave
+    /// too: where the next page starts.
+    seen: usize,
+    /// Git gave fewer than asked (or failed): there's no next page.
+    pub done: bool,
+    /// Git's message if a page failed.
+    pub error: Option<String>,
+    reading: Option<HistoryRead>,
+}
+
+/// What a `History` is read for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryKey {
+    root: PathBuf,
+    /// HEAD's full hash.
+    head: String,
+    /// The unpushed commits' hashes, left out of History.
+    unpushed: Vec<String>,
+}
+
+#[derive(Debug)]
+struct HistoryRead {
+    key: HistoryKey,
+    skip: usize,
+    handle: std::thread::JoinHandle<Result<Vec<HistoryCommit>, String>>,
+}
+
+impl History {
+    /// Whether a page is being read.
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Whether there's a History to show: not before the first commit,
+    /// nor before git has given any of it.
+    pub fn is_shown(&self) -> bool {
+        self.key.is_some() && (!self.commits.is_empty() || self.error.is_some())
+    }
+
+    /// Read for `status` from now on: from the top again if HEAD or the
+    /// unpushed commits changed. The commits listed stay till the first
+    /// page comes, so the list doesn't blink.
+    fn follow(&mut self, status: &RepoStatus) {
+        let key = status.head_oid.as_ref().map(|head| HistoryKey {
+            root: status.root.clone(),
+            head: head.clone(),
+            unpushed: status.unpushed.iter().map(|c| c.hash.clone()).collect(),
+        });
+        if key == self.key {
+            return;
+        }
+        self.key = key;
+        self.reading = None;
+        self.error = None;
+        match &self.key {
+            Some(_) => {
+                self.done = false;
+                self.read(0);
+            }
+            None => {
+                self.commits.clear();
+                self.seen = 0;
+                self.done = true;
+            }
+        }
+    }
+
+    /// Asks git for the page from `skip` on.
+    fn read(&mut self, skip: usize) {
+        let Some(key) = self.key.clone() else {
+            return;
+        };
+        let (root, head) = (key.root.clone(), key.head.clone());
+        let handle =
+            std::thread::spawn(move || crate::git::history(&root, &head, skip, HISTORY_PAGE));
+        self.reading = Some(HistoryRead { key, skip, handle });
+    }
+
+    /// Takes in a page git has given: the first one in place of the list,
+    /// each next one after it.
+    fn take_page(&mut self, page: Result<Vec<HistoryCommit>, String>, skip: usize) {
+        match page {
+            Ok(page) => {
+                if skip == 0 {
+                    self.commits.clear();
+                }
+                self.seen = skip + page.len();
+                self.done = page.len() < HISTORY_PAGE;
+                let unpushed = self.key.as_ref().map(|key| &key.unpushed);
+                self.commits.extend(
+                    page.into_iter()
+                        .filter(|c| unpushed.is_none_or(|u| !u.contains(&c.commit.hash))),
+                );
+            }
+            Err(err) => {
+                if skip == 0 {
+                    self.commits.clear();
+                }
+                self.error = Some(err);
+                self.done = true;
+            }
+        }
+    }
+
+    /// The page being read, once git is done, if it's still for what's
+    /// listed now: where it started, when one was taken in.
+    fn poll(&mut self) -> Option<usize> {
+        let read = self.reading.take_if(|read| read.handle.is_finished())?;
+        let page = read
+            .handle
+            .join()
+            .unwrap_or_else(|_| Err("git log failed".to_string()));
+        if self.key.as_ref() != Some(&read.key) {
+            return None;
+        }
+        self.take_page(page, read.skip);
+        Some(read.skip)
+    }
+
+    /// The next page asked for, if there's one and none is being read.
+    fn read_more(&mut self) {
+        if !self.done && self.reading.is_none() && self.error.is_none() {
+            self.read(self.seen);
+        }
+    }
+}
+
+/// Whether the next page of History is wanted: the cursor (`cursor`, as
+/// `selected` counts) or the first line shown (`top`) within a screenful
+/// (`screen` rows) of the end of the `total` rows listed.
+pub fn wants_more(cursor: usize, top: usize, total: usize, screen: usize) -> bool {
+    let screen = screen.max(1);
+    cursor + screen >= total || top + 2 * screen >= total
 }
 
 /// A path for the Changes view's cursor to follow to its new row — or,
@@ -376,6 +531,9 @@ pub struct CommitView {
     pub selected: usize,
     /// As `ChangesView::offset`.
     pub offset: std::cell::Cell<usize>,
+    /// Entered from History rather than from the unpushed commits: never
+    /// left for not being listed (see `ChangesView::update`).
+    pub from_history: bool,
 }
 
 impl CommitView {
@@ -388,6 +546,7 @@ impl CommitView {
             reading: Some(reading),
             selected: 0,
             offset: Default::default(),
+            from_history: false,
         }
     }
 
@@ -400,6 +559,7 @@ impl CommitView {
             reading: None,
             selected: 0,
             offset: Default::default(),
+            from_history: false,
         }
     }
 
@@ -465,8 +625,22 @@ impl ChangesView {
         if self.commit.is_some() {
             return None;
         }
-        self.commits
-            .get(self.selected.checked_sub(self.rows.len())?)
+        let idx = self.selected.checked_sub(self.rows.len())?;
+        match idx.checked_sub(self.commits.len()) {
+            None => self.commits.get(idx),
+            Some(idx) => self.history.commits.get(idx).map(|h| &h.commit),
+        }
+    }
+
+    /// The History commit under the cursor, in the list.
+    fn selected_history_commit(&self) -> Option<&Commit> {
+        if self.commit.is_some() {
+            return None;
+        }
+        let idx = self
+            .selected
+            .checked_sub(self.rows.len() + self.commits.len())?;
+        self.history.commits.get(idx).map(|h| &h.commit)
     }
 
     /// The file under the cursor in the commit entered, and the commit.
@@ -477,7 +651,7 @@ impl ChangesView {
 
     /// The rows the cursor goes through: the changes and the commits.
     fn len(&self) -> usize {
-        self.rows.len() + self.commits.len()
+        self.rows.len() + self.commits.len() + self.history.commits.len()
     }
 
     /// The rows from `status`, unless they're from it already — the
@@ -496,6 +670,7 @@ impl ChangesView {
         let was_commit = self.selected_commit().map(|commit| commit.hash.clone());
         self.rows = git_diff::change_rows(status);
         self.commits = status.unpushed.clone();
+        self.history.follow(status);
         self.built_from = Some(Arc::clone(status));
         if let Some((group, path)) = was_row
             && let Some(idx) = self
@@ -508,10 +683,11 @@ impl ChangesView {
         if let Some(hash) = was_commit {
             self.select_commit(&hash);
         }
-        let gone = self
-            .commit
-            .as_ref()
-            .is_some_and(|view| !self.commits.iter().any(|c| c.hash == view.commit.hash));
+        // One entered from History stays: a commit never changes, and it
+        // may be on a page not read again yet.
+        let gone = self.commit.as_ref().is_some_and(|view| {
+            !view.from_history && !self.commits.iter().any(|c| c.hash == view.commit.hash)
+        });
         if gone {
             self.commit = None;
             self.selected = self.rows.len();
@@ -521,9 +697,60 @@ impl ChangesView {
 
     /// The cursor on the commit `hash`, if it's listed.
     fn select_commit(&mut self, hash: &str) {
-        if let Some(idx) = self.commits.iter().position(|c| c.hash == hash) {
+        let listed = self
+            .commits
+            .iter()
+            .chain(self.history.commits.iter().map(|h| &h.commit))
+            .position(|c| c.hash == hash);
+        if let Some(idx) = listed {
             self.selected = self.rows.len() + idx;
         }
+    }
+
+    /// History brought up to date: a page git has given taken in (the
+    /// cursor kept on its commit when the list was read again from the
+    /// top), and the next one asked for once the cursor, or the list
+    /// scrolled by the wheel (`wheel_top`), is near the end.
+    fn poll_history(&mut self, wheel_top: Option<usize>) {
+        let was = self.selected_history_commit().map(|c| c.hash.clone());
+        if let Some(skip) = self.history.poll() {
+            if skip == 0
+                && let Some(hash) = was
+            {
+                self.select_commit(&hash);
+            }
+            if self.commit.is_none() {
+                self.selected = self.selected.min(self.len().saturating_sub(1));
+            }
+        }
+        if self.commit.is_some() || self.history.key.is_none() {
+            return;
+        }
+        let top = wheel_top.unwrap_or(self.offset.get());
+        if wants_more(self.selected, top, self.len(), self.shown_height.get()) {
+            self.history.read_more();
+        }
+    }
+
+    /// For tests: History as if git had given `commits` for `status`
+    /// (`done`: all of them).
+    #[cfg(test)]
+    pub fn set_history(&mut self, status: &RepoStatus, commits: Vec<HistoryCommit>, done: bool) {
+        self.history.key = status.head_oid.as_ref().map(|head| HistoryKey {
+            root: status.root.clone(),
+            head: head.clone(),
+            unpushed: status.unpushed.iter().map(|c| c.hash.clone()).collect(),
+        });
+        self.history.reading = None;
+        self.history.seen = commits.len();
+        self.history.commits = commits;
+        self.history.done = done;
+    }
+
+    /// For tests: the next page of History wanted, as `poll_history` asks.
+    #[cfg(test)]
+    pub fn poll_history_for_test(&mut self) {
+        self.poll_history(None);
     }
 
     /// The cursor on `path`'s row in `group` (or its first row, or where it
@@ -618,7 +845,10 @@ impl ChangesView {
         let Some(commit) = self.selected_commit().cloned() else {
             return false;
         };
-        self.commit = Some(CommitView::new(commit, root.to_path_buf()));
+        let from_history = self.selected_history_commit().is_some();
+        let mut view = CommitView::new(commit, root.to_path_buf());
+        view.from_history = from_history;
+        self.commit = Some(view);
         true
     }
 
@@ -847,6 +1077,7 @@ impl Pane {
         match &self.git.view {
             Some(view) => {
                 changes.update(&view.status);
+                changes.poll_history(self.wheel_top);
                 if let Some(follow) = changes.follow.take_if(|f| view.asked_at >= f.since) {
                     changes.resolve_follow(&follow);
                 }
@@ -1531,6 +1762,14 @@ impl Pane {
         self.view.tree && !self.in_archive()
     }
 
+    /// Whether the listing is to be laid out in two columns: Brief with
+    /// Two Columns on, flat (the tree's indented names keep one column)
+    /// and not the Changes view. A pane too narrow for two still draws
+    /// one (see `ui::draw_pane`), and the keys go by what's drawn.
+    pub fn wants_two_columns(&self) -> bool {
+        self.view.brief && self.view.two_columns && !self.tree_active() && !self.in_changes()
+    }
+
     /// Whether the directory row `entry` is shown open.
     pub fn is_expanded(&self, entry: &Entry) -> bool {
         entry.is_dir
@@ -2026,6 +2265,20 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_next_page_of_history_is_wanted_a_screenful_from_the_end() {
+        // 300 rows, 20 shown: the cursor far up wants nothing yet.
+        assert!(!wants_more(0, 0, 300, 20));
+        assert!(!wants_more(279, 200, 300, 20));
+        assert!(wants_more(280, 200, 300, 20), "the cursor a screenful away");
+        assert!(wants_more(299, 280, 300, 20));
+        // The wheel scrolled near the end, the cursor left at the top.
+        assert!(wants_more(0, 260, 300, 20));
+        // Never drawn yet: a screen of one row.
+        assert!(!wants_more(0, 0, 100, 0));
+        assert!(wants_more(99, 0, 100, 0));
+    }
 
     // Permission bits and symlink creation without elevated privileges are
     // Unix-specific; these three tests don't have a Windows equivalent.

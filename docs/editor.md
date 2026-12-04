@@ -22,8 +22,9 @@ The built-in text editor (F4), and `pce`, the same editor on its own.
 - File > Rename Selected opens the list of marked names here, full screen
   (see [Panes and files](panes.md#file-operations)): Ctrl+S, then Esc,
   renames; closed without saving, nothing is.
-- With the file list beside it having the keyboard, Ctrl+U swaps the
-  sides, the editor along (see
+- Ctrl+U swaps the sides, the editor along, whether the keyboard is in
+  the editor (it stays there, with everything unsaved) or on the list
+  beside it; not full screen (see
   [Swapping the panels](panes.md#swapping-the-panels)).
 
 ## Keys
@@ -36,7 +37,7 @@ Notepad keys:
 | F2 | Rename the file being edited |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+A | Select all |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy (a flash says how much: `Copied 3 lines`, `Copied 12 chars`) / cut / paste |
 | Shift+arrows | Select |
 | Ctrl+←/→ | Move by word |
 | Home / End | Line start / end |
@@ -47,6 +48,7 @@ Notepad keys:
 | Ctrl+F | Find |
 | F3 / Shift+F3 | Next / previous match |
 | Ctrl+G | Go to line: `12`, or `12:5` for line and column |
+| Ctrl+U | Swap the panels, the editor along (not full screen) |
 | F9, Alt+E | Menu, Edit menu |
 
 - Tab puts in spaces up to the next multiple of 4 columns, or a real tab

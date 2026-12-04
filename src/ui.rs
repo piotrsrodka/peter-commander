@@ -14,6 +14,7 @@ use ratatui::widgets::{
 
 use crate::app::{
     App, ChangeConfirm, Dialog, DialogHit, DialogKind, EQUAL_SPLIT, PaneHits, SettingItem, Side,
+    WHEEL_LINES,
 };
 use crate::bulk_rename::Plan;
 use crate::editor::{self, Editor, Pos, ScreenRow};
@@ -400,6 +401,8 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
     // A side showing the quick view or the editor has no rows to click.
     app.left_pane_hits = PaneHits::default();
     app.right_pane_hits = PaneHits::default();
+    // Nor text to select, but in a quick view of text.
+    app.preview_text_area = Rect::default();
 
     if app.editor.is_some() {
         // The editor takes the other pane, like the quick view; the listing
@@ -437,7 +440,7 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
                     PreviewLook::of(app, covered, look.show_totals),
                     &mut app.image_preview,
                     app.preview_find.as_ref(),
-                    &mut app.preview_title,
+                    (&mut app.preview_title, &mut app.preview_text_area),
                 );
             }
             Side::Right => {
@@ -449,7 +452,7 @@ fn draw_panels(frame: &mut Frame, app: &mut App) {
                     PreviewLook::of(app, covered, look.show_totals),
                     &mut app.image_preview,
                     app.preview_find.as_ref(),
-                    &mut app.preview_title,
+                    (&mut app.preview_title, &mut app.preview_text_area),
                 );
                 app.right_pane_hits = draw_pane(
                     frame,
@@ -785,6 +788,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+Bksp/Del Delete a word  F9, Alt+E     Menu, Edit menu",
             "Ctrl+F        Find           F3/Shift+F3   Next/previous",
             "Ctrl+G        Go to line     12, or 12:5 for line and column",
+            "Ctrl+U        Swap panels    The editor along; not full screen",
             "In Find, typing searches as you go (case doesn't matter);",
             "Enter keeps the match selected, Esc clears it; F3 goes on.",
             "Options > Wrap Lines wraps long lines, F3's as well.",
@@ -807,6 +811,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Its prompt is that directory's name; Settings: Full path prompt.",
             "",
             "Left/Right menus, for that pane: Full or Brief (no columns),",
+            "Two Columns (Brief's names in two; \u{2190}/\u{2192} go across),",
             "Tree, the Size/Date/Time columns, the sort (Name, Extension,",
             "Time, Size; the same again reverses it) and Re-read. Space",
             "there applies an item and keeps the menu open (Enter then",
@@ -835,6 +840,8 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Esc closes the view (or Tab back and F3, as it opened).",
             "Ctrl+G goes to a line (in hex: an offset, as F5); Settings:",
             "Line numbers shows them down the left of the text.",
+            "A drag selects text, a double click a word, Shift+click",
+            "stretches it; Ctrl+A all, Ctrl+C copies it, Esc lets go.",
             "Code is coloured by its syntax, known from the file's name or",
             "first line (Settings: Syntax highlighting), in a diff too;",
             "lines over 16 KB stay plain.",
@@ -918,6 +925,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Ctrl+G    Git Changes   Changed files under Staged, Changes and",
             "          (or Command)  Untracked; staged and changed: in both",
             "                        Then Unpushed: commits not on origin yet",
+            "                        and History: the rest, 100 at a time",
             "Enter     Go to file    The listing, in its directory, on it",
             "          (commit)      Its files; F3 shows a diff, .. goes back",
             "F2        Stage         Stage the file (staged: Unstage); the cursor",
@@ -943,7 +951,7 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
         "Tree",
         &[
             "Left/Right > Tree lists a pane as a tree, with Full or Brief:",
-            "the columns stay as they're set.",
+            "the columns stay as they're set; Two Columns waits for flat.",
             "",
             "\u{2192}         Open        A closed directory opens below it;",
             "                      on an open one: to its first entry",
@@ -978,13 +986,15 @@ const HELP_PAGES: &[(&str, &[&str])] = &[
             "Title     A click on the path in a title copies it",
             "Split     Drag the border between the two sides (20 columns",
             "          each at least), kept for the next start;",
-            "          Options > Equal Panes puts it back at 50/50",
+            "          a double click on it (or Options > Equal Panes)",
+            "          puts it back at 50/50",
             "",
             "The menu bar, its items and the F-key bar take clicks, and",
             "so do dialogs' buttons and fields, Settings' switches and",
             "this box's footer. In the editor a click places the cursor,",
-            "Shift+click or a drag selects. A click on the command line",
-            "moves its cursor; one on the quick view gives it the keys.",
+            "Shift+click or a drag selects, in F3's text too (a double",
+            "click: a word). A click on the command line moves its",
+            "cursor; one on the quick view gives it the keys.",
             "Tree: a click on \u{25b8}/\u{25be} opens or closes the directory.",
             "The pointer turns to a hand over what takes a click, where",
             "the terminal can (OSC 22).",
@@ -3632,21 +3642,18 @@ fn draw_pane(
     } else {
         columns
     };
-    let name_width = columns.name;
-    // In a work tree the name column ends in a space and the git marker,
-    // kept while the pane moves between directories so the layout doesn't
-    // jump each time; outside one, it's all name.
-    let name_text_width = if git.is_some() {
-        name_width.saturating_sub(GIT_MARKER_WIDTH)
-    } else {
-        name_width
-    };
-
-    let items: Vec<ListItem> = pane
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| {
+    // A listing row's line, laid out by `columns` (in Two Columns, one
+    // column's width of name).
+    let row_line = |idx: usize, entry: &pane::Entry, columns: Columns| -> Line<'static> {
+        // In a work tree the name column ends in a space and the git
+        // marker, kept while the pane moves between directories so the
+        // layout doesn't jump each time; outside one, it's all name.
+        let name_text_width = if git.is_some() {
+            columns.name.saturating_sub(GIT_MARKER_WIDTH)
+        } else {
+            columns.name
+        };
+        {
             let is_marked = pane.marked.contains(&entry.name);
             let marks = marks_of(entry);
             let ignored = marks.is_some_and(|m| m.is_ignored(entry.leaf()));
@@ -3733,7 +3740,7 @@ fn draw_pane(
             // the cursor bar on it — spans the full width.
             if git.is_none() {
                 let label = columns.cells(&name, &size_label, &date);
-                return ListItem::new(Line::from(Span::styled(label, style)));
+                return Line::from(Span::styled(label, style));
             }
             let kind = marks.and_then(|m| m.kind_of(entry.leaf()));
             // The cursor bar and a marked entry look as they always do,
@@ -3745,13 +3752,13 @@ fn draw_pane(
                 _ => style,
             };
             let marker = kind.map_or(' ', git::Kind::marker);
-            ListItem::new(Line::from(vec![
+            Line::from(vec![
                 Span::styled(format!("{name} "), style),
                 Span::styled(marker.to_string(), marker_style),
                 Span::styled(columns.cells("", &size_label, &date), style),
-            ]))
-        })
-        .collect();
+            ])
+        }
+    };
 
     let mut block = Block::default()
         .title(title.clone())
@@ -3858,53 +3865,132 @@ fn draw_pane(
     };
 
     frame.render_widget(block, area);
-    if let Some(header_area) = header_area {
-        frame.render_widget(
-            Paragraph::new(column_header_line(pane, columns)),
-            header_area,
-        );
-    }
 
-    // The cursor row's highlight is already baked into its `ListItem`
-    // style above (so a marked entry can keep its own fg there), so `List`
-    // itself doesn't need a `highlight_style` patched on top.
-    let list = List::new(items);
+    // Two Columns: the names down the first column, then on down the
+    // second, split by a line; one column where there's no room for two.
+    let two_columns = (pane.wants_two_columns()
+        && list_area.height > 0
+        && usize::from(list_area.width) > 2 * MIN_TWO_COLUMN_WIDTH)
+        .then(|| {
+            let first = (list_area.width - 1) / 2;
+            let column = |x: u16, width: u16| Rect {
+                x,
+                width,
+                ..list_area
+            };
+            [
+                column(list_area.x, first),
+                column(list_area.x + first + 1, list_area.width - first - 1),
+            ]
+        });
+    // What `columns` is for each part of the header: the whole of it, or
+    // each column with just its name.
+    let header_parts: Vec<(Rect, Columns)> = match two_columns {
+        Some(parts) => parts
+            .iter()
+            .map(|part| {
+                let columns = Columns::for_width(part.width, u16::MAX, pane.view);
+                (*part, columns)
+            })
+            .collect(),
+        None => vec![(list_area, columns)],
+    };
+    if let Some(header) = header_area {
+        for &(part, columns) in &header_parts {
+            let rect = Rect {
+                x: part.x,
+                width: part.width,
+                ..header
+            };
+            frame.render_widget(Paragraph::new(column_header_line(pane, columns)), rect);
+        }
+    }
 
     // Always keep the selection tracked (not just while active) so the
     // persisted `list_state`'s scroll offset stays correct for this pane
     // even while the other pane has focus; the `is_active` check above is
     // what actually hides the highlight when inactive.
     list_state.select(Some(pane.selected));
-    // `List` only scrolls to keep the selection in view, so a listing that
-    // got shorter (a deleted file) or a taller window would leave blank rows
-    // under the last entry while others sit scrolled off the top.
-    let max_offset = list.len().saturating_sub(list_area.height as usize);
-    *list_state.offset_mut() = list_state.offset().min(max_offset);
-
-    let count = list.len();
-    if let Some(top) = pane.wheel_top {
-        // Scrolled by the wheel: drawn from there, without the selection
-        // that would scroll it back to the cursor (its highlight is in the
-        // items anyway). Kept in `list_state`, so the next key scrolls on
-        // from here.
-        *list_state.offset_mut() = top.min(max_offset);
-        let mut shown = ListState::default().with_offset(list_state.offset());
-        frame.render_stateful_widget(list, list_area, &mut shown);
+    let count = pane.entries.len();
+    let height = usize::from(list_area.height);
+    let (first, max_offset, targets, second_targets) = if let Some(parts) = two_columns {
+        // Scrolled a column at a time: the first shown is always the top
+        // of a column, the cursor brought into sight by the column it's
+        // in coming in at either side; the last column never further left
+        // than the second.
+        let max_offset = count.div_ceil(height).saturating_sub(2) * height;
+        let mut first = list_state.offset() / height * height;
+        if let Some(top) = pane.wheel_top {
+            first = top / height * height;
+        } else if pane.selected < first {
+            first = pane.selected / height * height;
+        } else if pane.selected >= first + 2 * height {
+            first = (pane.selected / height - 1) * height;
+        }
+        let first = first.min(max_offset);
+        *list_state.offset_mut() = first;
+        let mut column_targets = parts.iter().enumerate().map(|(n, part)| {
+            let columns = Columns::for_width(part.width, u16::MAX, pane.view);
+            let start = first + n * height;
+            let shown = start.min(count)..(start + height).min(count);
+            let lines: Vec<Line> = shown
+                .clone()
+                .map(|idx| row_line(idx, &pane.entries[idx], columns))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), *part);
+            (start..start + height)
+                .map(|idx| (idx < count).then_some(idx))
+                .collect::<Vec<_>>()
+        });
+        let targets = column_targets.next().unwrap_or_default();
+        let second = column_targets.next().unwrap_or_default();
+        (first, max_offset, targets, second)
     } else {
-        frame.render_stateful_widget(list, list_area, list_state);
-    }
-    // Read after drawing: `List` scrolls to keep the cursor in sight.
-    let first = list_state.offset();
-    let targets = (first..first + usize::from(list_area.height))
-        .map(|idx| (idx < count).then_some(idx))
-        .collect();
+        // The cursor row's highlight is already baked into its line's
+        // style (so a marked entry can keep its own fg there), so `List`
+        // itself doesn't need a `highlight_style` patched on top.
+        let list = List::new(
+            pane.entries
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| ListItem::new(row_line(idx, entry, columns))),
+        );
+        // `List` only scrolls to keep the selection in view, so a listing
+        // that got shorter (a deleted file) or a taller window would leave
+        // blank rows under the last entry while others sit scrolled off
+        // the top.
+        let max_offset = count.saturating_sub(height);
+        *list_state.offset_mut() = list_state.offset().min(max_offset);
+        if let Some(top) = pane.wheel_top {
+            // Scrolled by the wheel: drawn from there, without the
+            // selection that would scroll it back to the cursor (its
+            // highlight is in the items anyway). Kept in `list_state`, so
+            // the next key scrolls on from here.
+            *list_state.offset_mut() = top.min(max_offset);
+            let mut shown = ListState::default().with_offset(list_state.offset());
+            frame.render_stateful_widget(list, list_area, &mut shown);
+        } else {
+            frame.render_stateful_widget(list, list_area, list_state);
+        }
+        // Read after drawing: `List` scrolls to keep the cursor in sight.
+        let first = list_state.offset();
+        let targets = (first..first + height)
+            .map(|idx| (idx < count).then_some(idx))
+            .collect();
+        (first, max_offset, targets, Vec::new())
+    };
     let headers = header_area.map_or_else(Vec::new, |header| {
-        columns
-            .header_cells()
-            .into_iter()
-            .map(|(idx, start, width)| {
+        header_parts
+            .iter()
+            .flat_map(|&(part, columns)| {
+                columns
+                    .header_cells()
+                    .into_iter()
+                    .map(move |(idx, start, width)| (part.x, idx, start, width))
+            })
+            .map(|(x, idx, start, width)| {
                 let rect = Rect {
-                    x: header.x + start as u16,
+                    x: x + start as u16,
                     width: width as u16,
                     ..header
                 };
@@ -3936,27 +4022,52 @@ fn draw_pane(
         // totals (standalone sentences); the per-entry line stays
         // left-aligned so it lines up with the listing's own Name/Size/Date
         // columns above it.
-        let status_paragraph = Paragraph::new(status_text.unwrap_or_default())
-            .style(status_style)
-            .alignment(match status_kind {
-                StatusKind::Marked | StatusKind::Git | StatusKind::Totals => Alignment::Center,
-                StatusKind::Entry => Alignment::Left,
-            });
+        // In a work tree the branch stands out, in NC's yellow.
+        let has_branch = matches!(status_kind, StatusKind::Git)
+            && git.is_some_and(|git| git.status.branch_label(false).is_some());
+        let status_line = match status_text {
+            Some(text) if has_branch => branch_status_line(text, branch_style(classic_style)),
+            text => Line::raw(text.unwrap_or_default()),
+        };
+        let status_paragraph =
+            Paragraph::new(status_line)
+                .style(status_style)
+                .alignment(match status_kind {
+                    StatusKind::Marked | StatusKind::Git | StatusKind::Totals => Alignment::Center,
+                    StatusKind::Entry => Alignment::Left,
+                });
         draw_pane_footer(frame, area, list_area, status_paragraph, border_style);
     }
 
-    if show_headers {
-        draw_column_separators(frame, area, list_area, header_area, columns, border_style);
+    // Two Columns' line between them shows with the headers off too.
+    let column_split = two_columns.map(|[first, _]| first.right());
+    if let Some(split) = column_split {
+        let lines = vec![usize::from(split - list_area.x)];
+        draw_column_separators(frame, area, list_area, header_area, lines, border_style);
+    } else if show_headers {
+        let lines = columns.lines();
+        draw_column_separators(frame, area, list_area, header_area, lines, border_style);
     }
     PaneHits {
         rows: list_area,
         targets,
+        column_split,
+        second_targets,
         headers,
         title: title_rect(area, &title),
         offset: first,
         max_offset,
+        wheel_step: if two_columns.is_some() {
+            height
+        } else {
+            WHEEL_LINES
+        },
     }
 }
+
+/// The narrowest a column of Two Columns gets: narrower, the pane lists
+/// its names in one.
+const MIN_TWO_COLUMN_WIDTH: usize = 8;
 
 /// The tree's triangles before a directory, closed and open — the same the
 /// Changes view puts before an unpushed commit.
@@ -4128,13 +4239,14 @@ fn draw_changes_pane(
     let status = pane.git.view.as_ref().map(|view| &view.status);
     let label = "[Git Changes]";
     let inside = usize::from(area.width.saturating_sub(2));
+    let branch = status.and_then(|status| status.branch_label(true));
     let title = status
         .map(|status| {
             let name = status.root.file_name().map_or_else(
                 || status.root.to_string_lossy(),
                 |name| name.to_string_lossy(),
             );
-            match status.branch_label(true) {
+            match &branch {
                 Some(branch) => format!("{name} ({branch})"),
                 None => name.into_owned(),
             }
@@ -4143,21 +4255,21 @@ fn draw_changes_pane(
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style);
-    let shown_title;
-    if inside >= label.len() + 1 + MIN_TITLE_PATH {
-        shown_title = fit_path_title(&title, inside - label.len() - 1);
-        block = block.title(shown_title.clone()).title_top(
-            Line::from(Span::styled(
-                label,
-                Style::default()
-                    .fg(SORT_INDICATOR_FG)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .right_aligned(),
-        );
+    // The marker plain, as the title's other text; the branch in the
+    // same yellow as on the listing's status row.
+    let with_label = inside >= label.len() + 1 + MIN_TITLE_PATH;
+    let shown_title = if with_label {
+        fit_path_title(&title, inside - label.len() - 1)
     } else {
-        shown_title = fit_path_title(&title, inside);
-        block = block.title(shown_title.clone());
+        fit_path_title(&title, inside)
+    };
+    block = block.title(branch_title_line(
+        &shown_title,
+        branch.as_deref(),
+        branch_style(classic_style),
+    ));
+    if with_label {
+        block = block.title_top(Line::from(label).right_aligned());
     }
     if classic_style {
         block = block.style(Style::default().bg(classic::BG));
@@ -4340,6 +4452,7 @@ fn draw_changes_pane(
                 targets.push(Some(changes.rows.len() + n));
             }
         }
+        // Said above History too, which isn't a change.
         if lines.is_empty() {
             let note = if changes.is_waiting() {
                 " Reading\u{2026}"
@@ -4347,12 +4460,76 @@ fn draw_changes_pane(
                 " No changes"
             };
             lines.push(Line::from(Span::styled(note, Style::default().fg(dim_fg))));
+            targets.push(None);
+        }
+        // HEAD's other commits, as the unpushed ones but with the date
+        // dimmed at the right; `+` on the count while there's more to read.
+        let history = &changes.history;
+        if history.is_shown() {
+            let count = history.commits.len();
+            let more = if history.done { "" } else { "+" };
+            lines.push(Line::from(Span::styled(
+                fit_name(&format!(" History ({count}{more})"), width),
+                header_style,
+            )));
+            targets.push(None);
+            let first = changes.rows.len() + changes.commits.len();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            for (n, entry) in history.commits.iter().enumerate() {
+                let is_cursor = first + n == changes.selected;
+                if is_cursor {
+                    cursor_line = Some(lines.len());
+                    header_above_cursor = n == 0;
+                }
+                let commit = &entry.commit;
+                let date = relative_date(now, entry.time);
+                // A space after the date, off the border.
+                let room = width.saturating_sub(4);
+                // The date only where the hash and subject keep 20 cells.
+                let date_width = date.width() + 1;
+                let with_date = room >= date_width + 20;
+                let text_room = if with_date { room - date_width } else { room };
+                let mut pieces = fit_pieces_head(
+                    vec![
+                        (format!("{} ", commit.short), true),
+                        (commit.subject.clone(), false),
+                    ],
+                    text_room,
+                );
+                if with_date {
+                    let used: usize = pieces.iter().map(|(text, _)| text.width()).sum();
+                    let pad = " ".repeat(text_room.saturating_sub(used) + 1);
+                    pieces.push((format!("{pad}{date} "), true));
+                }
+                lines.push(row_line(TRIANGLE_CLOSED, file_fg, pieces, is_cursor));
+                targets.push(Some(first + n));
+            }
+            let error_fg = if classic_style {
+                classic::DIFF_REMOVED_FG
+            } else {
+                Color::Red
+            };
+            let note = match &history.error {
+                Some(err) => Some((format!(" {err}"), error_fg)),
+                None if history.is_reading() => Some((" Reading\u{2026}".to_string(), dim_fg)),
+                None => None,
+            };
+            if let Some((note, fg)) = note {
+                lines.push(Line::from(Span::styled(
+                    fit_name(&note, width),
+                    Style::default().fg(fg),
+                )));
+                targets.push(None);
+            }
         }
     }
 
     // Scrolled only as far as the cursor needs, its group's header kept in
     // sight above the group's first row.
     let height = usize::from(list_area.height);
+    changes.shown_height.set(height);
     let mut offset = offset_cell.get();
     if let Some(top) = pane.wheel_top {
         // Scrolled by the wheel: shown from there, cursor or not.
@@ -4377,7 +4554,12 @@ fn draw_changes_pane(
             .map(|status| status.status_line(width))
             .unwrap_or_default();
         let style = Style::default().fg(file_fg);
-        let status = Paragraph::new(text)
+        let line = if branch.is_some() {
+            branch_status_line(text, branch_style(classic_style))
+        } else {
+            Line::raw(text)
+        };
+        let status = Paragraph::new(line)
             .style(style)
             .alignment(Alignment::Center);
         draw_pane_footer(frame, area, list_area, status, border_style);
@@ -4389,7 +4571,38 @@ fn draw_changes_pane(
         title: title_rect(area, &shown_title),
         offset,
         max_offset,
+        wheel_step: WHEEL_LINES,
+        ..PaneHits::default()
     }
+}
+
+/// How long ago `then` was at `now` (both in seconds since the Unix
+/// epoch), as git words it: `3 days ago`, `1 hour ago`; `just now` under
+/// a minute, or for a date ahead of the clock.
+pub fn relative_date(now: i64, then: i64) -> String {
+    let secs = now.saturating_sub(then);
+    if secs < 60 {
+        return "just now".to_string();
+    }
+    let round = |n: i64, unit: i64| (n + unit / 2) / unit;
+    let minutes = round(secs, 60);
+    let hours = round(secs, 3600);
+    let days = round(secs, 86_400);
+    let (n, unit) = if secs < 90 * 60 {
+        (minutes, "minute")
+    } else if secs < 36 * 3600 {
+        (hours, "hour")
+    } else if days < 14 {
+        (days, "day")
+    } else if days < 70 {
+        (round(days, 7), "week")
+    } else if days < 365 {
+        (round(days, 30), "month")
+    } else {
+        (round(days, 365), "year")
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{plural} ago")
 }
 
 /// Where a pane's `title`, left-aligned on its top border, lies.
@@ -4404,7 +4617,8 @@ fn title_rect(area: Rect, title: &str) -> Rect {
 }
 
 /// The full-view NC look that goes with the column headers: vertical lines
-/// in the spaces between Name, Size, Date and Time, from the header row down to
+/// at `lines` (counted from the list's left edge) — in the spaces between
+/// Name, Size, Date and Time, or between Two Columns — from the header row down to
 /// the bottom, teed into the top border (`┬`) and into the status divider
 /// or bottom border (`┴`). Drawn over the already-rendered rows, keeping
 /// each cell's colors (the cursor bar runs through them, as in NC).
@@ -4413,7 +4627,7 @@ fn draw_column_separators(
     area: Rect,
     list_area: Rect,
     header_area: Option<Rect>,
-    columns: Columns,
+    lines: Vec<usize>,
     border_style: Style,
 ) {
     let top = header_area.map_or(list_area.y, |header| header.y);
@@ -4422,7 +4636,6 @@ fn draw_column_separators(
     let bottom = list_area.y + list_area.height;
     let border_fg = border_style.fg.unwrap_or(Color::Reset);
     let right_edge = area.x + area.width.saturating_sub(1);
-    let lines = columns.lines();
 
     let buf = frame.buffer_mut();
     for x in lines
@@ -4584,8 +4797,9 @@ fn draw_preview_pane(
     look: PreviewLook,
     images: &mut ImagePreview,
     find: Option<&crate::app::PreviewFind>,
-    title_hit: &mut Rect,
+    (title_hit, text_hit): (&mut Rect, &mut Rect),
 ) {
+    *text_hit = Rect::default();
     let PreviewLook {
         focused,
         scroll,
@@ -4789,6 +5003,15 @@ fn draw_preview_pane(
             };
             let cols = (inner.width as usize).saturating_sub(gutter);
             let height = inner.height as usize;
+            // A text file's cells, right of the numbers, for the mouse to
+            // select in (a diff has no selection).
+            if matches!(content, PreviewContent::Text(_)) {
+                *text_hit = Rect {
+                    x: inner.x + gutter as u16,
+                    width: cols as u16,
+                    ..inner
+                };
+            }
             let wrap_at = wrap.then(|| editor::wrap_width_for(cols));
             let scroll_x = if wrap { 0 } else { scroll_x };
             let mut rows = Vec::with_capacity(height);
@@ -5310,7 +5533,7 @@ fn draw_preview_image(
 
 /// The editor's selection — the find bar's current match included, which is
 /// selected — in both palettes: the marked-files yellow, under dark text.
-const SELECTION_BG: Color = MARKED_FG;
+pub(crate) const SELECTION_BG: Color = MARKED_FG;
 
 /// The band behind the editor's cursor line, with the terminal's colours: a
 /// dark grey, just off a dark background (fixed, as `DarkGray` is far too
@@ -5829,6 +6052,63 @@ fn draw_find_bar(
     let before: String = chars[start..cursor.max(start)].iter().collect();
     let x = label_width + Span::raw(before.as_str()).width();
     (x < area.width as usize).then(|| ratatui::layout::Position::new(area.x + x as u16, area.y))
+}
+
+/// A work tree's branch, wherever it's named (the pane's status row,
+/// the Changes view's title and status row): Norton Commander's yellow on
+/// the classic blue, the terminal's yellow otherwise, bold either way.
+fn branch_style(classic_style: bool) -> Style {
+    if classic_style {
+        Style::default().fg(classic::MENU_BAR_HOTKEY_FG)
+    } else {
+        Style::default().fg(Color::Yellow)
+    }
+    .add_modifier(Modifier::BOLD)
+}
+
+/// The Changes view's title as shown (`name (branch)`, maybe cut short at
+/// its start with `…`) with the branch in `branch_style`; the name and the
+/// brackets stay plain.
+fn branch_title_line(shown: &str, branch: Option<&str>, branch_style: Style) -> Line<'static> {
+    let Some(branch) = branch.filter(|branch| !branch.is_empty()) else {
+        return Line::raw(shown.to_string());
+    };
+    let Some(rest) = shown.strip_suffix(')') else {
+        return Line::raw(shown.to_string());
+    };
+    let (head, styled) = if let Some(head) = rest.strip_suffix(branch) {
+        (head, branch)
+    } else if let Some(tail) = rest.strip_prefix('\u{2026}')
+        && branch.ends_with(tail)
+    {
+        // Cut into the branch itself: what's left of it.
+        ("\u{2026}", tail)
+    } else {
+        return Line::raw(shown.to_string());
+    };
+    Line::from(vec![
+        Span::raw(head.to_string()),
+        Span::styled(styled.to_string(), branch_style),
+        Span::raw(")"),
+    ])
+}
+
+/// A work tree's status row with its branch (and ↑/↓ counts) in
+/// `branch_style`: the `git: ` label and the counters stay plain.
+fn branch_status_line(text: String, branch_style: Style) -> Line<'static> {
+    let (prefix, rest) = match text.strip_prefix(crate::git::GIT_PREFIX) {
+        Some(rest) => (crate::git::GIT_PREFIX, rest),
+        None => ("", text.as_str()),
+    };
+    let (branch, counters) = match rest.find(crate::git::SEPARATOR) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    Line::from(vec![
+        Span::raw(prefix.to_string()),
+        Span::styled(branch.to_string(), branch_style),
+        Span::raw(counters.to_string()),
+    ])
 }
 
 /// "Ln 3, Col 14, U+0105  Modified" on the left — plus a note like "Saved" —

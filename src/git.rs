@@ -114,6 +114,9 @@ pub struct RepoStatus {
     /// The branch's commits not on its upstream on origin yet, newest
     /// first (see `unpushed`): empty without such an upstream.
     pub unpushed: Vec<Commit>,
+    /// The commit HEAD is at (its full hash); `None` before the first
+    /// commit. What the Changes view's History is read from.
+    pub head_oid: Option<String>,
 }
 
 /// A commit, as the Changes view lists one.
@@ -327,10 +330,10 @@ impl DirMarks {
 }
 
 /// Labels the branch in the status row, so `master` reads as git's.
-const GIT_PREFIX: &str = "git: ";
+pub const GIT_PREFIX: &str = "git: ";
 
 /// Between the branch and each counter in the status row.
-const SEPARATOR: &str = " \u{b7} ";
+pub const SEPARATOR: &str = " \u{b7} ";
 
 /// `text` cut to `width` cells, ending in `…` when anything went.
 fn truncate(text: &str, width: usize) -> String {
@@ -454,6 +457,9 @@ pub fn parse_status(bytes: &[u8]) -> RepoStatus {
     if detached {
         status.head = Head::Detached(oid.chars().take(7).collect());
     }
+    if !oid.is_empty() && oid != "(initial)" {
+        status.head_oid = Some(oid);
+    }
     status
 }
 
@@ -540,6 +546,82 @@ pub fn parse_log(bytes: &[u8]) -> Vec<Commit> {
             })
         })
         .collect()
+}
+
+/// A commit of the Changes view's History: the commit, and when it was
+/// authored (seconds since the Unix epoch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCommit {
+    pub commit: Commit,
+    pub time: i64,
+}
+
+/// How many commits History asks git for at a time.
+pub const HISTORY_PAGE: usize = 100;
+
+/// The format `history` asks `git log -z` for: `LOG_FORMAT`'s fields with
+/// the author date (`%at`) before the subject.
+const HISTORY_FORMAT: &str = "%H%x00%h%x00%P%x00%at%x00%s";
+
+/// `git log -z --format=HISTORY_FORMAT` output, parsed as `parse_log`
+/// parses its own: five fields a commit. A date git can't give is 0.
+pub fn parse_history(bytes: &[u8]) -> Vec<HistoryCommit> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_suffix('\0').unwrap_or(&text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let fields: Vec<&str> = text.split('\0').collect();
+    let (commits, _) = fields.as_chunks::<5>();
+    commits
+        .iter()
+        .filter_map(|[hash, short, parents, time, subject]| {
+            let hash = hash.trim_matches('\n');
+            (!hash.is_empty()).then(|| HistoryCommit {
+                commit: Commit {
+                    hash: hash.to_string(),
+                    short: short.to_string(),
+                    parent: parents
+                        .split(' ')
+                        .next()
+                        .filter(|p| !p.is_empty())
+                        .map(String::from),
+                    subject: subject.trim_end_matches('\n').to_string(),
+                },
+                time: time.trim().parse().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Up to `count` commits of `from`'s history (a full hash: HEAD as the
+/// status saw it, so pages read later still line up), newest first, the
+/// first `skip` left out — every one of them, the unpushed ones too, so a
+/// page of fewer than `count` is the last.
+pub fn history(
+    dir: &Path,
+    from: &str,
+    skip: usize,
+    count: usize,
+) -> Result<Vec<HistoryCommit>, String> {
+    let format = format!("--format={HISTORY_FORMAT}");
+    let skip = format!("--skip={skip}");
+    let count = format!("--max-count={count}");
+    run_git(
+        dir,
+        &[
+            "log",
+            "-z",
+            "--no-show-signature",
+            &format,
+            &skip,
+            &count,
+            from,
+            "--",
+        ],
+    )
+    .map(|output| parse_history(&output))
+    .ok_or_else(|| "git log failed".to_string())
 }
 
 /// The commits of the branch `status` is on that its upstream doesn't
@@ -1618,6 +1700,57 @@ r0\0r0s\0\0first\0";
         assert_eq!(parse_log(b"a\0b\0\0s").len(), 1);
         assert!(parse_log(b"").is_empty());
         assert!(parse_log(b"\n").is_empty());
+    }
+
+    #[test]
+    fn history_log_gives_the_author_date_too() {
+        // As `git log -z --format=HISTORY_FORMAT` gives it.
+        let log = ["m1", "m1s", "p1 p2", "1700000000", "Merge"]
+            .into_iter()
+            .chain(["r0", "r0s", "", "bad", "first ż"])
+            .map(|field| format!("{field}\0"))
+            .collect::<String>();
+        let commits = parse_history(log.as_bytes());
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].commit.hash, "m1");
+        assert_eq!(commits[0].commit.parent.as_deref(), Some("p1"));
+        assert_eq!(commits[0].time, 1_700_000_000);
+        assert_eq!(commits[1].commit.subject, "first ż");
+        assert_eq!(commits[1].commit.parent, None);
+        assert_eq!(commits[1].time, 0, "a date git can't give");
+        assert!(parse_history(b"").is_empty());
+    }
+
+    #[test]
+    fn the_status_keeps_heads_hash_but_none_before_the_first_commit() {
+        let status = parse_status(SAMPLE);
+        assert_eq!(
+            status.head_oid.as_deref(),
+            Some("3956b3c82a0ab4488d09df8505f8b85e59b94a52")
+        );
+        let fresh = parse_status(b"# branch.oid (initial)\0# branch.head fresh\0");
+        assert_eq!(fresh.head_oid, None);
+    }
+
+    #[test]
+    fn history_pages_through_heads_commits_newest_first() {
+        use test_repo::*;
+        if !has_git() {
+            return;
+        }
+        let name = "pc_git_history";
+        let work = with_origin(name, &[("a.txt", "a\n")]);
+        let second = commit_all(&work, "second");
+        let third = commit_all(&work, "third");
+        let page = history(&work, &third, 0, 2).unwrap();
+        let hashes: Vec<&str> = page.iter().map(|c| c.commit.hash.as_str()).collect();
+        assert_eq!(hashes, [third.as_str(), second.as_str()]);
+        assert!(page[0].time > 1_600_000_000);
+        let rest = history(&work, &third, 2, 2).unwrap();
+        assert_eq!(rest.len(), 1, "fewer than asked: the last page");
+        assert_eq!(rest[0].commit.subject, "first");
+        assert!(history(&work, "nosuchcommit", 0, 2).is_err());
+        remove(name);
     }
 
     #[test]

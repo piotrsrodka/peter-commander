@@ -15,8 +15,9 @@ In a repository (Settings: Git status, on by default):
   **R** renamed, **D** deleted, **?** untracked, **U** conflict; a directory
   shows what changed under it;
 - ignored files are dimmed;
-- the pane's status row shows the branch with ahead/behind counts and the
-  repo's changes: `git: master ↑2 · 5 modified · 2 untracked`.
+- the pane's status row shows the branch with ahead/behind counts (in
+  bold yellow) and the repo's changes:
+  `git: master ↑2 · 5 modified · 2 untracked`.
 
 It's kept up to date when you `git add`, commit or check out elsewhere, e.g.
 in a terminal.
@@ -26,7 +27,9 @@ in a terminal.
 Ctrl+G (or Command > Git Changes) turns the pane into a list of the repo's
 changed files, as VS Code's Source Control does, under **Staged**,
 **Changes** and **Untracked** (a file both staged and changed is in both),
-then **Unpushed**: the commits not on origin yet.
+then **Unpushed**: the commits not on origin yet, and last **History**: the
+branch's other commits, newest first, each with its short hash, subject and
+how long ago it was made (`3 days ago`, from the author date).
 
 | Key | Does |
 |---|---|
@@ -39,6 +42,12 @@ then **Unpushed**: the commits not on origin yet.
 | Esc | Back to the listing as it was (Ctrl+G as well) |
 
 - After Enter, the next Ctrl+G brings the view back as it was.
+- History is read 100 commits at a time, off the UI thread: the next 100
+  come once the cursor gets within a screenful of the end (its header shows
+  `History (100+)` while there's more). It starts below the unpushed
+  commits, without repeating them; with no upstream on origin it's the
+  whole of HEAD's history. A new commit, pull, push or checkout reads it
+  again from the top; an empty repo has none.
 - F2 on a conflict whose file still has conflict markers asks first, as
   staging marks it resolved.
 - F8: a change in the work tree goes back to what's staged, a staged file
@@ -49,6 +58,9 @@ then **Unpushed**: the commits not on origin yet.
   and F8 do there.
 - The view follows git by itself, and works with the Git status setting off
   too.
+- Its title is the repository's name and branch, `myrepo (master ↑2)`,
+  the branch in bold yellow as on the status row (below too), with
+  `[Git Changes]` at the right end.
 - A click on the path in its title copies the repository's root.
 
 ## Git Fetch, Pull, Commit and Push

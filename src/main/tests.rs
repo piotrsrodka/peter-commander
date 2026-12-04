@@ -1285,6 +1285,13 @@ fn with_the_editor_focused_no_key_reaches_the_list() {
             "{code:?} {modifiers:?}: {what}"
         );
         settle(&mut app);
+        // Ctrl+U swaps the sides, the editor keeping the keys: swapped
+        // back, they're as they were.
+        if code == KeyCode::Char('u') && modifiers == KeyModifiers::CONTROL {
+            assert_ne!(panes_snapshot(&app), before);
+            assert!(app.editor_has_focus());
+            app.swap_panels();
+        }
         assert_eq!(panes_snapshot(&app), before, "{code:?} {modifiers:?}");
         assert!(app.quick_search.is_none() && !app.quick_view);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1812,8 +1819,8 @@ fn pce_on(dir_name: &str, name: &str, text: Option<&str>) -> (App, PathBuf) {
 
 /// Ctrl+U swaps the sides from the list, whatever's typed on the command
 /// line (which stays), the editor beside it going along; with the
-/// editor's keyboard it's the editor's (which has no Ctrl+U), and `pce`
-/// has no sides to swap.
+/// editor's keyboard as well, the editor keeping it and all it holds; not
+/// with the editor full screen, and `pce` has no sides to swap.
 #[test]
 fn ctrl_u_swaps_the_panels_from_the_list_and_the_editor_but_not_in_pce() {
     let (mut app, dir) = app_on_a_file("ctrl_u", "x\n", false);
@@ -1825,18 +1832,39 @@ fn ctrl_u_swaps_the_panels_from_the_list_and_the_editor_but_not_in_pce() {
     assert_eq!(app.left.real_dir(), right_dir.as_path());
     assert_eq!(app.command_line.text(), "ls");
     app.command_line.clear();
-    // The editor in its pane: its keys, nothing swapped; from the list
-    // beside it, swapped, the editor along.
+    // The editor in its pane, with the keyboard: swapped, the editor
+    // keeping the keys, its text, cursor, selection, undo and dirty flag.
     app.run_action(Action::Edit).unwrap();
     assert!(app.editor_has_focus());
-    ctrl(&mut app, 'u');
-    assert_eq!(app.active, app::Side::Right);
-    assert_eq!(app.editor.as_ref().unwrap().to_bytes(), b"x\n");
-    to_the_list(&mut app);
+    typed(&mut app, "y");
+    handle_key(&mut app, KeyCode::Left, KeyModifiers::SHIFT).unwrap();
+    let cursor = app.editor.as_ref().unwrap().cursor();
+    let selection = app.editor.as_ref().unwrap().selection();
+    assert!(selection.is_some());
     ctrl(&mut app, 'u');
     assert_eq!(app.active, app::Side::Left);
     assert_eq!(app.left.real_dir(), dir.as_path());
+    assert!(app.editor_has_focus());
+    let editor = app.editor.as_ref().unwrap();
+    assert_eq!(editor.to_bytes(), b"yx\n");
+    assert_eq!(editor.cursor(), cursor);
+    assert_eq!(editor.selection(), selection);
+    assert!(editor.is_modified());
+    ctrl(&mut app, 'z');
+    assert_eq!(app.editor.as_ref().unwrap().to_bytes(), b"x\n");
+    // From the list beside it, swapped back, the editor along.
+    to_the_list(&mut app);
+    ctrl(&mut app, 'u');
+    assert_eq!(app.active, app::Side::Right);
+    assert_eq!(app.right.real_dir(), dir.as_path());
     assert!(app.editor.is_some() && app.list_focus);
+    // Full screen: nothing to swap.
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::F(4));
+    assert!(app.editor.as_ref().unwrap().full_screen);
+    ctrl(&mut app, 'u');
+    assert_eq!(app.active, app::Side::Right);
+    assert_eq!(app.right.real_dir(), dir.as_path());
     std::fs::remove_dir_all(&dir).unwrap();
 
     let (mut pce, dir) = pce_on("ctrl_u", "a.txt", Some("x\n"));
@@ -3430,6 +3458,60 @@ fn dragging_the_divider_moves_it_and_keeps_it_for_the_next_start() {
 }
 
 #[test]
+fn a_double_click_on_the_divider_puts_it_back_in_the_middle_and_keeps_it() {
+    let config =
+        std::env::temp_dir().join(format!("pc_test_split_reset_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config);
+    std::fs::create_dir_all(&config).unwrap();
+    state::test_dir::set(Some(config.clone()));
+    let (mut app, dir) = app_on_a_long_list("split_reset");
+    app.set_split(700);
+    draw_screen(&mut app);
+    let handle = app.split_handle;
+    let (left_selected, right_selected) = (app.left.selected, app.right.selected);
+    let active = app.active;
+
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    mouse(&mut app, down, handle.x, 5);
+    mouse(&mut app, up, handle.x, 5);
+    assert_eq!(app.split, 700, "one click moves nothing");
+    mouse(&mut app, down, handle.x, 5);
+    assert_eq!(app.split, app::EQUAL_SPLIT);
+    // The rest of the double click moves nothing, picks nothing.
+    mouse(&mut app, drag, handle.x + 3, 5);
+    mouse(&mut app, up, handle.x + 3, 5);
+    assert_eq!(app.split, app::EQUAL_SPLIT);
+    assert_eq!(app.split_drag, None);
+    assert_eq!(
+        (app.left.selected, app.right.selected, app.active),
+        (left_selected, right_selected, active)
+    );
+    let saved = std::fs::read_to_string(config.join("split")).unwrap();
+    assert_eq!(saved.trim(), "500");
+    draw_screen(&mut app);
+    assert_eq!(app.left_pane_area.width, 40);
+
+    // Two presses with a drag between are two drags, not a double click.
+    let handle = app.split_handle;
+    mouse(&mut app, down, handle.x, 5);
+    mouse(&mut app, drag, handle.x + 10, 5);
+    mouse(&mut app, up, handle.x + 10, 5);
+    draw_screen(&mut app);
+    let moved = app.split;
+    assert_ne!(moved, app::EQUAL_SPLIT);
+    let handle = app.split_handle;
+    mouse(&mut app, down, handle.x, 5);
+    mouse(&mut app, up, handle.x, 5);
+    assert_eq!(app.split, moved);
+
+    state::test_dir::set(None);
+    std::fs::remove_dir_all(&config).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_divider_drags_beside_the_editor_without_selecting_text() {
     let (mut app, dir) = editing_beside_a_list("drag_split_editor");
     draw_screen(&mut app);
@@ -4203,5 +4285,503 @@ fn altgr_polish_letters_are_typed_not_alt_shortcuts() {
     assert!(app.menu_open);
     assert_eq!(app.menu_bar()[app.menu_category].title, "Left");
     assert!(app.command_line.text().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The left pane of `app_on_a_long_list` in Brief with Two Columns, drawn;
+/// says how many rows a column has.
+fn two_columns(app: &mut App) -> usize {
+    let left = app::Side::Left;
+    app.run_action(Action::Pane(left, menu::PaneItem::Brief))
+        .unwrap();
+    assert!(app.action_enabled(Action::Pane(left, menu::PaneItem::TwoColumns)));
+    app.run_action(Action::Pane(left, menu::PaneItem::TwoColumns))
+        .unwrap();
+    assert_eq!(
+        app.menu_shortcut(Action::Pane(left, menu::PaneItem::TwoColumns)),
+        Some("[x]")
+    );
+    draw_screen(app);
+    app.pane_hits(left).column_rows().expect("two columns")
+}
+
+/// Where the last frame drew entry `idx` of the left pane in Two
+/// Columns: a cell of its row, in the column it's in.
+fn two_column_cell(app: &App, idx: usize) -> (u16, u16) {
+    let hits = app.pane_hits(app::Side::Left);
+    let split = hits.column_split.unwrap();
+    if let Some(n) = hits.targets.iter().position(|&t| t == Some(idx)) {
+        return (hits.rows.x + 1, hits.rows.y + n as u16);
+    }
+    let n = hits
+        .second_targets
+        .iter()
+        .position(|&t| t == Some(idx))
+        .unwrap_or_else(|| panic!("{idx} not shown"));
+    (split + 2, hits.rows.y + n as u16)
+}
+
+/// Brief in Two Columns: the names down the first column and on down the
+/// second, a line between them, a long name cut with `…`; Full and the
+/// tree keep one column, and the switch is greyed there.
+#[test]
+fn two_columns_lay_brief_out_down_the_first_column_then_the_second() {
+    let (mut app, dir) = app_on_a_long_list("two_columns_layout");
+    let long = "a_name_much_longer_than_a_column_is_wide.txt";
+    std::fs::write(dir.join(long), "").unwrap();
+    app.left.reload().unwrap();
+    let left = app::Side::Left;
+    let two = Action::Pane(left, menu::PaneItem::TwoColumns);
+    // Greyed in Full, and nothing changes there.
+    assert!(!app.action_enabled(two));
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).column_split, None);
+
+    let rows = two_columns(&mut app);
+    let terminal = draw_screen(&mut app);
+    let hits = app.pane_hits(left).clone();
+    let split = hits.column_split.unwrap();
+    assert_eq!(hits.targets[0], Some(0));
+    assert_eq!(hits.second_targets[0], Some(rows));
+    assert_eq!(hits.wheel_step, rows);
+    // A Name header over each column, either one sorting.
+    assert_eq!(hits.headers.len(), 2);
+    assert!(hits.headers[1].0.x > split);
+    assert!(
+        hits.headers
+            .iter()
+            .all(|&(_, key)| key == pane::SortKey::Name)
+    );
+    let buf = terminal.backend().buffer();
+    let row_text = |y: u16, from: u16, to: u16| -> String {
+        (from..to)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    };
+    for y in hits.rows.y..hits.rows.bottom() {
+        assert_eq!(buf[(split, y)].symbol(), "│");
+    }
+    let second = &app.left.entries[rows].name;
+    assert!(row_text(hits.rows.y, split + 1, hits.rows.right()).starts_with(second.as_str()));
+    let first = row_text(hits.rows.y, hits.rows.x, split);
+    assert!(first.starts_with(".."), "{first}");
+    // The long name, cut to its column.
+    let idx = entry_index(&app.left, long);
+    let (x, y) = two_column_cell(&app, idx);
+    let (from, to) = if x > split {
+        (split + 1, hits.rows.right())
+    } else {
+        (hits.rows.x, split)
+    };
+    let text = row_text(y, from, to);
+    assert!(text.starts_with("a_name_much"), "{text}");
+    assert!(text.trim_end().ends_with('…'), "{text}");
+    assert_eq!(text.chars().count(), usize::from(to - from));
+
+    // The tree keeps one column, and greys the switch.
+    app.run_action(Action::Pane(left, menu::PaneItem::Tree))
+        .unwrap();
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).column_split, None);
+    assert!(!app.action_enabled(two));
+    app.run_action(Action::Pane(left, menu::PaneItem::Tree))
+        .unwrap();
+    draw_screen(&mut app);
+    assert!(app.pane_hits(left).column_split.is_some());
+    // So does Full, the switch kept for Brief.
+    app.run_action(Action::Pane(left, menu::PaneItem::Full))
+        .unwrap();
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).column_split, None);
+    assert!(app.left.view.two_columns);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In Two Columns ↑/↓ go through the list in order, from the bottom of
+/// one column to the top of the next; ←/→ to the same row of the column
+/// beside (the end of the list if it's shorter); PgUp/PgDn a page of both
+/// columns; the list scrolls a column at a time.
+#[test]
+fn two_columns_keys_move_down_the_columns_and_across_them() {
+    let (mut app, dir) = app_on_a_long_list("two_columns_keys");
+    let left = app::Side::Left;
+    let rows = two_columns(&mut app);
+    let count = app.left.entries.len();
+    assert!(count > 2 * rows, "a list longer than both columns");
+    press(&mut app, KeyCode::Home);
+    for _ in 0..rows {
+        press(&mut app, KeyCode::Down);
+    }
+    draw_screen(&mut app);
+    assert_eq!(app.left.selected, rows);
+    assert_eq!(app.pane_hits(left).second_targets[0], Some(rows));
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.left.selected, rows - 1);
+    // Across: the same row of the next column, and back.
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.left.selected, 1 + rows);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.left.selected, 1);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.left.selected, 0);
+    // Into the third column: the view moves on by one column.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    draw_screen(&mut app);
+    let expected = (1 + 2 * rows).min(count - 1);
+    assert_eq!(app.left.selected, expected);
+    assert_eq!(app.pane_hits(left).offset, rows);
+    assert_eq!(app.pane_hits(left).second_targets[0], Some(2 * rows));
+    // Past the end: the last entry.
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.left.selected, count - 1);
+    // A page is both columns.
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    assert_eq!(app.pane_hits(left).offset, 0);
+    press(&mut app, KeyCode::PageDown);
+    assert_eq!(app.left.selected, 2 * rows);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.left.selected, 0);
+    // End: the last column at the right, a whole column's step from the top.
+    press(&mut app, KeyCode::End);
+    draw_screen(&mut app);
+    let hits = app.pane_hits(left);
+    assert_eq!(hits.offset % rows, 0);
+    assert_eq!(hits.offset, hits.max_offset);
+    assert_eq!(hits.max_offset, (count.div_ceil(rows) - 2) * rows);
+    assert!(shows_two(&app, count - 1));
+    // The command line's own ←/→ while something's typed there.
+    typed(&mut app, "ab");
+    let before = app.left.selected;
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.left.selected, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whether the last frame shows entry `idx` of the left pane, in either
+/// column.
+fn shows_two(app: &App, idx: usize) -> bool {
+    let hits = app.pane_hits(app::Side::Left);
+    hits.targets.contains(&Some(idx)) || hits.second_targets.contains(&Some(idx))
+}
+
+/// The mouse in Two Columns: a click, a double click, a right click and
+/// the wheel go by the column the pointer is in; the line between them
+/// is no row.
+#[test]
+fn two_columns_clicks_and_the_wheel_go_by_the_column() {
+    let (mut app, dir) = app_on_a_long_list("two_columns_mouse");
+    let left = app::Side::Left;
+    let rows = two_columns(&mut app);
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    // A file in the second column.
+    let idx = rows + 2;
+    let (x, y) = two_column_cell(&app, idx);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, y);
+    assert!(app.left.marked.contains(&app.left.entries[idx].name));
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(app.left.selected, idx);
+    // The same row of the first column.
+    let (x1, _) = two_column_cell(&app, 2);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x1, y);
+    assert_eq!(app.left.selected, 2);
+    // The line between: nothing.
+    let split = app.pane_hits(left).column_split.unwrap();
+    app.last_click = None;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), split, y);
+    assert_eq!(app.left.selected, 2);
+    // The wheel: a column a notch, to the end and back.
+    let (offset, max) = wheel_pane(&mut app, left, true);
+    assert_eq!(offset, rows.min(max));
+    let (offset, _) = wheel_pane(&mut app, left, true);
+    assert_eq!(offset, max);
+    // A click after the wheel picks the entry shown there.
+    let idx = app.pane_hits(left).second_targets[0].unwrap();
+    let (x, y) = two_column_cell(&app, idx);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(app.left.selected, idx);
+    assert_eq!(
+        wheel_pane(&mut app, left, false).0,
+        max.saturating_sub(rows)
+    );
+    // A double click on a file shown in the second column edits it.
+    press(&mut app, KeyCode::Home);
+    draw_screen(&mut app);
+    let idx = app.pane_hits(left).second_targets[1].unwrap();
+    let name = app.left.entries[idx].name.clone();
+    let (x, y) = two_column_cell(&app, idx);
+    app.last_click = None;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    let editor = app.editor.as_ref().expect("editing");
+    assert!(editor.path.ends_with(&name));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn mouse_with(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16), mods: KeyModifiers) {
+    let event = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: mods,
+    };
+    handle_mouse(app, event).unwrap();
+}
+
+/// Where the last frame drew `c` on row `y` of the quick view's text.
+fn preview_cell_of(
+    terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+    app: &App,
+    y: u16,
+    c: &str,
+) -> (u16, u16) {
+    let area = app.preview_text_area;
+    let buf = terminal.backend().buffer();
+    let x = (area.x..area.right())
+        .find(|&x| buf[(x, area.y + y)].symbol() == c)
+        .unwrap_or_else(|| panic!("{c} not on row {y}"));
+    (x, area.y + y)
+}
+
+/// A drag in the quick view's text selects from the press to the
+/// pointer, in the text's own places: past the line numbers, through a
+/// tab, along wrapped rows; the numbers and the drag past the edge never
+/// add anything of their own. The selection is drawn as the editor's.
+#[test]
+fn a_drag_in_the_quick_view_selects_text_past_numbers_tabs_and_wrapping() {
+    let long: String = (0..60).map(|n| char::from(b'a' + (n % 26) as u8)).collect();
+    let text = format!("alpha beta\n\tTab here\n{long}\nlast\n");
+    let (mut app, dir) = previewing("preview_drag", &text);
+    app.line_numbers = true;
+    let terminal = draw_screen(&mut app);
+    let area = app.preview_text_area;
+    assert!(area.width > 0 && area.height > 0);
+    assert!(app.preview_gutter > 0);
+    let left = app.right_pane_area;
+    assert!(area.x > left.x + 1, "right of the numbers");
+    // Press on `beta`'s b, drag to the tab line's `T`.
+    let b = preview_cell_of(&terminal, &app, 0, "b");
+    let t = preview_cell_of(&terminal, &app, 1, "T");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), b.0, b.1);
+    assert!(app.preview_focus);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), t.0, t.1);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), t.0, t.1);
+    assert_eq!(
+        preview_selection(&app),
+        Some((editor::Pos::new(0, 6), editor::Pos::new(1, 1)))
+    );
+    // Drawn in the editor's selection colours.
+    let terminal = draw_screen(&mut app);
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[b].bg, ui::SELECTION_BG);
+    assert_ne!(buf[(area.x, area.y)].bg, ui::SELECTION_BG);
+    // A drag on over the numbers stops at the text's left edge.
+    app.preview_last_click = None;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), b.0, b.1);
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x - 2,
+        b.1 + 1,
+    );
+    assert_eq!(
+        preview_selection(&app),
+        Some((editor::Pos::new(0, 6), editor::Pos::new(1, 0)))
+    );
+    // A press on the numbers selects nothing, nor does a drag from there.
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        area.x - 2,
+        b.1 + 1,
+    );
+    let before = preview_selection(&app);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x - 2,
+        b.1,
+    );
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), t.0, t.1);
+    assert_eq!(preview_selection(&app), before);
+
+    // Wrapped: the long line's second row goes on from where the first
+    // stopped.
+    app.wrap_lines = true;
+    let terminal = draw_screen(&mut app);
+    let area = app.preview_text_area;
+    let wrap = editor::wrap_width_for(usize::from(area.width));
+    let starts = editor::LineLayout::new(&long, Some(wrap)).starts;
+    assert!(starts.len() > 1, "the long line wraps");
+    let buf = terminal.backend().buffer();
+    // Rows: alpha, the tab line, then the long line's.
+    let second_row = area.y + 3;
+    let first_char = buf[(area.x, second_row)].symbol().to_string();
+    assert_eq!(first_char, long[starts[1]..starts[1] + 1]);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        area.x,
+        area.y + 2,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 3,
+        second_row,
+    );
+    assert_eq!(
+        preview_selection(&app),
+        Some((editor::Pos::new(2, 0), editor::Pos::new(2, starts[1] + 3)))
+    );
+    // Below the text: up to its end.
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        area.x + 3,
+        area.bottom() - 1,
+    );
+    assert_eq!(
+        preview_selection(&app).map(|(_, end)| end),
+        Some(editor::Pos::new(3, 4))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Ctrl+A, Ctrl+C in the quick view copies what the editor would: the last
+/// line break only if the file has one, and never for a big file's start
+/// (what's past the read limit isn't the file's end).
+#[test]
+fn the_quick_view_copies_the_last_line_break_as_the_editor_does() {
+    let copy_all = |name: &str, text: &str| {
+        let (mut app, dir) = previewing(name, text);
+        ctrl(&mut app, 'a');
+        ctrl(&mut app, 'c');
+        let copied = app.clipboard.paste();
+        let flash = app.flash.as_ref().unwrap().0.clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (copied, flash)
+    };
+    assert_eq!(
+        copy_all("preview_nl_one", "one\n"),
+        ("one\n".to_string(), "Copied 1 line".to_string())
+    );
+    assert_eq!(
+        copy_all("preview_nl_none", "one\ntwo"),
+        ("one\ntwo".to_string(), "Copied 2 lines".to_string())
+    );
+    assert_eq!(
+        copy_all("preview_nl_crlf", "one\r\ntwo\r\n").0,
+        "one\ntwo\n"
+    );
+    // Eight bytes a line: the read limit ends right after a line break,
+    // which isn't the file's end.
+    assert_eq!(preview::PREVIEW_READ_LIMIT % 8, 0);
+    let big = "1234567\n".repeat(preview::PREVIEW_READ_LIMIT / 8 + 10);
+    let (copied, _) = copy_all("preview_nl_big", &big);
+    assert_eq!(copied.len(), preview::PREVIEW_READ_LIMIT - 1);
+    assert!(!copied.ends_with('\n'), "a cut text has no end of its own");
+    // Not to the end: as it is.
+    let (mut app, dir) = previewing("preview_nl_part", "one\ntwo\n");
+    ctrl(&mut app, 'a');
+    let find = app.preview_find.as_mut().unwrap();
+    find.text.select_to(editor::Pos::new(1, 2), true);
+    ctrl(&mut app, 'c');
+    assert_eq!(app.clipboard.paste(), "one\ntw");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A double click selects a word, Shift+click stretches the selection, a
+/// plain click and Esc let go of it, Ctrl+A takes all the text; Ctrl+C
+/// copies it as the editor does, with a flash saying how much. F3 stays
+/// Hex/Text with a selection made by hand.
+#[test]
+fn the_quick_view_selects_words_and_all_and_copies_with_a_flash() {
+    let (mut app, dir) = previewing("preview_copy", "alpha beta_gamma, delta\nsecond line\n");
+    let terminal = draw_screen(&mut app);
+    // Nothing selected yet.
+    ctrl(&mut app, 'c');
+    assert_eq!(app.flash.as_ref().unwrap().0, "Nothing selected");
+    assert_eq!(app.clipboard.paste(), "");
+    let g = preview_cell_of(&terminal, &app, 0, "g");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), g.0, g.1);
+    assert_eq!(preview_selection(&app), None, "a click selects nothing");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), g.0, g.1);
+    assert_eq!(
+        preview_selection(&app),
+        Some((editor::Pos::new(0, 6), editor::Pos::new(0, 16)))
+    );
+    ctrl(&mut app, 'c');
+    assert_eq!(app.clipboard.paste(), "beta_gamma");
+    assert_eq!(app.flash.as_ref().unwrap().0, "Copied 10 chars");
+    assert!(!app.preview_f3_finds_next());
+    // Shift+click on the second line stretches it there.
+    let s = preview_cell_of(&terminal, &app, 1, "s");
+    mouse_with(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        (s.0 + 3, s.1),
+        KeyModifiers::SHIFT,
+    );
+    assert_eq!(
+        preview_selection(&app),
+        Some((editor::Pos::new(0, 6), editor::Pos::new(1, 3)))
+    );
+    ctrl(&mut app, 'c');
+    assert_eq!(app.clipboard.paste(), "beta_gamma, delta\nsec");
+    assert_eq!(app.flash.as_ref().unwrap().0, "Copied 2 lines");
+    // Kept while scrolling; Esc lets go of it, the quick view staying.
+    press(&mut app, KeyCode::Down);
+    assert!(preview_selection(&app).is_some());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(preview_selection(&app), None);
+    assert!(app.quick_view);
+    // Ctrl+A: all of it, the last line break too, as the editor copies it.
+    ctrl(&mut app, 'a');
+    ctrl(&mut app, 'c');
+    assert_eq!(
+        app.clipboard.paste(),
+        "alpha beta_gamma, delta\nsecond line\n"
+    );
+    assert_eq!(app.flash.as_ref().unwrap().0, "Copied 2 lines");
+    assert_eq!(app.command_line.text(), "", "nothing typed");
+    // After a search F3 is Find Next while its match is selected; a
+    // selection made by hand leaves F3 as Hex.
+    ctrl(&mut app, 'f');
+    typed(&mut app, "delta");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.preview_f3_finds_next());
+    ctrl(&mut app, 'a');
+    assert!(!app.preview_f3_finds_next());
+    press(&mut app, KeyCode::F(3));
+    assert!(app.preview_shows_hex());
+    // A plain click lets go of a selection.
+    press(&mut app, KeyCode::F(3));
+    draw_screen(&mut app);
+    ctrl(&mut app, 'a');
+    assert!(preview_selection(&app).is_some());
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), g.0, g.1);
+    assert_eq!(preview_selection(&app), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The editor's Ctrl+C says how much it copied, as the quick view's does.
+#[test]
+fn the_editors_copy_flashes_how_much() {
+    let (mut app, dir) = app_on_a_file("editor_copy_flash", "abcdef\nsecond\n", true);
+    for _ in 0..3 {
+        handle_key(&mut app, KeyCode::Right, KeyModifiers::SHIFT).unwrap();
+    }
+    ctrl(&mut app, 'c');
+    assert_eq!(app.clipboard.paste(), "abc");
+    assert_eq!(app.flash.as_ref().unwrap().0, "Copied 3 chars");
+    handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT).unwrap();
+    ctrl(&mut app, 'c');
+    assert_eq!(app.flash.as_ref().unwrap().0, "Copied 2 lines");
     std::fs::remove_dir_all(&dir).unwrap();
 }

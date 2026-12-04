@@ -25,9 +25,9 @@ no Python, no plugins to set up.
 ## Highlights
 
 - **Norton Commander look and keys:** two panes, F-key bar, menus; Omarchy theme or classic blue.
-- **Quick view (F3):** syntax colours for 68 languages, NC-style hex, images, diffs.
+- **Quick view (F3):** syntax colours for 68 languages, NC-style hex, images, diffs; select and copy text with the mouse.
 - **Built-in editor (F4)** with Notepad keys and bracket matching; alone as `pce`, a fine `$EDITOR`.
-- **Git Changes (Ctrl+G):** stage with F2, discard with F8, readable coloured diffs, unpushed commits.
+- **Git Changes (Ctrl+G):** stage with F2, discard with F8, readable coloured diffs, unpushed commits, history.
 - **Git Fetch, Pull, Commit and Push** in the Command menu: in the background, pull fast-forward only, commit what's staged.
 - **Git status in the listing:** changed files lettered, ignored ones dimmed, branch with ahead/behind.
 - **Tree view** in either pane; copy, move and delete work on nested files.
@@ -103,7 +103,7 @@ All packages include `pce`. Details: [docs/install.md](https://github.com/piotrs
 | Ctrl+G | Git Changes |
 | Ctrl+O | Show the terminal and the last command's output |
 | Ctrl+U | Swap the left and right panels |
-| Alt+L / Alt+R | Left / Right pane menu: Full, Brief, Tree, columns, sort |
+| Alt+L / Alt+R | Left / Right pane menu: Full, Brief, Two Columns, Tree, columns, sort |
 | Typing | Goes to the command line; Enter runs it |
 
 ## Documentation

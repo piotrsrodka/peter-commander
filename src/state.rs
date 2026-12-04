@@ -90,11 +90,13 @@ fn views_file() -> Option<PathBuf> {
 }
 
 /// The left and right panes' views (Left/Right menus) from last session,
-/// one `mode size date time [tree]` line each (e.g. `full true true false
-/// tree`), in a file of its own: `settings` holds only on/off switches.
-/// In Brief the flags are the columns Full brings back. A line without
-/// the last word (from before the tree) is a flat listing. `None` if
-/// missing or unreadable.
+/// one `mode size date time [tree [columns]]` line each (e.g. `full true
+/// true false tree one`), in a file of its own: `settings` holds only
+/// on/off switches. In Brief the flags are the columns Full brings back;
+/// `columns` is Two Columns, `one` or `two`. A line without the last words
+/// (from before the tree, or before Two Columns) is a flat listing in one
+/// column; an older pc reading the new file just ignores the last word.
+/// `None` if missing or unreadable.
 pub fn load_views() -> Option<(PaneView, PaneView)> {
     parse_views(&fs::read_to_string(views_file()?).ok()?)
 }
@@ -114,6 +116,11 @@ fn parse_views(contents: &str) -> Option<(PaneView, PaneView)> {
             Some("tree") => true,
             Some(_) => return None,
         };
+        let two_columns = match words.next() {
+            None | Some("one") => false,
+            Some("two") => true,
+            Some(_) => return None,
+        };
         Some(
             PaneView {
                 brief,
@@ -121,6 +128,7 @@ fn parse_views(contents: &str) -> Option<(PaneView, PaneView)> {
                 date,
                 time,
                 tree,
+                two_columns,
             }
             .normalized(),
         )
@@ -141,12 +149,13 @@ pub fn save_views(left: PaneView, right: PaneView) {
 fn format_views(left: PaneView, right: PaneView) -> String {
     let line = |view: PaneView| {
         format!(
-            "{} {} {} {} {}\n",
+            "{} {} {} {} {} {}\n",
             if view.brief { "brief" } else { "full" },
             view.size,
             view.date,
             view.time,
-            if view.tree { "tree" } else { "flat" }
+            if view.tree { "tree" } else { "flat" },
+            if view.two_columns { "two" } else { "one" }
         )
     };
     format!("{}{}", line(left), line(right))
@@ -296,6 +305,7 @@ mod tests {
     fn round_trips_views_and_rejects_garbage() {
         let left = PaneView {
             brief: true,
+            two_columns: true,
             ..PaneView::default()
         };
         let right = PaneView {
@@ -306,7 +316,7 @@ mod tests {
         let text = format_views(left, right);
         assert_eq!(
             text,
-            "brief true true true flat\nfull true false true tree\n"
+            "brief true true true flat two\nfull true false true tree one\n"
         );
         assert_eq!(parse_views(&text), Some((left, right)));
         assert_eq!(
@@ -319,6 +329,19 @@ mod tests {
             None
         );
         assert_eq!(parse_views("full true true\nfull true true true\n"), None);
+        assert_eq!(
+            parse_views("brief true true true flat three\nfull true true true\n"),
+            None
+        );
+    }
+
+    /// A file from before Two Columns (five words a line) is one column.
+    #[test]
+    fn loads_views_saved_before_two_columns_as_one_column() {
+        let (left, right) =
+            parse_views("brief true true true flat\nfull true true true tree\n").unwrap();
+        assert!(left.brief && !left.two_columns);
+        assert!(right.tree && !right.two_columns);
     }
 
     #[test]

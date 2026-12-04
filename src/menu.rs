@@ -9,6 +9,10 @@ pub enum PaneItem {
     Full,
     /// Names only, in one column: Full with no column.
     Brief,
+    /// Brief's names in two columns, down the first and on down the
+    /// second, as in Norton Commander; a switch, greyed in Full and in the
+    /// tree, which keep one column.
+    TwoColumns,
     /// The directories' contents listed below them, opened with →, along
     /// with Full or Brief.
     Tree,
@@ -28,6 +32,7 @@ impl PaneItem {
         match self {
             PaneItem::Full => "Full",
             PaneItem::Brief => "Brief",
+            PaneItem::TwoColumns => "Two Columns",
             PaneItem::Tree => "Tree",
             PaneItem::Size => "Size",
             PaneItem::Date => "Date",
@@ -243,9 +248,12 @@ const FILE: MenuCategory = MenuCategory {
 
 const COMMAND: MenuCategory = MenuCategory {
     title: "Command",
+    // The ones most reached for first: Swap Panels, Quick Search, Open
+    // Editor.
     items: &[
-        Action::OpenEditor,
+        Action::SwapPanels,
         Action::QuickSearch,
+        Action::OpenEditor,
         Action::Separator,
         Action::GitChanges,
         Action::GitFetch,
@@ -254,7 +262,6 @@ const COMMAND: MenuCategory = MenuCategory {
         Action::GitPush,
         Action::Separator,
         Action::ShowTerminal,
-        Action::SwapPanels,
         Action::ShowLogs,
         Action::ShowProgress,
         Action::Separator,
@@ -264,12 +271,13 @@ const COMMAND: MenuCategory = MenuCategory {
 };
 
 /// Left and Right, as in Norton Commander: how that pane lists its
-/// entries (Full or Brief, Full's columns, Tree), its sort and Re-read —
-/// for that pane, whichever one is active.
-const fn pane_items(side: Side) -> [Action; 14] {
+/// entries (Full or Brief, Brief in Two Columns, Full's columns, Tree),
+/// its sort and Re-read — for that pane, whichever one is active.
+const fn pane_items(side: Side) -> [Action; 15] {
     [
         Action::Pane(side, PaneItem::Full),
         Action::Pane(side, PaneItem::Brief),
+        Action::Pane(side, PaneItem::TwoColumns),
         Action::Pane(side, PaneItem::Tree),
         Action::Separator,
         Action::Pane(side, PaneItem::Size),
@@ -285,8 +293,8 @@ const fn pane_items(side: Side) -> [Action; 14] {
     ]
 }
 
-const LEFT_ITEMS: [Action; 14] = pane_items(Side::Left);
-const RIGHT_ITEMS: [Action; 14] = pane_items(Side::Right);
+const LEFT_ITEMS: [Action; 15] = pane_items(Side::Left);
+const RIGHT_ITEMS: [Action; 15] = pane_items(Side::Right);
 
 const LEFT: MenuCategory = MenuCategory {
     title: "Left",
@@ -522,6 +530,7 @@ mod tests {
             [
                 "Full",
                 "Brief",
+                "Two Columns",
                 "Tree",
                 "",
                 "Size",
@@ -534,6 +543,33 @@ mod tests {
                 "Size",
                 "",
                 "Re-read"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_command_menu_starts_with_swap_quick_search_and_the_editor() {
+        let command = MENU_BAR.iter().find(|c| c.title == "Command").unwrap();
+        let labels: Vec<&str> = command.items.iter().map(Action::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Swap Panels",
+                "Quick Search",
+                "Open Editor",
+                "",
+                "Git Changes",
+                "Git Fetch",
+                "Git Pull",
+                "Git Commit",
+                "Git Push",
+                "",
+                "Show Terminal",
+                "Show Logs",
+                "Show Progress",
+                "",
+                "About",
+                "Quit"
             ]
         );
     }

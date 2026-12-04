@@ -13,7 +13,7 @@ use ratatui::widgets::ListState;
 use crate::archive::{Archive, Background, Format};
 use crate::bulk_rename::{self, Plan};
 use crate::clipboard::Clipboard;
-use crate::editor::{self, Command as EditorCommand, Editor};
+use crate::editor::{self, Command as EditorCommand, Editor, Pos};
 use crate::fs_ops;
 use crate::git_diff;
 use crate::git_remote;
@@ -131,7 +131,13 @@ pub const WHEEL_LINES: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct PaneHits {
     pub rows: Rect,
+    /// In Two Columns, the first column's (left of `column_split`).
     pub targets: Vec<Option<usize>>,
+    /// In Two Columns (see `Pane::wants_two_columns`): the separator's
+    /// x, and what each row of the second column, right of it, puts the
+    /// cursor on. `None` and empty with one column.
+    pub column_split: Option<u16>,
+    pub second_targets: Vec<Option<usize>>,
     /// Each column header and what a click on it sorts by: Name's is the
     /// type's while the pane is sorted by type.
     pub headers: Vec<(Rect, SortKey)>,
@@ -141,18 +147,33 @@ pub struct PaneHits {
     /// wheel scrolls from and how far (see `App::wheel_pane`).
     pub offset: usize,
     pub max_offset: usize,
+    /// How far one notch of the wheel scrolls: `WHEEL_LINES` rows, or in
+    /// Two Columns a whole column.
+    pub wheel_step: usize,
 }
 
 impl PaneHits {
-    /// What a click at `pos` lands on among the rows.
+    /// What a click at `pos` lands on among the rows (in Two Columns, in
+    /// the column it's in; the separator between them is none).
     pub fn row_at(&self, pos: ratatui::layout::Position) -> Option<usize> {
         if !self.rows.contains(pos) {
             return None;
         }
-        self.targets
+        let targets = match self.column_split {
+            Some(split) if pos.x == split => return None,
+            Some(split) if pos.x > split => &self.second_targets,
+            _ => &self.targets,
+        };
+        targets
             .get(usize::from(pos.y - self.rows.y))
             .copied()
             .flatten()
+    }
+
+    /// Rows a column has, while the pane shows Two Columns.
+    pub fn column_rows(&self) -> Option<usize> {
+        self.column_split
+            .map(|_| usize::from(self.rows.height).max(1))
     }
 }
 
@@ -570,6 +591,21 @@ fn without_dots(path: &Path) -> PathBuf {
     out
 }
 
+/// What a flash says of a copy from `start` to `end` (`text`): the lines
+/// it spans (a last one only begun at its start doesn't count), or within
+/// one line, its characters.
+pub fn copied_note(start: Pos, end: Pos, text: &str) -> String {
+    let plural = |count: usize, what: &str| {
+        let s = if count == 1 { "" } else { "s" };
+        format!("Copied {count} {what}{s}")
+    };
+    if start.line == end.line {
+        return plural(text.chars().count(), "char");
+    }
+    let lines = end.line - start.line + usize::from(end.col > 0);
+    plural(lines, "line")
+}
+
 /// The F1 page about the built-in editor, which F1 opens straight onto from
 /// the editor: an index into `ui::HELP_PAGES` (which checks that it is).
 pub const EDITOR_HELP_PAGE: usize = 2;
@@ -588,6 +624,12 @@ pub struct PreviewFind {
     /// The text it searches, as the preview had it: a file that changes
     /// under the quick view gets a fresh find (see `refresh_from_disk`).
     source: std::sync::Arc<Vec<String>>,
+    /// The selection was made with the mouse or Ctrl+A, not by a find:
+    /// plain F3 stays Hex/Text then (see `preview_f3_finds_next`).
+    pub by_hand: bool,
+    /// The previewed text ends with a line break `source` doesn't keep
+    /// (never a cut one's): Ctrl+C of a selection to the end adds it.
+    ends_with_newline: bool,
 }
 
 /// What the quick view is of: a path, and in the Changes view the group its
@@ -906,6 +948,14 @@ pub struct App {
     /// side's right border the press was (0 on it, 1 on the right side's
     /// left one), so the divider doesn't jump a cell when the drag starts.
     pub split_drag: Option<u16>,
+    /// The last press on the divider that took hold of it: when, and on
+    /// which column, for a second one there soon after (a double click)
+    /// to put it back in the middle. A drag in between forgets it.
+    pub split_last_press: Option<(Instant, u16)>,
+    /// After a double click on the divider put it back in the middle,
+    /// until the button's let go: the drag and release that follow are
+    /// the divider's, and move nothing.
+    pub split_reset_held: bool,
     /// Clickable regions of the last drawn F-key bar: each tile's screen
     /// area paired with the action pressing that F-key would run (`None`
     /// for F9, which opens the menu instead of running an action).
@@ -949,6 +999,15 @@ pub struct App {
     /// drawn, for a click to copy it (empty while they aren't shown).
     pub preview_title: Rect,
     pub editor_title: Rect,
+    /// Where the quick view's text went in the last frame — its cells
+    /// only, not the line numbers, the find bar or the status bar — for
+    /// the mouse to select in; empty unless it shows a text file.
+    pub preview_text_area: Rect,
+    /// A press in the quick view's text began a selection a drag goes on
+    /// with, till the button's let go.
+    pub preview_selecting: bool,
+    /// The last press there, and where, for a double click on a word.
+    pub preview_last_click: Option<(Instant, ratatui::layout::Position)>,
     /// `pce`: the editor is all there is (see `App::editor_only`). The
     /// one mark of that mode; what differs in it asks this.
     pub editor_only: bool,
@@ -1182,6 +1241,8 @@ impl App {
             },
             split_handle: Rect::default(),
             split_drag: None,
+            split_last_press: None,
+            split_reset_held: false,
             fn_key_tiles: Vec::new(),
             menu_bar_tiles: Vec::new(),
             menu_item_tiles: Vec::new(),
@@ -1196,6 +1257,9 @@ impl App {
             flash_at_top: false,
             menu_bar_free: Rect::default(),
             preview_title: Rect::default(),
+            preview_text_area: Rect::default(),
+            preview_selecting: false,
+            preview_last_click: None,
             editor_title: Rect::default(),
             editor_only,
             damaged_file: None,
@@ -1380,12 +1444,13 @@ impl App {
             return;
         }
         let (offset, max_offset) = (hits.offset, hits.max_offset);
+        let step = hits.wheel_step.max(1);
         let pane = self.pane_mut(side);
         let top = pane.wheel_top.unwrap_or(offset).min(max_offset);
         pane.wheel_top = Some(if down {
-            (top + WHEEL_LINES).min(max_offset)
+            (top + step).min(max_offset)
         } else {
-            top.saturating_sub(WHEEL_LINES)
+            top.saturating_sub(step)
         });
     }
 
@@ -1544,6 +1609,11 @@ impl App {
             Action::SwapPanels => self.can_swap_panels(),
             // An archive is always listed flat.
             Action::Pane(side, PaneItem::Tree) => !self.pane_ref(side).in_archive(),
+            // Only Brief has columns of names; the tree keeps one.
+            Action::Pane(side, PaneItem::TwoColumns) => {
+                let pane = self.pane_ref(side);
+                pane.view.brief && !pane.tree_active()
+            }
             Action::Pane(..) => true,
             Action::Separator => false,
             Action::Save
@@ -1607,6 +1677,7 @@ impl App {
         }
         self.last_click = None;
         self.split_drag = None;
+        self.split_last_press = None;
         let mirrored = if self.split == EQUAL_SPLIT {
             EQUAL_SPLIT
         } else {
@@ -1919,7 +1990,7 @@ impl App {
                 || self
                     .preview_find
                     .as_ref()
-                    .is_some_and(|find| find.text.selection().is_some()))
+                    .is_some_and(|find| !find.by_hand && find.text.selection().is_some()))
     }
 
     pub fn scroll_preview_up(&mut self) {
@@ -2161,6 +2232,8 @@ impl App {
             text,
             truncated,
             source: std::sync::Arc::clone(&lines.lines),
+            by_hand: false,
+            ends_with_newline: lines.ends_with_newline && !truncated,
         });
         true
     }
@@ -2244,6 +2317,169 @@ impl App {
         true
     }
 
+    /// Where in the quick view's text the cell at `pos` is, held to the
+    /// text's cells (a drag past them selects up to their edge): through
+    /// the scroll, sideways too, and the wrapped rows, as drawn.
+    pub fn preview_pos_at(&self, pos: ratatui::layout::Position) -> Option<Pos> {
+        let area = self.preview_text_area;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let x = usize::from(pos.x.clamp(area.x, area.right() - 1) - area.x);
+        let y = usize::from(pos.y.clamp(area.y, area.bottom() - 1) - area.y);
+        let content = preview::build_preview(self.active_pane_ref());
+        let preview::PreviewContent::Text(lines) = &content else {
+            return None;
+        };
+        let lines: &[String] = lines;
+        let row = self.preview_scroll + y;
+        let wrap = self
+            .wrap_lines
+            .then(|| crate::editor::wrap_width_for(usize::from(area.width)));
+        let (line, sub, x) = match wrap {
+            None => (row, 0, x + self.preview_scroll_x),
+            Some(_) => {
+                let mut seen = 0;
+                let mut found = (lines.len(), 0);
+                for (idx, line) in lines.iter().enumerate() {
+                    let count = crate::editor::LineLayout::new(line, wrap).starts.len();
+                    if seen + count > row {
+                        found = (idx, row - seen);
+                        break;
+                    }
+                    seen += count;
+                }
+                (found.0, found.1, x)
+            }
+        };
+        // Below the last line: the end of the text.
+        let Some(text) = lines.get(line) else {
+            let last = lines.len().saturating_sub(1);
+            let len = lines.get(last).map_or(0, |line| line.chars().count());
+            return Some(Pos::new(last, len));
+        };
+        let layout = crate::editor::LineLayout::new(text, wrap);
+        Some(Pos::new(line, layout.col_at(sub, x)))
+    }
+
+    /// A press of the left button on the quick view's text: a selection
+    /// starts there (the one there was goes) — or with `extend` (Shift)
+    /// it stretches to there; with `word` (a double click), the word
+    /// there is selected. Returns whether it was on text to select in.
+    pub fn preview_press(
+        &mut self,
+        pos: ratatui::layout::Position,
+        extend: bool,
+        word: bool,
+    ) -> bool {
+        let Some(at) = self.preview_pos_at(pos) else {
+            return false;
+        };
+        if !self.ensure_preview_find() {
+            return false;
+        }
+        let Some(find) = &mut self.preview_find else {
+            return false;
+        };
+        // As in the editor: with the find bar open the mouse selects
+        // nothing (the match is the selection there).
+        if find.text.find.is_some() {
+            return true;
+        }
+        if word {
+            let (start, end) = find.text.word_at(at);
+            find.text.select_between(start, end);
+        } else {
+            find.text.select_to(at, extend);
+        }
+        find.by_hand = true;
+        self.preview_selecting = !word;
+        true
+    }
+
+    /// A drag after a press on the quick view's text: the selection
+    /// stretches to the cell under the pointer.
+    pub fn preview_drag(&mut self, pos: ratatui::layout::Position) {
+        if !self.preview_selecting {
+            return;
+        }
+        let Some(at) = self.preview_pos_at(pos) else {
+            return;
+        };
+        if let Some(find) = &mut self.preview_find
+            && find.text.find.is_none()
+        {
+            find.text.select_to(at, true);
+            find.by_hand = true;
+        }
+    }
+
+    /// Ctrl+A with the quick view's keyboard: all its text selected (what
+    /// it loaded of a big file). Returns whether it shows text.
+    pub fn preview_select_all(&mut self) -> bool {
+        if !self.ensure_preview_find() {
+            return false;
+        }
+        if let Some(find) = &mut self.preview_find
+            && find.text.find.is_none()
+        {
+            find.text.apply(EditorCommand::SelectAll);
+            find.by_hand = true;
+        }
+        true
+    }
+
+    /// Ctrl+C with the quick view's keyboard: what's selected in its text
+    /// to the clipboard, as the editor's Ctrl+C, and a flash saying how
+    /// much; with nothing selected, a flash saying so.
+    pub fn copy_preview_selection(&mut self) {
+        let pane = self.active_pane_ref();
+        let text_shown = !self.preview_shows_hex()
+            && matches!(
+                preview::build_preview(pane),
+                preview::PreviewContent::Text(_)
+            );
+        if !text_shown {
+            return;
+        }
+        let selected = self
+            .preview_find
+            .as_ref()
+            .filter(|find| {
+                preview::text_target(self.active_pane_ref()).as_ref() == Some(&find.target)
+            })
+            .and_then(|find| {
+                let (start, end) = find.text.selection()?;
+                let mut text = find.text.selected_text()?;
+                // To the very end of a text ending in a line break: that
+                // too, as the editor (where it's one more, empty, line)
+                // copies it.
+                let lines = find.text.lines();
+                let last = lines.len().saturating_sub(1);
+                if find.ends_with_newline
+                    && end.line == last
+                    && lines
+                        .get(last)
+                        .is_some_and(|line| end.col == line.chars().count())
+                {
+                    text.push('\n');
+                    return Some((start, Pos::new(last + 1, 0), text));
+                }
+                Some((start, end, text))
+            });
+        match selected {
+            Some((start, end, text)) => self.copy_text(start, end, text),
+            None => self.flash("Nothing selected".to_string()),
+        }
+    }
+
+    /// Selected text from `start` to `end` to the clipboard, and a flash
+    /// saying how much: the editor's Ctrl+C and the quick view's.
+    fn copy_text(&mut self, start: Pos, end: Pos, text: String) {
+        self.flash(copied_note(start, end, &text));
+        self.clipboard.copy(text);
+    }
+
     /// Runs a find step, then remembers the search and brings the match it
     /// landed on into view.
     fn run_preview_find(&mut self, step: impl FnOnce(&mut Editor)) {
@@ -2251,6 +2487,7 @@ impl App {
             return;
         };
         step(&mut find.text);
+        find.by_hand = false;
         if !find.text.last_search().is_empty() {
             self.preview_last_search = find.text.last_search().to_string();
         }
@@ -2506,15 +2743,15 @@ impl App {
     }
 
     /// Whether a `git status` is still running for either pane, or the
-    /// files of a commit entered in its Changes view are being read.
+    /// files of a commit entered in its Changes view, or a page of its
+    /// History, are being read.
     pub fn git_pending(&self) -> bool {
         self.git_op.is_some()
             || [&self.left, &self.right].into_iter().any(|pane| {
                 pane.git.is_pending()
-                    || pane
-                        .changes
-                        .as_ref()
-                        .is_some_and(|changes| changes.is_reading_commit())
+                    || pane.changes.as_ref().is_some_and(|changes| {
+                        changes.is_reading_commit() || changes.history.is_reading()
+                    })
             })
     }
 
@@ -3010,6 +3247,7 @@ impl App {
         match item {
             PaneItem::Full => view.set_full(),
             PaneItem::Brief => view.set_brief(),
+            PaneItem::TwoColumns => view.two_columns = !view.two_columns,
             PaneItem::Size => view.toggle(Column::Size),
             PaneItem::Date => view.toggle(Column::Date),
             PaneItem::Time => view.toggle(Column::Time),
@@ -3433,6 +3671,7 @@ impl App {
             let (on, radio) = match item {
                 PaneItem::Full => (!view.brief, true),
                 PaneItem::Brief => (view.brief, true),
+                PaneItem::TwoColumns => (view.two_columns, false),
                 PaneItem::Tree => (view.tree, false),
                 PaneItem::Size => (view.shows(Column::Size), false),
                 PaneItem::Date => (view.shows(Column::Date), false),
@@ -5086,6 +5325,16 @@ impl App {
     /// typing goes there, and of the editor's own keys only those that make
     /// sense alongside it still work.
     pub fn editor_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
+        // Ctrl+U, which the editor has no use for, swaps the sides as on
+        // the list: the editor goes along with the keyboard and all it
+        // holds (not full screen, nor in `pce`: no sides there).
+        if code == KeyCode::Char('u')
+            && modifiers.contains(KeyModifiers::CONTROL)
+            && !modifiers.contains(KeyModifiers::ALT)
+        {
+            self.swap_panels();
+            return Ok(());
+        }
         let Some(editor) = &mut self.editor else {
             return Ok(());
         };
@@ -5121,8 +5370,10 @@ impl App {
         };
         match command {
             EditorCommand::Copy => {
-                if let Some(text) = editor.selected_text() {
-                    self.clipboard.copy(text);
+                if let Some((start, end)) = editor.selection()
+                    && let Some(text) = editor.selected_text()
+                {
+                    self.copy_text(start, end, text);
                 }
             }
             EditorCommand::Cut => {
@@ -6446,6 +6697,35 @@ impl App {
         }
         if let Err(message) = pane.tree_right() {
             self.set_error(message);
+        }
+    }
+
+    /// PgUp/PgDn's step in the active list: what it shows, both columns'
+    /// rows in Two Columns.
+    pub fn pane_page(&self) -> usize {
+        match self.pane_hits(self.active).column_rows() {
+            Some(rows) => 2 * rows,
+            None => self.pane_visible_lines,
+        }
+    }
+
+    /// ←/→ with nothing typed on the command line: in Two Columns, the
+    /// same row of the column before or after (the list's first or last
+    /// entry, if there's none that far); else the tree's (see `tree_left`
+    /// and `tree_right`).
+    pub fn pane_sideways(&mut self, right: bool) {
+        let Some(rows) = self.pane_hits(self.active).column_rows() else {
+            return if right {
+                self.tree_right()
+            } else {
+                self.tree_left()
+            };
+        };
+        let pane = self.active_pane();
+        if right {
+            pane.move_page_down(rows);
+        } else {
+            pane.move_page_up(rows);
         }
     }
 

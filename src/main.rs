@@ -997,6 +997,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) -> Result<()> {
         return Ok(());
     }
 
+    if !app.menu_open && preview_mouse(app, mouse) {
+        return Ok(());
+    }
+
     match mouse.kind {
         // An open menu takes the wheel, wherever the pointer is, as it takes
         // the arrows: it scrolls if it's taller than the screen.
@@ -1113,12 +1117,26 @@ fn pointer_shape(app: &App, pos: Position) -> Pointer {
 
 /// The divider between the two sides (see `App::split_handle`): a press on
 /// it takes hold of it, a drag moves it, drawn as it goes, and letting go
-/// keeps it there for the next start. Returns whether the event was the
-/// divider's — then it does nothing else (no row gets picked).
+/// keeps it there for the next start. A double click on it puts it back in
+/// the middle, kept as well (as Options > Equal Panes). Returns whether
+/// the event was the divider's — then it does nothing else (no row gets
+/// picked).
 fn drag_split(app: &mut App, mouse: MouseEvent) -> bool {
     let pos = Position::new(mouse.column, mouse.row);
+    if app.split_reset_held {
+        // The rest of the double click, up to the release.
+        match mouse.kind {
+            MouseEventKind::Drag(_) => return true,
+            MouseEventKind::Up(_) => {
+                app.split_reset_held = false;
+                return true;
+            }
+            _ => app.split_reset_held = false,
+        }
+    }
     match (mouse.kind, app.split_drag) {
         (MouseEventKind::Drag(MouseButton::Left), Some(grab)) => {
+            app.split_last_press = None;
             let (left, right) = (app.left_pane_area, app.right_pane_area);
             let panes = ratatui::layout::Rect {
                 width: left.width + right.width,
@@ -1135,8 +1153,19 @@ fn drag_split(app: &mut App, mouse: MouseEvent) -> bool {
         (MouseEventKind::Down(MouseButton::Left), None)
             if !app.menu_open && app.split_handle.contains(pos) =>
         {
-            app.split_drag = Some(mouse.column - app.split_handle.x);
             app.last_click = None;
+            let now = Instant::now();
+            let double = app.split_last_press.is_some_and(|(at, column)| {
+                column == mouse.column && now.duration_since(at) <= DOUBLE_CLICK
+            });
+            if double {
+                app.split_last_press = None;
+                app.split_reset_held = true;
+                app.set_split(app::EQUAL_SPLIT);
+            } else {
+                app.split_last_press = Some((now, mouse.column));
+                app.split_drag = Some(mouse.column - app.split_handle.x);
+            }
             true
         }
         // A press without the release before it (let go outside the
@@ -1244,6 +1273,45 @@ fn click_pane(app: &mut App, pos: Position, right: bool) -> Result<()> {
         app.last_click = Some((now, side, row));
     }
     Ok(())
+}
+
+/// The mouse on the quick view's text: a press gives the quick view the
+/// keyboard and starts a selection there (Shift+press stretches the one
+/// there is; a double click selects a word), a drag stretches it, and
+/// letting go ends the drag. Returns whether the event was the quick
+/// view's — the rest is handled as usual (the wheel, its title, a list).
+fn preview_mouse(app: &mut App, mouse: MouseEvent) -> bool {
+    let pos = Position::new(mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left)
+            if app.quick_view && app.preview_text_area.contains(pos) =>
+        {
+            if app.quick_search.is_some() {
+                app.end_quick_search();
+            }
+            app.preview_focus = true;
+            app.last_click = None;
+            let now = Instant::now();
+            let extend = mouse.modifiers.contains(KeyModifiers::SHIFT);
+            let double = !extend
+                && app.preview_last_click.is_some_and(|(at, at_pos)| {
+                    at_pos == pos && now.duration_since(at) <= DOUBLE_CLICK
+                });
+            // A third click starts over.
+            app.preview_last_click = (!double).then_some((now, pos));
+            app.preview_press(pos, extend, double);
+            true
+        }
+        MouseEventKind::Drag(MouseButton::Left) if app.preview_selecting => {
+            app.preview_drag(pos);
+            true
+        }
+        MouseEventKind::Up(MouseButton::Left) if app.preview_selecting => {
+            app.preview_selecting = false;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The mouse while editing: the wheel over the editor scrolls it, a click in
@@ -1801,6 +1869,16 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
                     app.preview_find_next(!modifiers.contains(KeyModifiers::SHIFT));
                     return Ok(());
                 }
+                // The text's own selection: all of it, and a copy of it.
+                // Elsewhere in the quick view they do nothing.
+                KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.preview_select_all();
+                    return Ok(());
+                }
+                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.copy_preview_selection();
+                    return Ok(());
+                }
                 // Go to line in text or a diff (an offset in hex); over a
                 // listing Ctrl+G stays the Changes view.
                 KeyCode::Char('g')
@@ -1834,9 +1912,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         KeyCode::Right if app.quick_view && app.preview_focus => app.scroll_preview_sideways(true),
         KeyCode::Up => app.active_pane().move_up(),
         KeyCode::Down => app.active_pane().move_down(),
-        // The tree's: with text typed, the command line took them above.
-        KeyCode::Left if modifiers.is_empty() => app.tree_left(),
-        KeyCode::Right if modifiers.is_empty() => app.tree_right(),
+        // Two Columns' or the tree's: with text typed, the command line
+        // took them above.
+        KeyCode::Left if modifiers.is_empty() => app.pane_sideways(false),
+        KeyCode::Right if modifiers.is_empty() => app.pane_sideways(true),
         // Classic Norton Commander: Insert tags the entry under the cursor
         // for F5/F6/F8 to act on as a batch, and steps down so repeated
         // presses sweep through a run of files.
@@ -1848,11 +1927,11 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<(
         KeyCode::Home => app.active_pane().move_to_top(),
         KeyCode::End => app.active_pane().move_to_bottom(),
         KeyCode::PageUp => {
-            let page = app.pane_visible_lines;
+            let page = app.pane_page();
             app.active_pane().move_page_up(page);
         }
         KeyCode::PageDown => {
-            let page = app.pane_visible_lines;
+            let page = app.pane_page();
             app.active_pane().move_page_down(page);
         }
         KeyCode::Backspace => app.command_line_backspace(),
