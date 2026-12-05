@@ -1,6 +1,6 @@
 [package]
 name = "peter-commander"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 authors = ["Piotr Śródka <piotr.srodka@hey.com>"]
 description = "Norton Commander-style dual-pane terminal file manager, made for Omarchy"

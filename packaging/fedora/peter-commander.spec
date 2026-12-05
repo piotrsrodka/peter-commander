@@ -6,7 +6,7 @@
 %global debug_package %{nil}
 
 Name:           peter-commander
-Version:        0.14.0
+Version:        0.15.0
 Release:        1%{?dist}
 Summary:        Norton Commander-style dual-pane file manager for the terminal
 
@@ -50,5 +50,8 @@ ln -s %{name} %{buildroot}%{_bindir}/pce
 %{_bindir}/pce
 
 %changelog
+* Sat Dec 05 2026 Piotr Śródka <piotr.srodka@hey.com> - 0.15.0-1
+- Update to 0.15.0
+
 * Fri Dec 04 2026 Piotr Śródka <piotr.srodka@hey.com> - 0.14.0-1
 - First COPR build
