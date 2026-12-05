@@ -1,6 +1,6 @@
 pkgbase = peter-commander
 	pkgdesc = A dual-pane terminal file manager
-	pkgver = 0.14.0
+	pkgver = 0.15.0
 	pkgrel = 1
 	url = https://github.com/piotrsrodka/peter-commander
 	arch = x86_64
@@ -8,7 +8,7 @@ pkgbase = peter-commander
 	license = MIT
 	makedepends = cargo
 	depends = gcc-libs
-	source = peter-commander-0.14.0.tar.gz::https://github.com/piotrsrodka/peter-commander/archive/refs/tags/v0.14.0.tar.gz
-	sha256sums = 9b07b94180cd10c89f2cfcad1588ec305018cfd8c14ac69c8918c883378ecc2d
+	source = peter-commander-0.15.0.tar.gz::https://github.com/piotrsrodka/peter-commander/archive/refs/tags/v0.15.0.tar.gz
+	sha256sums = 2fe98d340d6b66e86018587052ad7ebc8440566e897aaf0e900398c1e008ecbe
 
 pkgname = peter-commander
